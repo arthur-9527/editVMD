@@ -88,31 +88,34 @@ class Settings(BaseSettings):
     # ★ AI 唯一可读写根目录：作为 SDK 的 cwd，不配 add_dirs
     ai_workdir: Path = _REPO_ROOT / "storage" / "ai_workspace"
 
-    # ------------------------------------------------------------ 动作生成模型
-    # 进程内嵌的 text2motion 推理引擎（见 backend/app/motiongen/）。
-    # 它把「一句中文」变成整段 VMD，纯 CPU；首次加载约 2s，之后 20~50ms。
-    t2m_enabled: bool = True
-    # 启动时后台预热（首个请求无需等模型加载）。失败只记日志，不影响主服务。
-    t2m_warmup: bool = True
-    # ONNX 推理线程数（本机核数多，取 4 足够；小机器建议 2）。
-    t2m_onnx_threads: int = 4
+    # ------------------------------------------------------------ 推理服务（远端）
+    # ★ 动作 / 表情生成已**去内嵌化**：不再在本进程加载任何推理栈，
+    #   而是调用独立的 text2motion HTTP 服务（见 backend/app/gen_client.py）。
+    #   它把「一句中文」变成骨骼 VMD / morph 记录，纯 CPU（可跑在任何机器）。
+    gen_enabled: bool = True
+    # text2motion 服务地址（容器内用服务名：http://text2motion:8100）。
+    gen_url: str = "http://127.0.0.1:8100"
+    # 单次请求超时（秒；生成本身通常 <1s，取宽裕值防网络抖动）。
+    gen_timeout: int = 120
+    # 启动预热：仅做一次探活（不加载模型），失败只记日志。
+    gen_warmup: bool = True
 
-    # ------------------------------------------------------------ 表情生成模型
-    # 进程内嵌的 text2motion 表情子系统（见 backend/app/expressiongen/）。
-    # 一句话情绪 -> **仅 morph 段**的 VMD，纯 CPU；首次加载 ONNX 约 0.1~1s。
-    # 与动作引擎（motiongen）各自独立、不共用模型文件。
-    expr_enabled: bool = True
-    expr_warmup: bool = True
-    # 推理后端：auto（优先 ONNX）/ onnx / torch / rules
-    expr_backend: str = "auto"
-    # planner：legacy（默认，与 text2motion /api/generate_vmd 一致）/ dsl / head
-    expr_planner: str = "legacy"
-    # 模型目录（相对 backend/app/expressiongen/）；空 = 按 planner 自动选
-    expr_model_dir: str = ""
-    # 未给 frames/duration 时的内部兜底总帧数
-    expr_default_frames: int = 90
-    # neutral 抑制系数（>1 时更愿意给表情，抑制「该笑不笑」）
-    expr_neutral_bias: float = 1.05
+    # ---- 视频动捕（motioncap / FlowHMR，需 NVIDIA GPU）----
+    # ★ 两种模式：
+    #   offline = 走本地 motioncap 容器（mp4 动捕 + 按 PMX 直接导出 VMD）；
+    #   online  = 走云端 AnimChar（先出 .glb，再由本地 glb2vmd 转 VMD）。
+    #   选哪份 compose 决定模式（见根目录 docker-compose-online/offline.yml）。
+    mocap_mode: str = "online"
+    # motioncap 服务地址（容器内用服务名：http://motioncap:8300）。
+    mocap_url: str = "http://127.0.0.1:8300"
+    # motioncap 推理设备：cuda / cpu。
+    mocap_device: str = "cuda"
+    # 动捕任务总超时（秒）。
+    mocap_timeout: int = 1800
+    # ★ PMX 路径换算："本机前缀=容器前缀"，分号分隔多条。
+    #   storage 与 motioncap 通过 bind mount 共享时，把本机 PMX 绝对路径
+    #   映射成 motioncap 容器内可见路径（motioncap 的 pmx 参数是路径字符串）。
+    mocap_pmx_path_map: str = ""
 
     # ------------------------------------------------------------ 媒体（视频 → 动作）
     # 参考视频窗口 + 文本生成动作 两条能力都靠这条管线：
@@ -129,14 +132,14 @@ class Settings(BaseSettings):
     video_max_mb: int = 200
 
     @property
-    def motiongen_dir(self) -> Path:
-        """内嵌推理引擎根目录（含 server/ tools/ data/）。"""
-        return Path(__file__).resolve().parent / "motiongen"
+    def mocap_is_offline(self) -> bool:
+        """动捕是否走本地 motioncap（否则走云端 AnimChar）。"""
+        return (self.mocap_mode or "").strip().lower() == "offline"
 
     @property
-    def expressiongen_dir(self) -> Path:
-        """内嵌表情生成引擎根目录（含 tools/ data/）。"""
-        return Path(__file__).resolve().parent / "expressiongen"
+    def gen_configured(self) -> bool:
+        """text2motion 地址是否已配置（不代表可达）。"""
+        return bool((self.gen_url or "").strip())
 
     # ------------------------------------------------------------ AI 会话沙箱
     #
@@ -205,14 +208,6 @@ class Settings(BaseSettings):
     def pose_source_path(self) -> Path:
         """随仓库附带的 pose.png，首次启动时复制到 media_dir。"""
         return self.pose_path
-
-    @property
-    def assets_present(self) -> bool:
-        """动作 / 表情生成模型资产是否就位（源码部署未下载资产时为 False）。"""
-        return (
-            (self.motiongen_dir / "data" / "actions.json").is_file()
-            and (self.expressiongen_dir / "data" / "expression_atoms.json").is_file()
-        )
 
     @property
     def models_dir(self) -> Path:

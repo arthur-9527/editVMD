@@ -40,7 +40,7 @@ from sqlalchemy.orm import Session
 from ..config import settings
 from ..storage import ai_tmp_dir, write_ai_video_action, write_capture_action
 from ..vmd_meta import parse_vmd_meta
-from . import ai_videos, animchar, glb2vmd, minimax
+from . import ai_videos, animchar, flowhmr_client, glb2vmd, minimax
 from .errors import MediaError
 from .prompt import build_i2v_prompt, build_refine_prompt
 
@@ -105,13 +105,28 @@ def _result(name: str, data: bytes) -> VmdResult:
 
 
 def _video_to_vmd_bytes(session: Session, video_path: Path, *, session_id: str | None = None) -> bytes:
-    """动捕 + glb2vmd（PMX = 当前系统模型），返回 vmd 字节。
+    """动捕 → VMD 字节，按 `settings.mocap_mode` 分叉。
+
+    offline（本地 motioncap / FlowHMR，需 GPU）
+        mp4 → motioncap `POST /api/tasks` → 轮询 → `GET /api/tasks/{id}/vmd`
+        ★ motioncap **直接按 PMX 导出 VMD**，不需要 glb2vmd。
+        PMX 用「当前系统模型」，经 `mocap_pmx_path_map` 换算成容器内路径。
+
+    online（云端 AnimChar，本机无需 GPU）
+        mp4 → AnimChar → Mixamo `.glb` → glb2vmd（PMX = 当前系统模型）→ VMD
 
     ★ 中间产物（glb / 临时 vmd）落进**会话目录**的 tmp/ 下（不再写全局
       media/glb），保证「每个会话只能操控自己的目录」这条边界也覆盖临时文件；
       没有 session_id 时（参考视频窗口上传的）退回全局 media/glb。
     """
     pmx = glb2vmd.current_model_pmx(session)  # 当前系统正在用的模型
+
+    # ---- offline：本地 motioncap 直接出 VMD（无需 glb2vmd）----
+    if settings.mocap_is_offline:
+        log.info("[pipeline] 动捕模式 offline（motioncap）：%s", video_path.name)
+        return flowhmr_client.video_to_vmd(video_path, pmx=pmx)
+
+    # ---- online：AnimChar → glb → glb2vmd ----
     if session_id:
         work = ai_tmp_dir(session_id)
     else:

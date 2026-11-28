@@ -1,7 +1,9 @@
 """从文本里抽取情绪标签 + 强度，供 morph 表情管线使用。
 
-与动作解析解耦：动作识别走 semantic_engine（embedding），
-情绪识别走本模块（词表 + 修饰结构），两者互不干扰。
+★ 从旧内嵌引擎 `app/motiongen/tools/emotion_parser.py` 原样搬运。
+  纯标准库（仅 `re`），零项目内依赖。
+  与动作解析解耦：动作识别走远端 text2motion（embedding），
+  情绪识别走本模块（词表 + 修饰结构），两者互不干扰。
 
 用法:
   parse_emotion("开心地挥挥手")  -> {"emotion": "happy", "intensity": 0.9, "mix": None}

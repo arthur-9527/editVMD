@@ -1,4 +1,4 @@
-"""动作 VMD + 情绪 VMD -> 最终 VMD（编排层）。
+"""动作 VMD + 情绪记录 -> 最终 VMD（编排层）。
 
 职责
 ----
@@ -6,15 +6,18 @@
 
     动作 VMD（仅骨骼） ─┐
                         ├─> merge_vmd() ─> 最终 VMD（骨骼 + morph 同文件）
-    情绪 VMD / morph 记录 ┘
+    morph 记录（列表）  ┘
 
 ★ 骨骼段**原样搬运**：解析动作 VMD 的骨骼关键帧后按原样重写，不做任何骨骼级
   改造（骨骼相关处理由上层/后续负责）。
 
 与 text2motion `server/combined.py` 的区别
 ------------------------------------------
-那里直接拿 `motion` 对象写一次；这里拿到的是**动作 VMD 字节**（可能来自本地模型，
-也可能来自视频管线），因此在字节/关键帧层做合并，两条来源都能用。
+那边直接拿 python `motion` 对象写一次；这里拿到的是**动作 VMD 字节**
+（可能来自远端 text2motion，也可能来自视频管线），因此在字节/关键帧层做合并，
+两条来源都能用。
+
+★ 从旧 `app/expressiongen/combined.py` 搬迁，仅改 import 为包内相对导入。
 """
 
 from __future__ import annotations
@@ -23,7 +26,9 @@ import logging
 import tempfile
 from pathlib import Path
 
-log = logging.getLogger("editvmd.expressiongen.combined")
+from . import vmd_export, vmd_lib
+
+log = logging.getLogger("editvmd.vmd_ops.merge")
 
 
 def _safe_model_name(name: str) -> str:
@@ -59,9 +64,6 @@ def merge_vmd(
     -------
     (最终 VMD 字节, 统计信息)
     """
-    import vmd_lib
-    import vmd_export
-
     if not action_vmd_bytes:
         # 没有动作时也允许产出 morph-only（调用方一般不这样用）
         with tempfile.TemporaryDirectory() as td:

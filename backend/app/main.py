@@ -22,6 +22,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime
+from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -40,17 +41,13 @@ log = logging.getLogger("editvmd.main")
 
 # ★ uvicorn 只配置自己的 logger，不配 root —— 我们的 `editvmd.*` 日志会静默。
 #   这里显式配置 root（幂等；已配置过则 basicConfig 无副作用）。
-#   ★ 推理线程数必须在 import onnxruntime 之前设置，否则会按核数占满 CPU。
+#   ★ 动作 / 表情推理已移至独立服务（text2motion），本进程不再加载 onnxruntime；
+#     因此这里无需再设置推理线程数相关环境变量。
 if not logging.getLogger().handlers:
     logging.basicConfig(
         level=logging.INFO,
         format="%(levelname)s %(name)s: %(message)s",
     )
-os.environ.setdefault("OMP_NUM_THREADS", "4")
-os.environ.setdefault("MKL_NUM_THREADS", "4")
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "4")
-os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 
 @asynccontextmanager
@@ -71,26 +68,9 @@ async def lifespan(app: FastAPI):
     except Exception as exc:  # noqa: BLE001
         log.warning("[media] 历史目录迁移失败（继续使用旧路径）：%s", exc)
 
-    # ★ 动作生成模型预热（后台线程，不阻塞启动）。
-    #   失败只记日志，首次生成会重试；不影响其它功能。
-    if settings.t2m_enabled and settings.t2m_warmup:
-        try:
-            from .motiongen import warmup as _t2m_warmup
-
-            _t2m_warmup()
-        except Exception as exc:  # noqa: BLE001
-            log.warning("[motiongen] 预热启动失败（忽略）: %s", exc)
-
-    # ★ 表情生成模型预热（独立引擎；失败只记日志，首次生成会重试）。
-    if getattr(settings, "expr_enabled", True) and getattr(
-        settings, "expr_warmup", True
-    ):
-        try:
-            from .expressiongen import warmup as _expr_warmup
-
-            _expr_warmup()
-        except Exception as exc:  # noqa: BLE001
-            log.warning("[expressiongen] 预热启动失败（忽略）: %s", exc)
+    # ★ 远端推理服务探活（不加载任何模型；失败只记日志）。
+    #   动作/表情生成走 text2motion，视频动捕走 motioncap（offline 模式）。
+    _probe_remote_services()
 
     yield
     # 关闭时停掉所有 AI 会话（子进程），避免 uvicorn --reload 留下僵尸 CLI
@@ -118,17 +98,64 @@ app.include_router(media.router)
 app.include_router(ai_router.router)
 
 
+def _probe_remote_services() -> None:
+    """启动时探活远端推理服务（仅日志，不阻断启动）。"""
+    if getattr(settings, "gen_enabled", True) and getattr(settings, "gen_warmup", True):
+        try:
+            from .gen_client import health as gen_health
+
+            info = gen_health()
+            log.info(
+                "[gen] text2motion 就绪：%s（%s）",
+                settings.gen_url, info.get("status", "ok"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[gen] text2motion 探活失败（生成将不可用）：%s", exc)
+
+    if settings.mocap_is_offline:
+        try:
+            from .media import flowhmr_client
+
+            info = flowhmr_client.health()
+            log.info(
+                "[mocap] motioncap 就绪：%s（engine.loaded=%s）",
+                settings.mocap_url, info.get("engine", {}).get("loaded"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[mocap] motioncap 探活失败（offline 动捕将不可用）：%s", exc)
+
+
 @app.get("/api/health")
 def health() -> dict:
     """存活探针，一键启动脚本用它判断后端是否就绪。"""
     from .ai.options import sdk_available
 
+    # 远端服务状态（可能慢，故仅在探针里简短探测，失败不影响主状态）
+    services: dict[str, Any] = {
+        "gen": {"url": settings.gen_url, "enabled": bool(settings.gen_enabled)},
+        "mocap": {"mode": settings.mocap_mode, "url": settings.mocap_url},
+    }
+    if settings.gen_enabled:
+        try:
+            from .gen_client import reachable as _gen_reachable
+
+            services["gen"]["reachable"] = bool(_gen_reachable())
+        except Exception:  # noqa: BLE001
+            services["gen"]["reachable"] = False
+    if settings.mocap_is_offline:
+        try:
+            from .media import flowhmr_client
+
+            services["mocap"]["reachable"] = bool(flowhmr_client.reachable())
+        except Exception:  # noqa: BLE001
+            services["mocap"]["reachable"] = False
+
     return {
         "status": "ok",
         "app": APP_NAME,
         "version": VERSION,
-        # 生成模型的资产包是否就位（源码部署未下载时为 missing，生成功能不可用）
-        "assets": "ok" if settings.assets_present else "missing",
+        # 远端推理服务状态（去内嵌化后不再有本地 assets 概念）
+        "services": services,
         # 侧边栏 AI 是否可用（需要装 claude-agent-sdk 且启用）
         "ai": bool(settings.ai_enabled and sdk_available()),
     }

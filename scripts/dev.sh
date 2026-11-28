@@ -96,6 +96,36 @@ free_port() {
   return 1
 }
 
+# ---------------------------------------------------------------- 远端服务预检
+# 动作 / 表情生成与动捕已拆为独立服务；不可达时只警告，其余功能照常可用。
+# 取值优先级：显式环境变量 > backend/.env > 传入默认值。
+probe_service() {
+  local name="$1" url="$2" envfile="${3:-}"
+  local var
+  case "$name" in
+    text2motion) var="EDITVMD_GEN_URL" ;;
+    motioncap)   var="EDITVMD_MOCAP_URL" ;;
+  esac
+  if [[ -n "$envfile" && -f "$envfile" ]]; then
+    local from_env
+    from_env="$(grep -E "^${var}=" "$envfile" | tail -1 | cut -d= -f2- | tr -d ' \r\n')"
+    [[ -n "$from_env" ]] && url="$from_env"
+  fi
+
+  local probe_url="${url%/}"
+  case "$probe_url" in
+    */api/health) ;;
+    *) probe_url="$probe_url/api/health" ;;
+  esac
+
+  if curl -fsS -m 3 "$probe_url" >/dev/null 2>&1; then
+    info "推理服务 $name 可达（$url）"
+  else
+    info "提示：推理服务 $name 不可达（$url）"
+    info "      相关功能不可用，其余功能正常；启动方式见 README"
+  fi
+}
+
 # ---------------------------------------------------------------- 数据库
 have_compose() {
   [[ -f "$ROOT/docker-compose.yml" ]] && command -v docker >/dev/null 2>&1
@@ -213,6 +243,10 @@ cmd_start() {
     info "提示：claude_agent_sdk 未安装，侧边栏 AI 将不可用（其它功能正常）"
     info "      需要时执行：bash scripts/setup-ai.sh"
   }
+
+  # ---- 远端推理服务预检（不可达只警告，不阻断）----
+  probe_service text2motion "http://127.0.0.1:8100" "$ROOT/backend/.env"
+  probe_service motioncap   "http://127.0.0.1:8300" "$ROOT/backend/.env"
 
   # ---- 数据库（PostgreSQL / Docker）----
   start_db || return 1

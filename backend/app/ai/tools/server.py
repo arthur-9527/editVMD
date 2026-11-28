@@ -404,26 +404,26 @@ def _to_content(tool: str, data: Any) -> dict[str, Any]:
 # ---------------------------------------------------------------- 统一转发
 
 
-# ---------------------------------------------------------------- 后端本地工具
+# ---------------------------------------------------------------- 后端侧工具
 #
-# 绝大多数工具是「薄转发」到浏览器执行；但动作生成模型跑在后端进程内
-# （纯 CPU 推理，见 app/motiongen/），不依赖浏览器。这里把这类工具单独
-# 执行，并把生成的 VMD 自动导入前端『动作片段库』。
+# 绝大多数工具是「薄转发」到浏览器执行；但动作 / 表情生成需要后端协调
+# 独立的 text2motion 服务（HTTP，纯 CPU），并把生成的 VMD 自动导入前端
+# 『动作片段库』。这些工具由后端执行，不依赖浏览器。
 _BACKEND_TOOLS = {
     "generate_action",
     "generate_motion_model",
     "generate_action_from_text",
     "generate_action_from_video",
-    # ★ 情绪生成 + 最终 VMD 合并（后端本地表情引擎 app/expressiongen/）
+    # ★ 情绪生成 + 最终 VMD 合并（调 gen_client + 本地 vmd_ops 轨道合并）
     "generate_emotion",
     "generate_vmd",
     # ★ 领域知识库：纯本地读取，不经浏览器
     "get_mmd_knowledge",
 }
 
-# 本地动作模型「没有结果」时，哪些 operation 值得再用视频管线试一次：
-#   unsupported  有动作意图但本地库做不了（跳舞 / 后空翻…）
-#   unavailable  本地模型未安装 / 被禁用
+# 远端动作模型「没有结果」时，哪些 operation 值得再用视频管线试一次：
+#   unsupported  有动作意图但远端做不了（跳舞 / 后空翻…）
+#   unavailable  远端服务不可达 / 被禁用
 # chat（闲聊）/ release（停下）/ 参数错误 一律不降级，避免白白等待 1~5 分钟。
 _FALLBACK_OPERATIONS = {"unsupported", "unavailable"}
 
@@ -823,7 +823,7 @@ async def _run_generate_vmd(args: dict[str, Any], bridge: ToolBridge) -> dict[st
     表情不可用时自动降级为纯动作 VMD。
     """
     from . import expression_model
-    from ...expressiongen.combined import merge_vmd
+    from ...vmd_ops import merge_vmd
 
     text = str(args.get("text") or "").strip()
     if not text:
@@ -851,11 +851,9 @@ async def _run_generate_vmd(args: dict[str, Any], bridge: ToolBridge) -> dict[st
     }
     if not expression:
         try:
-            from ... import motiongen  # noqa: F401 - 确保 motiongen/tools 在 sys.path
+            from . import emotion_text
 
-            import emotion_parser
-
-            stripped = emotion_parser.strip_emotion(text)
+            stripped = emotion_text.strip_emotion(text)
             if stripped:
                 action_args["text"] = stripped
         except Exception:  # noqa: BLE001 - 拆分失败就用原文

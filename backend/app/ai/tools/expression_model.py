@@ -1,14 +1,18 @@
-"""后端本地执行的「情绪生成模型」工具。
+"""后端本地执行的「情绪生成模型」工具（改为调用远端 text2motion 服务）。
 
-本工具**不走浏览器**：它在后端进程内调用 `app.expressiongen`（内嵌的
-text2motion 表情子系统）直接产出**仅 morph 段**的 VMD 字节。
+本工具**不走浏览器**：它在后端进程内调用 `app.gen_client`（远端 text2motion），
+拿到**仅 morph 段**的 VMD 字节 / morph 关键帧记录。
+
+★ 去内嵌化
+    旧版在进程内加载 `app.expressiongen`（onnxruntime + 模型资产）；
+    现在只发 HTTP 请求，本进程零推理依赖。
 
 ★ 生成物只进「动作库（L2）」
     不写 storage/vmd、不建 VmdAsset；字节由 server 层通过桥接工具
     `import_emotion_vmd_bytes` 交给浏览器 parseVmd → 动作库。
 
 与 `motion_model.py` 对称：
-    available()          配置开关 + 依赖 + 模型是否存在
+    available()          配置开关 + 远端可达
     generate()           情绪文本 -> morph-only VMD 字节
     render_records()     情绪文本 -> morph 关键帧记录（供 generate_vmd 合并）
 """
@@ -19,24 +23,17 @@ import logging
 import time
 
 from ...config import settings
+from ...gen_client import GenError, GenUnavailable, reachable
 from ...vmd_meta import parse_vmd_meta
 
 log = logging.getLogger("editvmd.ai.tools.expression_model")
 
 
 def available() -> bool:
-    """配置开关 + 依赖 + 模型文件是否齐备。"""
-    if not getattr(settings, "expr_enabled", True):
+    """配置开关 + 远端服务是否可达。"""
+    if not getattr(settings, "gen_enabled", True):
         return False
-    try:
-        import onnxruntime  # noqa: F401
-        import tokenizers  # noqa: F401
-    except Exception:  # noqa: BLE001
-        return False
-    from ...expressiongen import _DATA  # 内嵌数据根
-
-    return (_DATA / "model" / "expression" / "bge_expr_v1"
-            / "head_numpy.npz").is_file()
+    return reachable()
 
 
 def generate(
@@ -53,33 +50,36 @@ def generate(
     if not text:
         return {"ok": False, "reason": "没有提供情绪/表情描述"}
 
-    if not available():
+    if not getattr(settings, "gen_enabled", True):
         return {
             "ok": False,
-            "reason": "表情生成模型不可用（未安装 onnxruntime/tokenizers，或已在配置中禁用）",
+            "reason": "表情生成服务已在配置中禁用（EDITVMD_GEN_ENABLED=false）",
         }
 
-    from ...expressiongen import generate_expression as _generate
+    from ... import gen_client
 
     t0 = time.perf_counter()
-    result = _generate(
-        text,
-        frames=(int(frames) if frames else None),
-        duration=(float(duration) if duration else None),
-        blink=bool(blink),
-        seed=seed,
-    )
-    elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
-
-    if not result.get("ok"):
-        raw = str(result.get("reason") or "").strip()
+    try:
+        result = gen_client.generate_expression_vmd(
+            text,
+            frames=(int(frames) if frames else None),
+            duration=(float(duration) if duration else None),
+            blink=bool(blink),
+            seed=seed,
+        )
+    except GenError as exc:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+        raw = str(exc).strip()
         log.info("[expression_model] 无法生成 %r: %s", text, raw)
         return {
             "ok": False,
             "reason": raw or "没有识别出可用的表情",
             "elapsed_ms": elapsed_ms,
         }
+    except GenUnavailable as exc:
+        return {"ok": False, "reason": f"表情生成服务不可用：{exc}"}
 
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
     data: bytes = result["vmd_bytes"]
     meta = parse_vmd_meta(data)
     asset_name = (name or "").strip() or _default_name(text)
@@ -117,14 +117,29 @@ def render_records(
     text = (text or "").strip()
     if not text:
         return {"ok": False, "reason": "没有提供情绪/表情描述", "records": []}
-    if not available():
-        return {"ok": False, "reason": "表情生成模型不可用", "records": []}
+    if not getattr(settings, "gen_enabled", True):
+        return {"ok": False, "reason": "表情生成服务已在配置中禁用", "records": []}
 
-    from ...expressiongen import render_morph_records
+    from ... import gen_client
 
-    records, res = render_morph_records(
-        text, max(1, int(frames)), blink=bool(blink), seed=seed,
-    )
+    try:
+        res = gen_client.generate_morph_records(
+            text, max(1, int(frames)), blink=bool(blink), seed=seed,
+        )
+    except GenError as exc:
+        return {
+            "ok": False,
+            "reason": str(exc).strip() or "没有识别出可用的表情",
+            "records": [],
+        }
+    except GenUnavailable as exc:
+        return {
+            "ok": False,
+            "reason": f"表情生成服务不可用：{exc}",
+            "records": [],
+        }
+
+    records = res.get("records") or []
     if not records:
         return {
             "ok": False,

@@ -20,16 +20,14 @@ RUN pnpm build
 # ---------------------------------------------------------------- 后端运行
 FROM python:3.12-slim
 
-# onnxruntime 需要 libgomp1（OpenMP）
+# ★ 已去内嵌化：本镜像不再加载 onnxruntime / tokenizers，无需 libgomp1。
+#   仅保留 ca-certificates 供 HTTPS 客户端（调用远端推理服务）使用。
 RUN apt-get update \
- && apt-get install -y --no-install-recommends libgomp1 ca-certificates \
+ && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 \
-    TOKENIZERS_PARALLELISM=false \
-    HF_HUB_OFFLINE=1 \
     HOME=/app/backend
 
 WORKDIR /app
@@ -55,7 +53,7 @@ RUN pip install --no-cache-dir --no-deps \
       "pyjwt[crypto]>=2.10.1" "python-multipart>=0.0.9" \
       "sse-starlette==3.0.3" "typing-inspection>=0.4.1" "sniffio>=1.0.0"
 
-# 代码层（含内嵌模型后端 backend/app/motiongen/data、expressiongen/data）
+# 代码层（已去内嵌化：不再含 motiongen/ expressiongen/ 模型目录）
 COPY backend /app/backend
 
 # 前端产物（与后端同源托管）

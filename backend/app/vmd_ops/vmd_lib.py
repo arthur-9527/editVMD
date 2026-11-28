@@ -2,6 +2,9 @@
 
 只做解析，不做插值。输出原始关键帧，供上层按需处理。
 格式参考: VMD 0002, 骨骼帧 111 字节定长记录。
+
+★ 纯标准库（struct / dataclasses / pathlib），零项目内依赖。
+  从旧 `app/expressiongen/tools/vmd_lib.py` 原样搬运。
 """
 from __future__ import annotations
 
@@ -176,31 +179,4 @@ def parse_vmd(path: str | Path) -> VMD:
     return vmd
 
 
-def bone_names_union(paths: list[str | Path]) -> dict[str, int]:
-    """统计所有文件中出现的骨骼名与出现次数。"""
-    counter: dict[str, int] = {}
-    for p in paths:
-        try:
-            vmd = parse_vmd(p)
-        except VMDParseError:
-            continue
-        for name in vmd.bones:
-            counter[name] = counter.get(name, 0) + 1
-    return counter
-
-
-if __name__ == "__main__":
-    import sys
-
-    for arg in sys.argv[1:]:
-        v = parse_vmd(arg)
-        print(f"{arg}")
-        print(f"  版本={v.version} 模型={v.model_name!r}")
-        print(f"  骨骼={len(v.bones)} 帧={v.max_frame} 时长={v.duration_seconds:.2f}s")
-        n_morph_keys = sum(len(k) for k in v.morphs.values())
-        print(f"  morph={len(v.morphs)} (keys={n_morph_keys}) ik={len(v.ik)} "
-              f"cam={v.camera_count} light={v.light_count}")
-        if v.morphs:
-            for name, keys in sorted(v.morphs.items())[:10]:
-                print(f"    {name}: {len(keys)} keys, "
-                      f"max_w={max(w for _, w in keys):.3f}")
+__all__ = ["VMD", "BoneKey", "VMDParseError", "parse_vmd", "DEFAULT_FPS"]

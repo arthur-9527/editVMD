@@ -31,13 +31,11 @@ pydantic-settings==2.12.0
 # claude-agent-sdk==0.2.93
 python-dotenv>=1.0.0
 
-# ---------------------------------------------------------------- 动作生成模型
-# 进程内嵌的 text2motion 推理栈（backend/app/motiongen/）。
-# torch-free：只靠 onnxruntime（int8 bge-large）+ tokenizers + numpy/scipy。
-# ★ 若本机 pip 不通，可从 text2motion 的 .venv 直接复制这些包到
-#   backend/.venv/lib/python3.12/site-packages/（同 Python 3.12、ABI 一致）。
-onnxruntime==1.32.0
-tokenizers==0.23.3
+# ---------------------------------------------------------------- 远端推理服务
+# ★ 动作 / 表情生成已**去内嵌化**：本进程不再加载 onnxruntime / tokenizers，
+#   改为通过 HTTP 调用独立的 text2motion 服务（见 backend/app/gen_client.py）。
+#   因此这里**不再需要任何推理依赖**，镜像体积减少约 665MB。
+#   视频动捕同理：offline 模式走 motioncap 服务（backend/app/media/flowhmr_client.py）。
 
 # ---------------------------------------------------------------- 媒体（视频 → 动作）
 # 参考视频 / 文本生成动作的动捕客户端（backend/app/media/animchar.py）。

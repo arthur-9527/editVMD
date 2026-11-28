@@ -10,24 +10,43 @@
 
 ## 快速开始
 
-### 方式一：官方镜像（推荐，开箱即用）
+动作 / 表情生成与视频动捕已拆成**独立推理服务**，通过 HTTP 与本项目协作
+（本项目不再内嵌任何推理栈）。按机器是否有 NVIDIA 显卡选择部署方式：
+
+### 方式一：有显卡（本地离线动捕）
 
 ```bash
-cp .env.example .env                              # 按需填 API Key，其余保持默认
-docker compose -f docker-compose.image.yml up -d  # 自动拉取镜像（约 1GB）
+cp .env.example .env                                  # 按需填 API Key，其余保持默认
+docker compose -f docker-compose-offline.yml up -d
 ```
 
-打开 **http://localhost:8200**。镜像内置动作 / 表情生成模型，无需额外准备。
+视频动捕走本地 `motioncap` 容器（FlowHMR + CUDA），mp4 按目标 PMX 直接导出 VMD。
+需要先装好 `nvidia-container-toolkit`（见 `docker-compose-offline.yml` 顶部说明）。
 
-### 方式二：从源码构建
+### 方式二：无显卡（云端动捕，任何机器可跑）
+
+```bash
+cp .env.example .env                                  # 按需填 API Key，其余保持默认
+docker compose -f docker-compose-online.yml up -d
+```
+
+视频动捕走云端 AnimChar（先出 `.glb`，再由本地 glb2vmd 转 VMD），零 GPU 依赖。
+
+打开 **http://localhost:8200**。
+
+> 两份 compose 都会一并启动 `text2motion`（动作 / 表情生成，纯 CPU）；若宿主机上
+> 已有同名独立容器，请先 `docker rm -f text2motion motioncap` 避免容器名冲突。
+
+### 方式三：从源码构建（开发 / 自定义）
 
 ```bash
 cp .env.example .env
-docker compose up -d --build                      # 约 5~10 分钟
+docker compose up -d --build                          # 约 5~10 分钟
 ```
 
-> 源码构建需要仓库本地存在模型资产（`backend/app/motiongen/data`、`backend/app/expressiongen/data`，
-> 这些不随源码分发，见 [ASSETS-LICENSE.md](ASSETS-LICENSE.md)）。
+> 源码构建只构建 `app` 与 `db`；动作 / 表情生成仍由独立的 `text2motion` 服务承担，
+> 需要你另行准备并启动它（并让 `EDITVMD_GEN_URL` 指向它）。
+
 
 ### 配置
 
@@ -65,6 +84,11 @@ bash scripts/dev.sh stop
 
 需要 Python 3.12 / pnpm / Docker；开发配置用 `backend/.env`。
 
+> 本地开发时，动作 / 表情生成与动捕需要你**另行启动独立推理服务**
+> （`text2motion` / `motioncap`），并在 `backend/.env` 里把
+> `EDITVMD_GEN_URL` / `EDITVMD_MOCAP_URL` 指向它们（默认 `127.0.0.1:8100` / `:8300`）。
+> 服务不可达时 `dev.sh` 只打印警告，不阻断其余功能。
+
 ## 技术栈
 
 | 层 | 选型 |
@@ -73,7 +97,7 @@ bash scripts/dev.sh stop
 | 渲染 | [reze-engine](https://github.com/AmyangXYZ/reze-engine)（MIT，WebGPU） |
 | 后端 | Python 3.12 + FastAPI + Uvicorn |
 | 数据库 | PostgreSQL 16 + SQLAlchemy 2.0 |
-| 部署 | Docker Compose（单容器 + Postgres） |
+| 部署 | Docker Compose（app + Postgres；动作 / 表情 / 动捕为独立服务） |
 
 ## 许可证
 
