@@ -23,7 +23,7 @@ import {
   type ReactNode,
 } from "react";
 
-import { aiWs } from "./ws.ts";
+import { aiChannel } from "./channel.ts";
 import { stripEditorPrefix } from "./markdown.ts";
 import type {
   AIBlock,
@@ -31,12 +31,12 @@ import type {
   AISessionMeta,
   AIStatus,
   AITask,
-  WsStatus,
+  ChannelStatus,
 } from "./types.ts";
 
 interface State {
   status: AIStatus;
-  wsStatus: WsStatus;
+  channelStatus: ChannelStatus;
   /** session_id -> 消息列表；null 表示「尚未创建的新对话」 */
   messagesBySession: Record<string, AIMessage[]>;
   /** session_id -> 后台任务列表（监管兜底，正常为空） */
@@ -50,7 +50,7 @@ interface State {
 }
 
 type Action =
-  | { type: "ws"; status: WsStatus }
+  | { type: "channel"; status: ChannelStatus }
   | { type: "status"; status: AIStatus; sessions: AISessionMeta[] }
   | { type: "sessions"; sessions: AISessionMeta[] }
   | { type: "switch"; sessionId: string | null; messages?: AIMessage[] }
@@ -91,7 +91,7 @@ type Action =
 
 const initialState: State = {
   status: { enabled: true, available: false, error: null },
-  wsStatus: "connecting",
+  channelStatus: "connecting",
   messagesBySession: {},
   tasksBySession: {},
   sessions: [],
@@ -181,8 +181,8 @@ function toTasks(raw: unknown): AITask[] {
 
 function reducer(state: State, action: Action): State {
   switch (action.type) {
-    case "ws":
-      return { ...state, wsStatus: action.status };
+    case "channel":
+      return { ...state, channelStatus: action.status };
 
     case "status":
       return {
@@ -530,8 +530,8 @@ export function AIProvider({ children }: { children: ReactNode }) {
 
   // ---- WS 生命周期 + 事件注册（只跑一次）----
   useEffect(() => {
-    const onStatus = (s: WsStatus) => dispatch({ type: "ws", status: s });
-    aiWs.onStatus(onStatus);
+    const onStatus = (s: ChannelStatus) => dispatch({ type: "channel", status: s });
+    aiChannel.onStatus(onStatus);
 
     const handlers: Array<[string, (data: Record<string, unknown>) => void]> = [
       [
@@ -559,7 +559,7 @@ export function AIProvider({ children }: { children: ReactNode }) {
             dispatch({ type: "tasksSync", sessionId: currentRef.current!, tasks: toTasks(me.active_tasks) });
           }
           const sid = currentRef.current ?? sessions[0]?.session_id ?? null;
-          if (sid) aiWs.send("session:messages", { session_id: sid, limit: 200, offset: 0 });
+          if (sid) aiChannel.send("session:messages", { session_id: sid, limit: 200, offset: 0 });
         },
       ],
       ["session:list", (data) => {
@@ -702,19 +702,19 @@ export function AIProvider({ children }: { children: ReactNode }) {
           success: Boolean(data.success),
           error: (data.error as string) ?? null,
         });
-        aiWs.send("session:list", { limit: 50 });
+        aiChannel.send("session:list", { limit: 50 });
       }],
       ["system:error", (data) => {
         dispatch({ type: "error", error: String(data.error ?? "未知错误") });
       }],
     ];
 
-    handlers.forEach(([type, fn]) => aiWs.on(type, fn));
-    aiWs.connect();
+    handlers.forEach(([type, fn]) => aiChannel.on(type, fn));
+    aiChannel.connect();
 
     return () => {
-      handlers.forEach(([type, fn]) => aiWs.off(type, fn));
-      aiWs.offStatus?.(onStatus);
+      handlers.forEach(([type, fn]) => aiChannel.off(type, fn));
+      aiChannel.offStatus?.(onStatus);
     };
   }, []);
 
@@ -735,15 +735,15 @@ export function AIProvider({ children }: { children: ReactNode }) {
       },
     });
     dispatch({ type: "executing", value: true });
-    aiWs.send("message:send", { prompt, editor_context: editorContext, session_id: sid });
+    aiChannel.send("message:send", { prompt, editor_context: editorContext, session_id: sid });
   }, []);
 
   const cancel = useCallback(() => {
-    aiWs.send("message:cancel", { session_id: currentRef.current });
+    aiChannel.send("message:cancel", { session_id: currentRef.current });
   }, []);
 
   const stopTask = useCallback((taskId: string) => {
-    aiWs.send("task:stop", { task_id: taskId, session_id: currentRef.current });
+    aiChannel.send("task:stop", { task_id: taskId, session_id: currentRef.current });
   }, []);
 
   // ★ 本地新建对话：不请求后端，避免产生「(无标题)」空会话
@@ -753,19 +753,19 @@ export function AIProvider({ children }: { children: ReactNode }) {
 
   const switchSession = useCallback((sessionId: string) => {
     dispatch({ type: "switch", sessionId, messages: undefined });
-    aiWs.send("session:switch", { session_id: sessionId });
+    aiChannel.send("session:switch", { session_id: sessionId });
   }, []);
 
   const renameSession = useCallback((sessionId: string, title: string) => {
-    aiWs.send("session:rename", { session_id: sessionId, title });
+    aiChannel.send("session:rename", { session_id: sessionId, title });
   }, []);
 
   const deleteSession = useCallback((sessionId: string) => {
-    aiWs.send("session:delete", { session_id: sessionId });
+    aiChannel.send("session:delete", { session_id: sessionId });
   }, []);
 
   const refreshSessions = useCallback(() => {
-    aiWs.send("session:list", { limit: 50 });
+    aiChannel.send("session:list", { limit: 50 });
   }, []);
 
   const clearError = useCallback(() => {

@@ -251,9 +251,9 @@ export function AISidebar({ open, onToggle, getEditorContext, getMentions }: AIS
   const statusDot = useMemo(() => {
     if (!available) return "bg-danger";
     if (executing) return "bg-warn animate-pulse";
-    if (state.wsStatus === "connected") return "bg-ok";
+    if (state.channelStatus === "connected") return "bg-ok";
     return "bg-faint";
-  }, [available, executing, state.wsStatus]);
+  }, [available, executing, state.channelStatus]);
 
   const onContinue = useCallback(
     (value: string) => send(value, getEditorContext?.() ?? ""),

@@ -114,7 +114,7 @@ app.include_router(assets.router)
 app.include_router(workspace.router)
 # 视频捕捉：/api/media/capture/videos/*（上传 / 列表 / Range 预览 / 生成 / 删除）
 app.include_router(media.router)
-# 侧边栏 AI：REST /api/ai/* + WS /api/ai/ws（SDK 不可用时自动降级，不影响其它接口）
+# 侧边栏 AI：REST /api/ai/* + SSE /api/ai/stream（SDK 不可用时自动降级，不影响其它接口）
 app.include_router(ai_router.router)
 
 
@@ -146,7 +146,7 @@ def hello() -> dict:
 
 # ---------------------------------------------------------------- 前端静态资源
 # ★ 本地部署（Docker / 单进程）由后端直接托管前端构建产物 dist：
-#   页面与 /api 同源，WebSocket（/api/ai/ws）无需反向代理。
+#   页面与 /api 同源，SSE（/api/ai/stream）无需反向代理。
 #   dist 不存在时（纯后端开发 / 未构建前端）跳过挂载，不影响 API。
 _DIST_DIR = _REPO_ROOT / "frontend" / "dist"
 if _DIST_DIR.is_dir():

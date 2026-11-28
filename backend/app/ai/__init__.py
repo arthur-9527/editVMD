@@ -6,7 +6,7 @@
     store.py     ai_sessions / ai_messages 的镜像读写（失败绝不阻断对话）
     session.py   一个 Session = 一个 ClaudeSDKClient + 持久消息泵
     manager.py   多会话并发、resume、LRU 回收、列表 / 删除
-    router.py    WS /api/ai/ws + REST /api/ai/*
+    router.py    SSE /api/ai/stream（服务端推）+ REST /api/ai/*（客户端命令）
 
 设计原则
 --------

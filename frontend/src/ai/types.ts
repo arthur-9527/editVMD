@@ -113,4 +113,5 @@ export interface AIStatus {
   db_error?: string | null;
 }
 
-export type WsStatus = "connecting" | "connected" | "error";
+/** 传输通道状态。名字不再含 WS：底层已从 WebSocket 换成 SSE。 */
+export type ChannelStatus = "connecting" | "connected" | "error";

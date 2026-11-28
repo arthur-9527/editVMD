@@ -20,7 +20,7 @@
 
 import { useCallback, useEffect, useRef } from "react";
 
-import { aiWs } from "./ws.ts";
+import { aiChannel } from "./channel.ts";
 import type { EngineHostHandle } from "../engine/EngineHost.ts";
 import type { Clip, ControlPoint } from "../doc/types.ts";
 import { emptyClip, frameToSeconds } from "../doc/types.ts";
@@ -1040,21 +1040,21 @@ export function ToolBridge({ getEngine }: ToolBridgeDeps) {
         args: (data.args as Record<string, unknown>) ?? {},
       });
       if (result.ok) {
-        aiWs.send("tool:result", { request_id: requestId, ok: true, data: result.data });
+        aiChannel.send("tool:result", { request_id: requestId, ok: true, data: result.data });
       } else {
-        aiWs.send("tool:result", { request_id: requestId, ok: false, error: result.error });
+        aiChannel.send("tool:result", { request_id: requestId, ok: false, error: result.error });
       }
     };
-    aiWs.on("tool:call", handler);
-    return () => aiWs.off("tool:call", handler);
+    aiChannel.on("tool:call", handler);
+    return () => aiChannel.off("tool:call", handler);
   }, []);
 
   // 一轮结束（完成 / 中断 / 出错）→ 关批次
   useEffect(() => {
     const finish = () => endBatch();
     const types = ["message:complete", "message:cancel", "system:error"];
-    types.forEach((t) => aiWs.on(t, finish));
-    return () => types.forEach((t) => aiWs.off(t, finish));
+    types.forEach((t) => aiChannel.on(t, finish));
+    return () => types.forEach((t) => aiChannel.off(t, finish));
   }, [endBatch]);
 
   return null;

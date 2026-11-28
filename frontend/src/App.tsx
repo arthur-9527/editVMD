@@ -101,7 +101,7 @@ import { AIProvider } from "./ai/store.tsx";
 import type { MentionCandidate } from "./ai/types.ts";
 import { ToolBridge } from "./ai/tools.ts";
 
-import { aiWs } from "./ai/ws.ts";
+import { aiChannel } from "./ai/channel.ts";
 import { AISidebar } from "./ui/sidebar/AISidebar.tsx";
 import { VideoWindow } from "./ui/VideoWindow.tsx";
 import {
@@ -2122,8 +2122,8 @@ function StudioShell() {
     const onDone = () => {
       if (videoWindowOpenRef.current) void refreshVideos();
     };
-    aiWs.on("message:complete", onDone);
-    return () => aiWs.off("message:complete", onDone);
+    aiChannel.on("message:complete", onDone);
+    return () => aiChannel.off("message:complete", onDone);
   }, [refreshVideos]);
 
   /**
