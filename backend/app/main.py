@@ -33,7 +33,7 @@ from .routers import assets, media, workspace
 from .ai import router as ai_router
 
 APP_NAME = "editVMD"
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 
 # 模块级 logger：★ 不要在 lifespan 里写 `import logging` ——
 # 那会让 `logging` 在整个函数内变成局部名，函数顶部引用它就 UnboundLocalError。

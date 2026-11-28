@@ -16,9 +16,9 @@
 #   先清掉它们，否则会容器名冲突：
 #       docker rm -f text2motion motioncap 2>/dev/null || true
 #
-# ★ 镜像：
+# ★ 镜像（均来自公开镜像库；text2motion 源码私有，只能这样部署）：
 #       ghcr.io/arthur-9527/editvmd:latest   （app，含前端 dist）
-#       text2motion:0.1                      （动作 / 表情生成，纯 CPU）
+#       text2motion:latest                     （动作 / 表情生成，纯 CPU）
 
 services:
   # ---------------------------------------------------------------- 数据库
@@ -45,7 +45,7 @@ services:
 
   # ---------------------------------------------------------------- 动作 / 表情生成（纯 CPU）
   text2motion:
-    image: text2motion:0.1
+    image: ghcr.io/arthur-9527/text2motion:latest
     container_name: text2motion
     restart: unless-stopped
     ports:

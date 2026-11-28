@@ -25,10 +25,10 @@
 # ★ 首次启动前，如果宿主机上已有同名的独立容器，先清掉，否则容器名冲突：
 #       docker rm -f text2motion motioncap 2>/dev/null || true
 #
-# ★ 镜像：
-#       ghcr.io/arthur-9527/editvmd:latest   （app，含前端 dist）
-#       text2motion:0.1                      （动作 / 表情生成，纯 CPU）
-#       motioncap:cu118                      （视频动捕，CUDA 11.8）
+# ★ 镜像（均来自公开镜像库；text2motion / motioncap 源码私有，只能这样部署）：
+#       ghcr.io/arthur-9527/editvmd:latest          （app，含前端 dist）
+#       ghcr.io/arthur-9527/text2motion:latest      （动作 / 表情生成，纯 CPU）
+#       ghcr.io/arthur-9527/motioncap:cu118         （视频动捕，CUDA 11.8）
 #
 # ★ PMX 共享：motioncap 需要读 editVMD 上传的 PMX（storage/models/...），
 #   因此两端挂同一个宿主机目录（app 挂 /data/storage，motioncap 挂只读）。
@@ -59,7 +59,7 @@ services:
 
   # ---------------------------------------------------------------- 动作 / 表情生成（纯 CPU）
   text2motion:
-    image: text2motion:0.1
+    image: ghcr.io/arthur-9527/text2motion:latest
     container_name: text2motion
     restart: unless-stopped
     ports:
@@ -87,7 +87,7 @@ services:
 
   # ---------------------------------------------------------------- 视频动捕（本地 GPU）
   motioncap:
-    image: motioncap:cu118
+    image: ghcr.io/arthur-9527/motioncap:cu118
     container_name: motioncap
     restart: unless-stopped
     ports:
