@@ -1,44 +1,47 @@
-# editVMD 一键部署（offline / 本地 GPU 动捕）
+# editVMD 一键部署 · 离线版（本地 GPU 动捕，全程不联网）
 #
-#   1) cp .env.example .env        # 按需填 Key（AI / Metaso）
-#   2) docker compose -f docker-compose-offline.yml up -d
-#   3) 打开 http://localhost:8200
+#   1) cp .env.example .env        # 可选：填 AI / Metaso Key，其余保持默认
+#   2) docker compose -f docker-compose-offline.yml up -d --pull never --no-build
+#   3) 浏览器打开 http://localhost:8200
 #
-# ★ offline 模式 = 视频动捕走**本地 motioncap 容器**（FlowHMR + CUDA）。
-#   mp4 → motioncap 按目标 PMX 直接导出 VMD（跳过 glb2vmd）。
+# ★ 显存要求：显卡显存 ≥ 12GB
+#   视频动捕（FlowHMR + HaMeR 等）需同时驻留显存，显存不足会 OOM。
 #
-# ★ 前置条件（必需）
-#     1) NVIDIA 显卡 + 驱动
+# ★ 前置条件（本机已装好 Docker；离线不联网拉取镜像）
+#     1) NVIDIA 显卡 + 驱动（显存 ≥ 12GB）
 #     2) nvidia-container-toolkit
 #        sudo apt install -y nvidia-container-toolkit
 #        sudo nvidia-ctk runtime configure --runtime=docker
 #        sudo systemctl restart docker
 #        验证：docker run --rm --gpus all ubuntu:22.04 nvidia-smi
 #
-# ★ 没有显卡请改用 docker-compose-online.yml。
+# ★ 所需镜像（须已在本地；离线环境请提前 docker load 导入）
+#       ghcr.io/arthur-9527/editvmd:latest       Web + API（含前端）       656MB
+#       ghcr.io/arthur-9527/text2motion:latest   动作 / 表情生成（纯 CPU） 1.89GB
+#       ghcr.io/arthur-9527/motioncap:cu118      视频动捕（CUDA 11.8）     35GB
+#       postgres:16-alpine                       数据库                    420MB
+#     查看：docker images | grep -E 'arthur-9527|postgres'
 #
-# ★ 四个服务（db / app / text2motion / motioncap）在同一 compose 项目里，
-#   通过 compose 默认网络用**服务名**互访：
-#       app → http://text2motion:8100
-#       app → http://motioncap:8300
+# ★ 版权模型（镜像内不含，必须放在本目录 ./mocap_models 下）
+#       ./mocap_models/body_models  → /app/models/body_models
+#       ./mocap_models/mano_v1_2    → /app/models/mano_v1_2
+#       ./mocap_models/hamer        → /app/models/hamer
+#   缺失时视频动捕会报：RuntimeError: missing model files: ...
+#   注意：必须逐个挂子目录，整挂 /app/models 会遮蔽镜像自带的公开权重
+#   （flowhmr / vggt / sam-3d-body / yolox / characters）。
 #
-# ★ 首次启动前，如果宿主机上已有同名的独立容器，先清掉，否则容器名冲突：
-#       docker rm -f text2motion motioncap 2>/dev/null || true
+# ★ 只暴露 8200 端口：浏览器只访问 http://localhost:8200，
+#   其余服务（db / text2motion / motioncap）仅在内部网络互访。
 #
-# ★ 镜像（均来自公开镜像库；text2motion / motioncap 源码私有，只能这样部署）：
-#       ghcr.io/arthur-9527/editvmd:latest          （app，含前端 dist）
-#       ghcr.io/arthur-9527/text2motion:latest      （动作 / 表情生成，纯 CPU）
-#       ghcr.io/arthur-9527/motioncap:cu118         （视频动捕，CUDA 11.8）
-#
-# ★ PMX 共享：motioncap 需要读 editVMD 上传的 PMX（storage/models/...），
-#   因此两端挂同一个宿主机目录（app 挂 /data/storage，motioncap 挂只读）。
-#   路径换算由 EDITVMD_MOCAP_PMX_PATH_MAP 完成，见 .env.example。
+# ★ 数据持久化（全部在本目录内，可整体打包搬迁）
+#   - ./storage      上传的 PMX / 视频 / 生成的 VMD / AI 工作区
+#   - ./mocap_data   动捕任务产物（上传视频 + 导出 VMD）
+#   - 命名卷 pgdata  数据库（`down` 不丢，只有 `down -v` 才删）
 
 services:
   # ---------------------------------------------------------------- 数据库
   db:
     image: postgres:16-alpine
-    container_name: editvmd-db
     restart: unless-stopped
     environment:
       POSTGRES_USER: editvmd
@@ -46,9 +49,6 @@ services:
       POSTGRES_DB: editvmd
       # 中文 / 日文骨骼名要按字符比较，统一 UTF8
       POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
-    ports:
-      # ★ 只为本机 `bash scripts/dev.sh` 开发保留；纯部署可删掉
-      - "55432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -60,10 +60,7 @@ services:
   # ---------------------------------------------------------------- 动作 / 表情生成（纯 CPU）
   text2motion:
     image: ghcr.io/arthur-9527/text2motion:latest
-    container_name: text2motion
     restart: unless-stopped
-    ports:
-      - "8100:8100"
     environment:
       # ONNX 推理线程数（小机器可降到 2）
       T2M_ONNX_THREADS: "4"
@@ -88,17 +85,20 @@ services:
   # ---------------------------------------------------------------- 视频动捕（本地 GPU）
   motioncap:
     image: ghcr.io/arthur-9527/motioncap:cu118
-    container_name: motioncap
     restart: unless-stopped
-    ports:
-      - "8300:8300"
     environment:
       MOCAP_DEVICE: cuda
     volumes:
       # ★ 只读挂载 editVMD 的 storage，供 motioncap 读取目标 PMX。
       #   与 app 的 ./storage:/data/storage 指向同一宿主机目录。
       - ./storage:/shared/editvmd-storage:ro
-    # GPU 声明（需要 nvidia-container-toolkit）
+      # ★ 版权模型（镜像内不含，必须逐个挂载子目录）
+      - ./mocap_models/body_models:/app/models/body_models:ro
+      - ./mocap_models/mano_v1_2:/app/models/mano_v1_2:ro
+      - ./mocap_models/hamer:/app/models/hamer:ro
+      # ★ 动捕任务产物（上传视频 + 导出 VMD），持久化到宿主机
+      - ./mocap_data:/app/data
+    # GPU 声明（需要 nvidia-container-toolkit；显存 ≥ 12GB）
     deploy:
       resources:
         reservations:
@@ -122,9 +122,9 @@ services:
   # ---------------------------------------------------------------- 应用（Web + API）
   app:
     image: ghcr.io/arthur-9527/editvmd:latest
-    container_name: editvmd-app
     restart: unless-stopped
     ports:
+      # ★ 唯一对外暴露的端口
       - "8200:8200"
     # ★ 只放 Key（AI / Metaso）；路径统一由下面 environment 覆盖
     env_file:
@@ -138,14 +138,15 @@ services:
       IS_SANDBOX: "1"
       # ---- 远端推理服务（compose 服务名互访）----
       EDITVMD_GEN_URL: http://text2motion:8100
-      # offline 模式：视频动捕走本地 motioncap
+      # 离线模式：视频动捕走本地 motioncap
       EDITVMD_MOCAP_MODE: offline
       EDITVMD_MOCAP_URL: http://motioncap:8300
-      # ★ PMX 路径换算：本机 storage 前缀 = motioncap 容器内挂载前缀
-      #   （compose 里 ./storage 挂到 motioncap 的 /shared/editvmd-storage）
-      EDITVMD_MOCAP_PMX_PATH_MAP: ${EDITVMD_MOCAP_PMX_PATH_MAP:-}
+      # ★ PMX 路径换算：app 容器内 storage 前缀 = motioncap 容器内挂载前缀
+      #   （app 的 storage 在容器内是 /data/storage；compose 里 ./storage 挂到
+      #     motioncap 的 /shared/editvmd-storage）
+      EDITVMD_MOCAP_PMX_PATH_MAP: ${EDITVMD_MOCAP_PMX_PATH_MAP:-/data/storage=/shared/editvmd-storage}
     volumes:
-      # ★ 绑定到仓库下的 ./storage：文件可见、可备份，与 dev.sh 共用同一份数据
+      # ★ 绑定到本目录下的 ./storage：文件可见、可备份
       - ./storage:/data/storage
       - claude_cfg:/app/backend/.claude
     depends_on:

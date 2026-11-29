@@ -2,106 +2,189 @@
 
 在线 VMD（MMD 动作）编辑器：在浏览器里导入 PMX 模型、编辑动作关键帧、生成并导出 VMD。
 
-- 导入 PMX 渲染、导入 VMD 回放、导出 VMD（字节级 roundtrip）
+- 导入 PMX 渲染、导入 VMD 回放、导出 VMD
 - 多行 dope sheet 时间轴 + 逐通道 Bézier 曲线编辑
-- 关键帧增删改、30 步撤销重做、刷新后断点继续
+- 关键帧增删改、撤销重做、刷新后断点继续
 - 一句话生成动作 / 表情，或上传参考视频生成动作
 - 侧边栏 AI 助手，可直接操作编辑器
 
-## 快速开始
+---
 
-动作 / 表情生成与视频动捕已拆成**独立推理服务**，通过 HTTP 与本项目协作
-（本项目不再内嵌任何推理栈）。按机器是否有 NVIDIA 显卡选择部署方式：
+## 一、选择部署方式
 
-### 方式一：有显卡（本地离线动捕）
+| 方式 | 适用情况 | 视频动捕 | 显卡 |
+|---|---|---|---|
+| **离线版**（推荐） | 本机有 NVIDIA 显卡，全程不联网 | 本地 `motioncap` 容器（CUDA） | **显存 ≥ 12GB** |
+| **在线版** | 任意机器、无显卡 | 云端 AnimChar | 不需要 |
+
+> 两种方式都只对外暴露 `8200` 端口，浏览器打开 **http://localhost:8200** 即可使用。
+
+---
+
+## 二、离线版部署（有显卡，显存 ≥ 12GB）
+
+### 第 1 步：确认显卡与显存
 
 ```bash
-cp .env.example .env                                  # 按需填 API Key，其余保持默认
-docker compose -f docker-compose-offline.yml up -d
+nvidia-smi
 ```
 
-视频动捕走本地 `motioncap` 容器（FlowHMR + CUDA），mp4 按目标 PMX 直接导出 VMD。
-需要先装好 `nvidia-container-toolkit`（见 `docker-compose-offline.yml` 顶部说明）。
+- 能看到显卡信息；
+- **显存（Memory）≥ 12GB**。显存不足时视频动捕会因 OOM 失败。
 
-### 方式二：无显卡（云端动捕，任何机器可跑）
+### 第 2 步：安装并启用 NVIDIA 容器运行时
 
 ```bash
-cp .env.example .env                                  # 按需填 API Key，其余保持默认
-docker compose -f docker-compose-online.yml up -d
+sudo apt install -y nvidia-container-toolkit
+sudo nvidia-ctk runtime configure --runtime=docker
+sudo systemctl restart docker
 ```
 
-视频动捕走云端 AnimChar（先出 `.glb`，再由本地 glb2vmd 转 VMD），零 GPU 依赖。
+验证容器能用上显卡（能打印出显卡表格即成功）：
 
-打开 **http://localhost:8200**。
+```bash
+docker run --rm --gpus all ubuntu:22.04 nvidia-smi
+```
 
-> 两份 compose 都会一并启动 `text2motion`（动作 / 表情生成，纯 CPU）；若宿主机上
-> 已有同名独立容器，请先 `docker rm -f text2motion motioncap` 避免容器名冲突。
+### 第 3 步：确认所需镜像已在本地
 
-### 方式三：从源码构建（开发 / 自定义）
+离线环境不联网拉镜像，请提前用 `docker load` 导入以下 4 个镜像：
+
+| 镜像 | 用途 | 大小 |
+|---|---|---|
+| `ghcr.io/arthur-9527/editvmd:latest` | Web + API（含前端） | 656MB |
+| `ghcr.io/arthur-9527/text2motion:latest` | 动作 / 表情生成（纯 CPU） | 1.89GB |
+| `ghcr.io/arthur-9527/motioncap:cu118` | 视频动捕（CUDA 11.8） | 35GB |
+| `postgres:16-alpine` | 数据库 | 420MB |
+
+检查是否齐全：
+
+```bash
+docker images | grep -E 'arthur-9527|postgres'
+```
+
+### 第 4 步：准备版权模型
+
+SMPL / SMPL-H / MANO / HaMeR 模型有版权限制，镜像内不包含，需自行放入本目录的 `./mocap_models`：
+
+```
+mocap_models/
+├── body_models/    → 挂载到容器 /app/models/body_models
+├── mano_v1_2/      → 挂载到容器 /app/models/mano_v1_2
+└── hamer/          → 挂载到容器 /app/models/hamer
+```
+
+> 缺失时视频动捕会报 `RuntimeError: missing model files: ...`。
+> 下载来源：SMPL / SMPL-H 见 https://smpl.is.tue.mpg.de ，MANO 见 https://mano.is.tue.mpg.de 。
+
+### 第 5 步：启动
+
+```bash
+cp .env.example .env          # 可选：填 AI / Metaso Key，其余保持默认
+docker compose -f docker-compose-offline.yml up -d --pull never --no-build
+```
+
+- `--pull never --no-build`：只用本地镜像，绝不联网拉取，缺镜像会立刻报错。
+
+查看状态（首次启动 `motioncap` 加载大权重需 1~3 分钟，`starting` 属正常）：
+
+```bash
+docker compose -f docker-compose-offline.yml ps
+```
+
+全部 `healthy` 后，浏览器打开 **http://localhost:8200**。
+
+---
+
+## 三、在线版部署（无显卡）
 
 ```bash
 cp .env.example .env
-docker compose up -d --build                          # 约 5~10 分钟
+docker compose -f docker-compose-online.yml up -d
+docker compose -f docker-compose-online.yml ps      # 等待全部 healthy
 ```
 
-> 源码构建只构建 `app` 与 `db`；动作 / 表情生成仍由独立的 `text2motion` 服务承担，
-> 需要你另行准备并启动它（并让 `EDITVMD_GEN_URL` 指向它）。
+浏览器打开 **http://localhost:8200**。
 
+---
 
-### 配置
+## 四、配置（可选）
 
-所有配置都在仓库根目录的 `.env`（模板 `.env.example`，与 compose 文件同目录）：
+所有配置在仓库根目录的 `.env`（模板 `.env.example`）。**不填任何 Key 也能正常使用**编辑器、导入导出、动作库等基础功能。
 
 | 变量 | 必填 | 说明 |
 |---|---|---|
-| `EDITVMD_AI_API_KEY` | 否 | DeepSeek API Key；不填则 AI 助手不可用 |
+| `EDITVMD_AI_API_KEY` | 否 | DeepSeek API Key；不填则侧边栏 AI 助手不可用 |
 | `EDITVMD_METASO_API_KEY` | 否 | 文本 → 动作（MiniMax 图生视频） |
-| `EDITVMD_ANIMCHAR_API_KEY` | 否 | 视频 → 动作（动捕） |
+| `EDITVMD_ANIMCHAR_API_KEY` | 否 | 在线版视频 → 动作（动捕） |
 | `POSTGRES_PASSWORD` | 否 | 数据库密码，默认 `editvmd` |
 
-> 一个 Key 都不填也能用：编辑器、上传 / 导入 / 导出、动作库、断点继续等基础功能全部正常。
+> 修改 `.env` 后需重建应用容器才生效：
+> `docker compose -f docker-compose-offline.yml up -d --force-recreate app`
 
-### 数据
+---
 
-| 内容 | 位置 |
-|---|---|
-| 上传的模型 / VMD / 生成物 | `./storage`（绑定挂载，可直接备份） |
-| 数据库 | Docker 卷 `editvmd_pgdata` |
-| AI 会话配置 | Docker 卷 `editvmd_claude_cfg` |
+## 五、常用运维命令
 
-```bash
-docker compose logs -f app     # 查看日志
-docker compose down            # 停止（数据保留）
-docker compose down -v         # 停止并删除数据库
-```
-
-## 本地开发
+以下以离线版为例；在线版把 `-f docker-compose-offline.yml` 换成 `-f docker-compose-online.yml`。
 
 ```bash
-bash scripts/dev.sh        # 起数据库 + 后端(8200) + 前端(5173)
-bash scripts/dev.sh stop
+docker compose -f docker-compose-offline.yml logs -f app     # 查看日志
+docker compose -f docker-compose-offline.yml restart app     # 重启应用
+docker compose -f docker-compose-offline.yml stop            # 停止（数据保留）
+docker compose -f docker-compose-offline.yml down            # 停止并删除容器（数据保留）
 ```
 
-需要 Python 3.12 / pnpm / Docker；开发配置用 `backend/.env`。
+---
 
-> 本地开发时，动作 / 表情生成与动捕需要你**另行启动独立推理服务**
-> （`text2motion` / `motioncap`），并在 `backend/.env` 里把
-> `EDITVMD_GEN_URL` / `EDITVMD_MOCAP_URL` 指向它们（默认 `127.0.0.1:8100` / `:8300`）。
-> 服务不可达时 `dev.sh` 只打印警告，不阻断其余功能。
+## 六、数据与备份
 
-## 技术栈
+| 内容 | 位置 | 说明 |
+|---|---|---|
+| 上传的模型 / VMD / 生成物 | `./storage` | 直接 `cp -a` 备份 |
+| 动捕任务产物（离线版） | `./mocap_data` | 直接 `cp -a` 备份 |
+| 数据库 | Docker 命名卷 `pgdata` | 用 `pg_dump` 导出 |
 
-| 层 | 选型 |
-|---|---|
-| 前端 | Vite 7 + React 19 + TypeScript 5.9 |
-| 渲染 | [reze-engine](https://github.com/AmyangXYZ/reze-engine)（MIT，WebGPU） |
-| 后端 | Python 3.12 + FastAPI + Uvicorn |
-| 数据库 | PostgreSQL 16 + SQLAlchemy 2.0 |
-| 部署 | Docker Compose（app + Postgres；动作 / 表情 / 动捕为独立服务） |
+```bash
+# 备份数据库
+docker compose -f docker-compose-offline.yml exec -T db pg_dump -U editvmd editvmd > backup.sql
 
-## 许可证
+# 停止并删除数据库（⚠ 数据全丢）
+docker compose -f docker-compose-offline.yml down -v
+```
+
+---
+
+## 七、常见问题
+
+**Q：视频动捕报 `RuntimeError: missing model files: ...`？**
+A：版权模型没挂上。确认 `./mocap_models/{body_models,mano_v1_2,hamer}` 都存在，然后重建动捕容器：
+```bash
+docker compose -f docker-compose-offline.yml up -d --force-recreate motioncap
+```
+
+**Q：`motioncap` 一直是 `starting`，是不是挂了？**
+A：不是，它在加载数 GB 权重，首次 1~3 分钟正常。看日志确认：
+```bash
+docker compose -f docker-compose-offline.yml logs --tail=50 motioncap
+```
+
+**Q：动捕很慢或报显存不足（OOM）？**
+A：离线动捕要求显存 ≥ 12GB。显存不足请改用在线版（`docker-compose-online.yml`）。
+
+**Q：端口 8200 被占用？**
+A：改 compose 文件里 app 的 `"8200:8200"` 左侧宿主机端口，再重新 `up -d`。
+
+**Q：`docker compose ps` 里没有 GPU / `nvidia-smi` 报错？**
+A：NVIDIA 容器运行时没装好，回到「第 2 步」重新配置并 `sudo systemctl restart docker`。
+
+---
+
+## 八、许可证
 
 - **代码**：[MIT](LICENSE) © 2026 arthur-9527
 - **模型 / 动作库**（随官方 Docker 镜像提供，不随源码分发）：见 [ASSETS-LICENSE.md](ASSETS-LICENSE.md)
 - **渲染引擎** [reze-engine](https://github.com/AmyangXYZ/reze-engine)：MIT
 - **第三方依赖**：[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)
+
+> ⚠ `mocap_models/` 内为受版权许可限制的模型，请勿公开分发；`.env` 内含密钥，请勿提交到 Git。
