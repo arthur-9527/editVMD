@@ -112,10 +112,13 @@ class AIChannelHub:
             log.warning("[ai.sse] 客户端队列已满，丢弃消息: %s", client_id)
 
     async def send_to(self, client_id: str, msg_type: str, data: dict[str, Any]) -> None:
-        """只发给指定 client（握手 / 定向回执用）。"""
-        payload = json.dumps(
-            {"type": msg_type, "data": data}, ensure_ascii=False, default=str
-        )
+        """只发给指定 client（握手 / 定向回执用）。
+
+        ★ 必须用 `_sse_frame` 生成帧（带 `data: ` 前缀 + 结尾空行）。
+          裸 JSON 入队时 EventSource 会把它当成「未知字段行」静默丢弃 ——
+          这正是「发送后不实时显示、刷新才看到」的根因。
+        """
+        payload = _sse_frame(msg_type, data)
         async with self._lock:
             self._enqueue(client_id, payload)
 
@@ -123,11 +126,11 @@ class AIChannelHub:
         """session.py / manager.py 注入的 BroadcastFn。
 
         ★ `tool:call` 只发给该会话的订阅者；其余广播给所有客户端。
+        ★ 同样必须套 `_sse_frame`：否则 message:*/tool:call 全被浏览器丢弃。
         """
-        payload = json.dumps(
-            {"type": msg_type, "data": data}, ensure_ascii=False, default=str
-        )
+        payload = _sse_frame(msg_type, data)
         async with self._lock:
+
             if msg_type == "tool:call":
                 sid = str(data.get("session_id") or "")
                 targets = set(self._session_clients.get(sid, ())) or set(self._queues)
