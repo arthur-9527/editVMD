@@ -66,3 +66,6 @@ docker-compose.override.yml
 
 # 内部文档（技术细节，不公开；仅本地保留，也不进镜像）
 docs/
+
+# 本地测试/推理环境（脚本、compose、模型权重、mocap 产物，不入库）
+/test/
