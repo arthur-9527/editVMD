@@ -117,6 +117,82 @@ def delete_vmd(rel_path: str) -> None:
         path.unlink(missing_ok=True)
 
 
+# ---------------------------------------------------------------- 动作库文件（L2）
+#
+# ★ 与 L3 存盘（storage/vmd/）分开一个目录：两者生命周期不同，
+#   动作库是编辑缓存（频繁增删改），存盘是导入导出边界（冷数据）。
+#   id 用前端 ClipId（整份替换时不变）。
+
+
+def library_path(asset_id: str) -> Path:
+    return settings.library_dir / f"{asset_id}.vmd"
+
+
+def library_rel_path(asset_id: str) -> str:
+    """相对 storage 根的路径，落库用。"""
+    return f"library/{asset_id}.vmd"
+
+
+def write_library_vmd(asset_id: str, data: bytes) -> Path:
+    """整份写入 / 覆盖某个动作库条目（id 不变）。"""
+    path = library_path(asset_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def read_library_vmd(asset_id: str) -> bytes:
+    path = library_path(asset_id)
+    if not path.is_file():
+        raise FileNotFoundError(asset_id)
+    return path.read_bytes()
+
+
+def delete_library_vmd(asset_id: str) -> None:
+    path = library_path(asset_id)
+    if path.is_file():
+        path.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------- 历史版本 blob（撤销）
+#
+# ★ 按内容寻址：文件名就是 VMD 字节的 sha256，同内容只存一份。
+#   撤销历史里存的是 {clipId: sha256} 引用，取回时按 sha256 读这里的文件。
+#   与 L2 库文件的关系：每次写库文件顺手把同一份字节存进 blobs（去重），
+#   所以 blob 不是独立上传区，而是「写库文件的副产品」。
+
+
+def blob_path(sha256: str) -> Path:
+    return settings.blobs_dir / f"{sha256}.vmd"
+
+
+def blob_exists(sha256: str) -> bool:
+    return blob_path(sha256).is_file()
+
+
+def write_blob(sha256: str, data: bytes) -> Path:
+    """写入一份历史版本 blob（已存在同 sha256 则跳过，天然去重）。"""
+    path = blob_path(sha256)
+    if path.is_file():
+        return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def read_blob(sha256: str) -> bytes:
+    path = blob_path(sha256)
+    if not path.is_file():
+        raise FileNotFoundError(sha256)
+    return path.read_bytes()
+
+
+def delete_blob(sha256: str) -> None:
+    path = blob_path(sha256)
+    if path.is_file():
+        path.unlink(missing_ok=True)
+
+
 # ---------------------------------------------------------------- 视频捕捉（参考视频 → 动作）
 #
 # 目录布局（与 AI 会话目录彻底分开）：

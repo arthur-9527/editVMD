@@ -323,3 +323,122 @@ export function deleteVmd(id: string): Promise<{ ok: boolean }> {
 export function fetchVmdBytes(id: string): Promise<Uint8Array> {
   return getBytes(`/vmd/${id}/raw`);
 }
+
+// ---------------------------------------------------------------- 动作库（L2）
+//
+// 与 L3 存盘（/vmd/*）分开：动作库是本机编辑缓存，每条内容整体存一份 VMD 文件
+// + 一行 library_assets 索引。前端改完一条动作，就把该动作的**全量字节**整体替换。
+//
+//   GET    /library                   列表（只有元数据，启动时拉进缓存）
+//   GET    /library/{id}/raw          取某条动作字节
+//   GET    /library/blob/{sha256}     按内容指纹取某一版历史字节（撤销用）
+//   POST   /library                   新建（从 L3 导入 / AI / 动捕）
+//   PUT    /library/{id}              整份替换该动作（id 不变）
+//   DELETE /library/{id}              删除
+//
+// ★ blob 不需要前端单独上传：每次 PUT / POST 写库文件时，服务端顺手把同一份
+//   字节按 sha256 存进 storage/blobs/（同内容只存一份）。历史快照里只记
+//   `{clipId: sha256}` 引用，撤销时用这里的 fetchBlobBytes 取回旧版本。
+
+export type LibraryOrigin = "imported" | "ai" | "mocap";
+
+export interface LibraryAsset {
+  id: string;
+  name: string;
+  origin: LibraryOrigin;
+  size_bytes: number;
+  sha256: string | null;
+  frame_count: number | null;
+  bone_count: number | null;
+  morph_count: number | null;
+  /** 来源存盘行（从 L3 导入时记；AI / 动捕生成为空） */
+  l3_asset_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** 列出全部动作库条目（元数据）。启动时一次性拉进前端缓存。 */
+export function listLibrary(): Promise<LibraryAsset[]> {
+  return getJson<LibraryAsset[]>("/library");
+}
+
+/** 取某条动作库动作的 VMD 字节。 */
+export function fetchLibraryBytes(id: string): Promise<Uint8Array> {
+  return getBytes(`/library/${id}/raw`);
+}
+
+/** 新建动作库条目（整份字节）。 */
+export async function createLibrary(payload: {
+  id?: string;
+  name: string;
+  origin?: LibraryOrigin;
+  bytes: Uint8Array | ArrayBuffer;
+  l3AssetId?: string;
+}): Promise<LibraryAsset> {
+  const sha256 = await sha256Hex(toArrayBuffer(payload.bytes));
+  return postJson<LibraryAsset>("/library", {
+    id: payload.id,
+    name: payload.name,
+    origin: payload.origin ?? "imported",
+    data_base64: bytesToBase64(payload.bytes),
+    l3_asset_id: payload.l3AssetId,
+    sha256,
+  });
+}
+
+/**
+ * **整份替换**某条动作库动作（id 不变）。
+ *
+ * ★ 前端改完一条动作就调它：把该动作的全量 VMD 字节发过去，服务端覆盖文件 + 更新行。
+ */
+export async function putLibrary(
+  id: string,
+  payload: { bytes: Uint8Array | ArrayBuffer; name?: string },
+): Promise<LibraryAsset> {
+  const sha256 = await sha256Hex(toArrayBuffer(payload.bytes));
+  return putJson<LibraryAsset>(`/library/${encodeURIComponent(id)}`, {
+    name: payload.name,
+    data_base64: bytesToBase64(payload.bytes),
+    sha256,
+  });
+}
+
+/**
+ * 按内容指纹取回某一版历史动作字节（撤销用）。
+ *
+ * `sha256` 形如 64 位十六进制；相同内容在各步历史里重复出现也只存一份。
+ */
+export function fetchBlobBytes(sha256: string): Promise<Uint8Array> {
+  return getBytes(`/library/blob/${encodeURIComponent(sha256)}`);
+}
+
+/**
+ * 只改动作库条目的名字，**不碰文件字节**。
+ *
+ * ★ 为什么不能拿 `putLibrary` 代替
+ *   PUT 会用「前端手里的内容」重写库文件；改名时前端手里的 clip 未必是
+ *   磁盘上那一版（例如只加载了可见区间、或解析重排过），一次改名就可能
+ *   静默截断用户的文件。PATCH 只更新 `name` 一列。
+ */
+export function renameLibrary(id: string, name: string): Promise<LibraryAsset> {
+  return patchJson<LibraryAsset>(`/library/${encodeURIComponent(id)}`, { name });
+}
+
+export function deleteLibrary(id: string): Promise<{ ok: boolean }> {
+  return del(`/library/${encodeURIComponent(id)}`);
+}
+
+/**
+ * 把一份历史版本正文按内容指纹存进后端 blob 区（幂等）。
+ *
+ * ★ 绝大多数版本的正文是 `PUT /library/{id}` 的副产品，不需要单独调；
+ *   只有「撤销后会成为库版本、但不经过 PUT」的中间版本才要补一次
+ *   （见 `io/blobs.ts` 的 `pushMissing`）。
+ */
+export function putBlob(sha256: string, bytes: Uint8Array | ArrayBuffer): Promise<{
+  ok: boolean;
+  sha256: string;
+  existed: boolean;
+}> {
+  return postJson("/library/blob", { sha256, data_base64: bytesToBase64(bytes) });
+}

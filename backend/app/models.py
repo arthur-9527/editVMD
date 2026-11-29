@@ -96,6 +96,50 @@ class VmdAsset(Base):
     __table_args__ = (Index("ix_vmd_origin", "origin"),)
 
 
+# ---------------------------------------------------------------- 动作库（L2）
+
+
+class LibraryAsset(Base):
+    """动作库（L2）里的一条动作。
+
+    与 `VmdAsset`（L3 存盘）的分工
+    -----------------------------
+      L2 动作库是本机的**编辑缓存**：来源有「从 L3 导入 / AI 生成 / 动捕生成」，
+        是编辑器日常增删改的对象。
+      L3 存盘是**导入导出边界**：所有动作要进 / 出系统都必须经过它。
+
+    两者生命周期不同，故**分表、分目录**，不共用一张表：
+      L2 文件落 storage/library/<id>.vmd
+      L3 文件落 storage/vmd/<id>.vmd
+
+    更新语义：前端改完一条动作，就把该动作的**全量字节**整体替换过来
+    （`PUT /api/library/{id}`），服务端只覆盖文件 + 更新本行，不做解析 / 合并。
+    """
+
+    __tablename__ = "library_assets"
+
+    # 前端 ClipId（随动作库条目走；整份替换时 id 不变）
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    # 来源：imported（从 L3 导入）/ ai（AI 生成）/ mocap（动捕生成）
+    origin: Mapped[str] = mapped_column(String(16), nullable=False, default="imported")
+    # storage/library/<id>.vmd（相对 storage 根）
+    rel_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    frame_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    bone_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    morph_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 来源存盘行（从 L3 导入时记；AI / 动捕生成为空）
+    l3_asset_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_now, onupdate=_now, nullable=False
+    )
+
+    __table_args__ = (Index("ix_library_updated", "updated_at"),)
+
+
 # ---------------------------------------------------------------- 视频资源（参考视频 → 动作）
 
 
@@ -194,7 +238,13 @@ class HistoryStep(Base):
     snapshot: Mapped[dict] = mapped_column(JSONB, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
 
-    __table_args__ = (Index("ix_history_kind_seq", "kind", "seq"),)
+    __table_args__ = (
+        Index("ix_history_kind_seq", "kind", "seq"),
+        # ★ 唯一约束：让写入可以走 `ON CONFLICT (kind, seq) DO UPDATE`（UPSERT），
+        #   只覆盖变的那几步，不必每次保存都 DELETE 全表再逐条重插。
+        #   名字与 migrations.py v5 里的 CREATE UNIQUE INDEX 保持一致。
+        Index("uq_history_kind_seq", "kind", "seq", unique=True),
+    )
 
 
 # ---------------------------------------------------------------- AI 会话（镜像层）

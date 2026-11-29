@@ -34,7 +34,7 @@ from .db import engine
 log = logging.getLogger("editvmd.db.migrations")
 
 # 目标版本：改迁移时同步 +1
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 5
 
 # (版本号, 说明, SQL 列表)
 #   * 同一版本的 SQL 在一个事务里执行，失败整版回滚，不留半成品
@@ -59,6 +59,27 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             "ALTER TABLE video_assets ADD COLUMN IF NOT EXISTS session_id VARCHAR(64)",
             "ALTER TABLE video_assets ADD COLUMN IF NOT EXISTS parent_video_id VARCHAR(32)",
             "CREATE INDEX IF NOT EXISTS ix_video_session ON video_assets (session_id)",
+        ],
+    ),
+    (
+        4,
+        "动作库（L2）：新表 library_assets 由 create_all 建，这里只做版本对齐",
+        # 新表结构完全由 ORM 定义（models.LibraryAsset），create_all 对新库 / 老库
+        # 都会把缺失的表建出来，天然幂等，故本版无需手写 DDL。
+        [],
+    ),
+    (
+        5,
+        "history_steps 加 UNIQUE(kind, seq)：写入从「清空重插」改为 UPSERT",
+        # ★ 加唯一约束前先删掉历史遗留的重复 (kind, seq) 行（保留 id 最大的那条），
+        #   否则 CREATE UNIQUE INDEX 会失败。老库里正常不会有重复，此步是防御。
+        # 有了唯一约束，写历史就能走 ON CONFLICT DO UPDATE，只覆盖变的那几步，
+        # 不再每次保存 DELETE 全表再逐条重插（曾是 ~92MB 写库量的来源）。
+        [
+            "DELETE FROM history_steps a USING history_steps b "
+            "WHERE a.id > b.id AND a.kind = b.kind AND a.seq = b.seq",
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_history_kind_seq "
+            "ON history_steps (kind, seq)",
         ],
     ),
 ]

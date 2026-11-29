@@ -215,7 +215,23 @@ class Settings(BaseSettings):
 
     @property
     def vmd_dir(self) -> Path:
+        """L3 存盘 VMD 目录（导入导出边界）。"""
         return self.storage_root / "vmd"
+
+    @property
+    def library_dir(self) -> Path:
+        """L2 动作库文件目录（与 L3 的 storage/vmd 分开，互不干扰）。"""
+        return self.storage_root / "library"
+
+    @property
+    def blobs_dir(self) -> Path:
+        """历史版本（撤销）blob 目录：按内容寻址 storage/blobs/<sha256>.vmd。
+
+        ★ 文件名就是 VMD 文件字节的 sha256，所以「同内容只存一份」由文件名
+          天然保证：30 步撤销历史里绝大多数动作内容没变，同一个 sha256
+          反复出现也只落一份，不会随历史步数膨胀。
+        """
+        return self.storage_root / "blobs"
 
     @property
     def ai_base_url(self) -> str:
@@ -246,6 +262,8 @@ class Settings(BaseSettings):
         """启动时确保存储目录存在，并把 pose.png 落到 media 根。"""
         self.models_dir.mkdir(parents=True, exist_ok=True)
         self.vmd_dir.mkdir(parents=True, exist_ok=True)
+        self.library_dir.mkdir(parents=True, exist_ok=True)
+        self.blobs_dir.mkdir(parents=True, exist_ok=True)
         self.ai_workdir.mkdir(parents=True, exist_ok=True)
         self.media_dir.mkdir(parents=True, exist_ok=True)
         self.media_videos_dir.mkdir(parents=True, exist_ok=True)

@@ -29,7 +29,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .config import _REPO_ROOT, settings
 from .db import init_db, wait_for_db
-from .routers import assets, media, workspace
+from .routers import assets, library, media, workspace
 from .ai import router as ai_router
 
 APP_NAME = "editVMD"
@@ -91,6 +91,8 @@ app.add_middleware(
 )
 
 app.include_router(assets.router)
+# 动作库（L2）：/api/library/*（列表 / 取字节 / 整份替换 / 新建 / 删除）
+app.include_router(library.router)
 app.include_router(workspace.router)
 # 视频捕捉：/api/media/capture/videos/*（上传 / 列表 / Range 预览 / 生成 / 删除）
 app.include_router(media.router)

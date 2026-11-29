@@ -85,6 +85,17 @@ import { clipFingerprint } from "./lib/clip-hash.ts";
 import { oneShotEndFrame } from "./lib/video-playback.ts";
 import { bytesToBase64 } from "./io/api.ts";
 import { loadWorkspace, saveWorkspace, seedRevision } from "./io/workspace.ts";
+import {
+  markLibrarySynced,
+  removeLibraryFromBackend,
+  renameLibraryInBackend,
+  resetLibrarySync,
+  syncProjectLibrary,
+} from "./io/library-sync.ts";
+
+import { remember as rememberClipBlob } from "./io/blobs.ts";
+
+
 import { AssetPicker } from "./ui/left/AssetPicker.tsx";
 import { useGpuCheck } from "./hooks/useGpuCheck.ts";
 import { useEngineCallbacks, usePhysicsReset } from "./engine/EngineBridge.tsx";
@@ -1026,9 +1037,13 @@ function StudioShell() {
 
       // 本地名先改，UI 立刻响应（即使后面硬盘同步失败也不影响改名意图）
       renameLibraryClip(clipId, name);
+      // ★ 动作库（L2）行也要改名：走 PATCH，只改 name 列、不碰文件字节
+      void renameLibraryInBackend(clipId, name);
 
       if (!entry.assetId) return; // 只活在动作库里，没有硬盘文件要同步
+
       if (!systemAvailable) {
+
         setStatus("error", "后端未连接：名字只改在动作库，硬盘上的文件未同步");
         return;
       }
@@ -1169,8 +1184,10 @@ function StudioShell() {
     engineHandleRef.current?.clearCamera();
     setSelection({ kind: "none" });
     // 注意：这里只清编排，模型仍留在引擎里 —— 不要动 engineHasModel。
+
     setStatus("idle", "已清空所有轨道上的动作，模型已回到初始姿态");
   }, [project, commitProject, enterRestPose, setSelection, setStatus]);
+
 
   // ---------------------------------------------------------------- 编辑操作
   const effectiveFrames = useCallback((): number[] => {
@@ -2255,6 +2272,10 @@ function StudioShell() {
         }
       }
       removeLibraryClip(clipId);
+      // ★ 后端动作库也要删（否则刷新后「复活」）。失败不阻塞 UI。
+      void removeLibraryFromBackend(clipId).catch(() => {
+        /* 后端不可用：本地已删，下次同步会对齐 */
+      });
     },
     [project.library, removeLibraryClip, setPlaying, clearRange, setStatus],
   );
@@ -2274,6 +2295,9 @@ function StudioShell() {
           setPlaying(false);
           clearRange();
           removeLibraryClip(entry.id);
+          void removeLibraryFromBackend(entry.id).catch(() => {
+            /* 后端不可用：本地已删 */
+          });
         }
         videoLibraryRef.current.delete(id);
         importedVideoRef.current.delete(id);
@@ -2588,6 +2612,18 @@ function StudioShell() {
 
       const ws = await pickWorkspace();
       if (ws) applyWorkspace(ws.project, ws.activeId, ws.frame, ws.sel, ws.source, ws.mode);
+      // ★ 恢复后立刻登记「后端已是最新」，否则自动保存会把整库再推一遍。
+      //   指纹按 clip 内容算（与 PUT 落盘口径一致），推送差集因此为空。
+      if (ws) {
+        resetLibrarySync();
+        for (const entry of ws.project.library) {
+          void rememberClipBlob(entry.clip).then((hash) => {
+            if (hash) markLibrarySynced(entry.id, hash);
+          });
+        }
+      }
+
+
 
       // ---------------------------------------------------------------- 自动重载模型
       //
@@ -2669,6 +2705,28 @@ function StudioShell() {
     // 刻意不依赖 currentFrame：播放时它每帧都变，会把防抖计时器一直重置
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project, activeClipId, selection, cameraSelected, timelineMode, pastSteps, futureSteps]);
+
+  /**
+   * 动作库（L2）写回后端。
+   *
+   * ★ 需求：「用户操作动作库 VMD 时，把动作 id + 全量 VMD 数据发到后端，
+   *   直接替换后端 vmd 文件」。
+   *   这里与上一次的工程做差集，只把**新增 / 内容变化**的条目 `PUT /library/{id}`；
+   *   没变的条目一个请求都不发（指纹比对），所以自动保存不会每次都推全库。
+   */
+  const syncedLibraryProjectRef = useRef<Project | null>(null);
+  useEffect(() => {
+    if (!restoredRef.current) return;
+    const prev = syncedLibraryProjectRef.current;
+    syncedLibraryProjectRef.current = project;
+    void syncProjectLibrary(project, prev)
+      .then((n) => {
+        if (n > 0) setSystemAvailable(true);
+      })
+      .catch(() => setSystemAvailable(false));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project]);
+
 
   // ---------------------------------------------------------------- 派生
   const clipBoneNames = useMemo(() => Object.keys(clip.boneTracks).sort(), [clip]);

@@ -108,6 +108,22 @@ export interface LibraryClip {
    *   保留是为了读旧存档时不至于丢字段。
    */
   dirty?: boolean;
+  /**
+   * 当前 `clip` 正文的**内容指纹**（SHA-256 十六进制）。
+   *
+   * ★ 这是「历史 / 工程只存引用」的锚点：
+   *   撤销历史里不再内嵌整份关键帧，只存 `{ id, clipHash }`；
+   *   正文按 hash 落在后端 `storage/blobs/<sha256>.vmd`，
+   *   30 步历史里同一版本被多步共享时只占一份空间。
+   *
+   * ★ 与 `savedHash` 的区别（两者都叫 hash，但量的东西不同）：
+   *   `clipHash`  每次内容变化都要重算，是「历史版本」的寻址键；
+   *   `savedHash` 只在存盘成功那一刻写入，是「上次同步」的比对基准。
+   *   内容改了但没存盘时：`clipHash` 变、`savedHash` 不变 —— 正是要的。
+   *
+   * 缺省（旧存档）表示「还没算过」：下次保存前由调用方补齐。
+   */
+  clipHash?: string;
 }
 
 /**
