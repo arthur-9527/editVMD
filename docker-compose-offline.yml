@@ -4,11 +4,19 @@
 #   2) docker compose -f docker-compose-offline.yml up -d --pull never --no-build
 #   3) 浏览器打开 http://localhost:8200
 #
-# ★ 显存要求：显卡显存 ≥ 12GB
-#   视频动捕（FlowHMR + HaMeR 等）需同时驻留显存，显存不足会 OOM。
+# ★ 显存要求：默认以「低显存档」运行（把 CUDA 可见显存伪装成 8G，
+#   让 FlowHMR 跳过 full 档，峰值压到 ~8G）。实测不加低显存钩子会把
+#   24G 显卡吃满。显存 ≥ 8GB 即可运行，12GB+ 更稳。
+#   档位由 MOTIONCAP_VRAM_GB 控制（例如 4 / 8 / 12），compose 已默认 8。
+#   ★ 低显存钩子依赖本目录的 ./tools/lowvram。
+#
+# ★ 版权模型 + 低显存钩子：下载分发包（约 2.6GB）解压到本目录即可：
+#     curl -L -o editvmd.zip https://mmdarthur9527.oss-cn-hangzhou.aliyuncs.com/editvmd.zip
+#     unzip -o editvmd.zip -d .      # 得到 ./mocap_models 与 ./tools/lowvram
+#   注意：该分发包**不含 Docker 镜像**，离线机器仍需 docker load 导入。
 #
 # ★ 前置条件（本机已装好 Docker；离线不联网拉取镜像）
-#     1) NVIDIA 显卡 + 驱动（显存 ≥ 12GB）
+#     1) NVIDIA 显卡 + 驱动（显存 ≥ 8GB，推荐 12GB+）
 #     2) nvidia-container-toolkit
 #        sudo apt install -y nvidia-container-toolkit
 #        sudo nvidia-ctk runtime configure --runtime=docker
@@ -18,15 +26,17 @@
 # ★ 所需镜像（须已在本地；离线环境请提前 docker load 导入）
 #       ghcr.io/arthur-9527/editvmd:latest       Web + API（含前端）       656MB
 #       ghcr.io/arthur-9527/text2motion:latest   动作 / 表情生成（纯 CPU） 1.89GB
-#       ghcr.io/arthur-9527/motioncap:cu118      视频动捕（CUDA 11.8）     35GB
+#       ghcr.io/arthur-9527/motioncap:latest     视频动捕（CUDA 11.8）     35GB
 #       postgres:16-alpine                       数据库                    420MB
 #     查看：docker images | grep -E 'arthur-9527|postgres'
+#   （motioncap 本地若为 v0.1.0，与本镜像同一 ID，可改 image 为 :v0.1.0）
 #
 # ★ 版权模型（镜像内不含，必须放在本目录 ./mocap_models 下）
 #       ./mocap_models/body_models  → /app/models/body_models
 #       ./mocap_models/mano_v1_2    → /app/models/mano_v1_2
 #       ./mocap_models/hamer        → /app/models/hamer
-#   缺失时视频动捕会报：RuntimeError: missing model files: ...
+#   ★ 三个子目录来自下方「版权模型 + 低显存钩子」分发包，解压到本目录后即存在；
+#     这里逐个挂子目录，缺失时视频动捕会报：RuntimeError: missing model files: ...
 #   注意：必须逐个挂子目录，整挂 /app/models 会遮蔽镜像自带的公开权重
 #   （flowhmr / vggt / sam-3d-body / yolox / characters）。
 #
@@ -84,11 +94,21 @@ services:
 
   # ---------------------------------------------------------------- 视频动捕（本地 GPU）
   motioncap:
-    image: ghcr.io/arthur-9527/motioncap:cu118
+    image: ghcr.io/arthur-9527/motioncap:latest
     restart: unless-stopped
     environment:
       MOCAP_DEVICE: cuda
+      # ★ 低显存模式：把 CUDA 可见总量伪装成 8G，让 flowhmr 跳过 full 档，
+      #   峰值被压在 ~8G，不再吃满整卡（实测不加时会把 24G 吃满）。
+      #   注意：镜像内不含 lowvram 钩子，必须配合下方 volumes 把钩子目录挂进去。
+      MOTIONCAP_VRAM_GB: "${MOTIONCAP_VRAM_GB:-8}"
+      # 镜像默认 PYTHONPATH=/app；这里追加钩子目录，Python 启动时 site 模块
+      # 才会自动 import 该目录下的 sitecustomize.py 并生效。
+      PYTHONPATH: /app:/app/tools/lowvram
     volumes:
+      # ★ 低显存钩子（宿主 ./tools/lowvram → 容器），只读，来自分发包 tools/。
+      #   缺了这个挂载，MOTIONCAP_VRAM_GB 不会生效（镜像里没有 /app/tools）。
+      - ./tools/lowvram:/app/tools/lowvram:ro
       # ★ 只读挂载 editVMD 的 storage，供 motioncap 读取目标 PMX。
       #   与 app 的 ./storage:/data/storage 指向同一宿主机目录。
       - ./storage:/shared/editvmd-storage:ro
@@ -98,7 +118,7 @@ services:
       - ./mocap_models/hamer:/app/models/hamer:ro
       # ★ 动捕任务产物（上传视频 + 导出 VMD），持久化到宿主机
       - ./mocap_data:/app/data
-    # GPU 声明（需要 nvidia-container-toolkit；显存 ≥ 12GB）
+    # GPU 声明（需要 nvidia-container-toolkit；显存 ≥ 8GB，推荐 12GB+）
     deploy:
       resources:
         reservations:

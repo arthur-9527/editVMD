@@ -19,6 +19,10 @@
 # ★ 数据持久化（全部在本目录内，可整体打包搬迁）
 #   - ./storage      上传的 PMX / 视频 / 生成的 VMD / AI 工作区
 #   - 命名卷 pgdata  数据库（`down` 不丢，只有 `down -v` 才删）
+#
+# ★ 与离线版的区别
+#   在线版不需要 NVIDIA 显卡，也不挂载 motioncap / mocap_models / tools，
+#   部署包 editvmd.zip 里若带了 mocap_models、tools、mocap_data 可忽略。
 
 services:
   # ---------------------------------------------------------------- 数据库
@@ -83,7 +87,8 @@ services:
       IS_SANDBOX: "1"
       # ---- 远端推理服务（compose 服务名互访）----
       EDITVMD_GEN_URL: http://text2motion:8100
-      # 在线模式：视频动捕走云端 AnimChar（不需要 motioncap）
+      # 在线模式：视频动捕走云端 AnimChar（先出 .glb，再由本地 glb2vmd 转 VMD）
+      # 需要 .env 里填写 EDITVMD_ANIMCHAR_API_KEY
       EDITVMD_MOCAP_MODE: online
     volumes:
       # ★ 绑定到本目录下的 ./storage：文件可见、可备份

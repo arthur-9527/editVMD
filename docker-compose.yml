@@ -1,8 +1,13 @@
-# editVMD 本地部署（单容器 + Postgres）
+# editVMD 从源码构建（开发 / 自定义）· 单容器 + Postgres
 #
-#   cp backend/.env.example backend/.env     # 按需填 EDITVMD_AI_API_KEY
+#   cp .env.example .env                    # 按需填 EDITVMD_AI_API_KEY
 #   docker compose up -d --build
 #   打开 http://localhost:8200
+#
+# ★ 用途：本机有源码、想自行构建镜像时使用（配置文件见仓库根 .env.example）。
+#   仅用官方镜像一键部署请改用：
+#     docker-compose-offline.yml（有 NVIDIA 显卡，本地动捕）
+#     docker-compose-online.yml （无显卡，云端动捕）
 #
 # ★ 单容器形态：后端 FastAPI 直接托管前端 dist，页面与 /api 同源，
 #   WebSocket（/api/ai/ws）无需反向代理。
@@ -40,7 +45,7 @@ services:
     ports:
       - "8200:8200"
     # ★ 只放 Key（AI / Metaso / AnimChar）；路径统一由下面 environment 覆盖
-    #   模板见仓库根目录的 .env.example（与 docker-compose.yml 同目录）
+    #   模板见仓库根目录的 .env.example（与本文件同目录）
     env_file:
       - path: ./.env
         required: false

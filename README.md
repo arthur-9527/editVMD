@@ -14,14 +14,16 @@
 
 | 方式 | 适用情况 | 视频动捕 | 显卡 |
 |---|---|---|---|
-| **离线版**（推荐） | 本机有 NVIDIA 显卡，全程不联网 | 本地 `motioncap` 容器（CUDA） | **显存 ≥ 12GB** |
+| **离线版**（推荐） | 本机有 NVIDIA 显卡，全程不联网 | 本地 `motioncap` 容器（CUDA） | **显存 ≥ 8GB**（推荐 12GB+） |
 | **在线版** | 任意机器、无显卡 | 云端 AnimChar | 不需要 |
 
 > 两种方式都只对外暴露 `8200` 端口，浏览器打开 **http://localhost:8200** 即可使用。
+>
+> 另有一个 `docker-compose.yml`（从源码构建，开发 / 自定义用），普通用户无需关心。
 
 ---
 
-## 二、离线版部署（有显卡，显存 ≥ 12GB）
+## 二、离线版部署（有显卡，显存 ≥ 8GB）
 
 ### 第 1 步：确认显卡与显存
 
@@ -30,7 +32,8 @@ nvidia-smi
 ```
 
 - 能看到显卡信息；
-- **显存（Memory）≥ 12GB**。显存不足时视频动捕会因 OOM 失败。
+- **显存（Memory）≥ 8GB**（推荐 12GB+）。默认启用「低显存档」，把 CUDA 可见显存
+  伪装成 8G，峰值压到 ~8G；实测不加该钩子会把 24G 显卡吃满。
 
 ### 第 2 步：安装并启用 NVIDIA 容器运行时
 
@@ -54,8 +57,10 @@ docker run --rm --gpus all ubuntu:22.04 nvidia-smi
 |---|---|---|
 | `ghcr.io/arthur-9527/editvmd:latest` | Web + API（含前端） | 656MB |
 | `ghcr.io/arthur-9527/text2motion:latest` | 动作 / 表情生成（纯 CPU） | 1.89GB |
-| `ghcr.io/arthur-9527/motioncap:cu118` | 视频动捕（CUDA 11.8） | 35GB |
+| `ghcr.io/arthur-9527/motioncap:latest` | 视频动捕（CUDA 11.8） | 35GB |
 | `postgres:16-alpine` | 数据库 | 420MB |
+
+> `motioncap` 本地若为 `v0.1.0`，与 `latest` 为同一镜像 ID，可把 compose 里 `image` 改为 `:v0.1.0`。
 
 检查是否齐全：
 
@@ -63,19 +68,49 @@ docker run --rm --gpus all ubuntu:22.04 nvidia-smi
 docker images | grep -E 'arthur-9527|postgres'
 ```
 
-### 第 4 步：准备版权模型
+### 第 4 步：下载并准备版权模型与低显存钩子
 
-SMPL / SMPL-H / MANO / HaMeR 模型有版权限制，镜像内不包含，需自行放入本目录的 `./mocap_models`：
+SMPL / SMPL-H / MANO / HaMeR 模型有版权限制，镜像内不包含。所需目录已打成一个
+**分发包（约 2.6GB）**，下载后**解压到本仓库根目录**（与 `docker-compose-offline.yml` 同级）：
+
+```bash
+curl -L -o editvmd.zip \
+  https://mmdarthur9527.oss-cn-hangzhou.aliyuncs.com/editvmd.zip
+unzip -o editvmd.zip -d .
+```
+
+解压后得到：
 
 ```
-mocap_models/
-├── body_models/    → 挂载到容器 /app/models/body_models
-├── mano_v1_2/      → 挂载到容器 /app/models/mano_v1_2
-└── hamer/          → 挂载到容器 /app/models/hamer
+仓库根目录/
+├── mocap_models/          # 版权模型（约 2.8G）
+│   ├── body_models/       → 挂载到容器 /app/models/body_models
+│   ├── mano_v1_2/         → 挂载到容器 /app/models/mano_v1_2
+│   └── hamer/             → 挂载到容器 /app/models/hamer
+└── tools/lowvram/         # 低显存钩子
+    └── sitecustomize.py   → 挂载到容器 /app/tools/lowvram
 ```
 
-> 缺失时视频动捕会报 `RuntimeError: missing model files: ...`。
-> 下载来源：SMPL / SMPL-H 见 https://smpl.is.tue.mpg.de ，MANO 见 https://mano.is.tue.mpg.de 。
+校验（三个文件都应存在）：
+
+```bash
+ls mocap_models/body_models/smplh/neutral/model.npz \
+   mocap_models/hamer/hamer.ckpt \
+   tools/lowvram/sitecustomize.py
+```
+
+> - 缺失 `mocap_models/` 时视频动捕会报 `RuntimeError: missing model files: ...`。
+>   `mocap_models/` 受版权许可限制，**请勿公开再分发**。
+> - `mocap_data/`、`storage/` **无需下载**，首次 `up` 时由 compose 自动创建。
+> - 该分发包**不含 Docker 镜像**；离线机器仍需另行 `docker load` 导入「第 3 步」的 4 个镜像。
+
+`tools/lowvram/` 是低显存钩子。`docker-compose-offline.yml` 会把 `MOTIONCAP_VRAM_GB`
+（默认 `8`）与 `PYTHONPATH=/app:/app/tools/lowvram` 传给 motioncap，并把该目录只读挂载进容器；
+Python 启动时 `site` 自动加载 `sitecustomize.py`，把 CUDA 可见显存压到该值，避免吃满整卡。
+想调档位可在 `.env` 或 shell 里设置 `MOTIONCAP_VRAM_GB=4`（或 `12`）。
+
+> 单独获取模型（不使用分发包）也可从官方下载：
+> SMPL / SMPL-H 见 https://smpl.is.tue.mpg.de ，MANO 见 https://mano.is.tue.mpg.de 。
 
 ### 第 5 步：启动
 
@@ -85,6 +120,10 @@ docker compose -f docker-compose-offline.yml up -d --pull never --no-build
 ```
 
 - `--pull never --no-build`：只用本地镜像，绝不联网拉取，缺镜像会立刻报错。
+- 确认低显存钩子生效（应看到 `[lowvram] CUDA visible + hard cap: 8.0 GiB of ...`）：
+  ```bash
+  docker compose -f docker-compose-offline.yml logs motioncap | grep lowvram
+  ```
 
 查看状态（首次启动 `motioncap` 加载大权重需 1~3 分钟，`starting` 属正常）：
 
@@ -118,6 +157,15 @@ docker compose -f docker-compose-online.yml ps      # 等待全部 healthy
 | `EDITVMD_METASO_API_KEY` | 否 | 文本 → 动作（MiniMax 图生视频） |
 | `EDITVMD_ANIMCHAR_API_KEY` | 否 | 在线版视频 → 动作（动捕） |
 | `POSTGRES_PASSWORD` | 否 | 数据库密码，默认 `editvmd` |
+| `EDITVMD_AI_ENABLED` | 否 | 是否启用 AI 助手，默认 `true` |
+| `EDITVMD_AI_MAX_TURNS` | 否 | 单次任务最多步数，默认 `20` |
+| `EDITVMD_AI_PERMISSION_MODE` | 否 | `bypassPermissions` = 不弹审批直接放行 |
+| `EDITVMD_AI_ALLOWED_TOOLS` | 否 | 开放给 AI 的工具（逗号分隔） |
+| `EDITVMD_AI_MAX_SESSIONS` | 否 | 同时存活会话上限，默认 `10` |
+| `EDITVMD_MEDIA_ENABLED` | 否 | 是否启用媒体能力，默认 `true` |
+| `EDITVMD_VIDEO_MAX_SECONDS` | 否 | 参考视频时长上限（秒），默认 `30` |
+| `EDITVMD_VIDEO_MAX_MB` | 否 | 参考视频体积上限（MB），默认 `200` |
+| `MOTIONCAP_VRAM_GB` | 否 | 动捕显存档位，默认 `8`，可按显卡调整 |
 
 > 修改 `.env` 后需重建应用容器才生效：
 > `docker compose -f docker-compose-offline.yml up -d --force-recreate app`
@@ -170,7 +218,19 @@ docker compose -f docker-compose-offline.yml logs --tail=50 motioncap
 ```
 
 **Q：动捕很慢或报显存不足（OOM）？**
-A：离线动捕要求显存 ≥ 12GB。显存不足请改用在线版（`docker-compose-online.yml`）。
+A：默认走「低显存档」（`MOTIONCAP_VRAM_GB=8`），显存 ≥ 8GB 即可。若仍 OOM：
+```bash
+# 确认钩子真的生效（应打印 [lowvram] CUDA visible + hard cap: ...）
+docker compose -f docker-compose-offline.yml logs motioncap | grep lowvram
+# 没有这行 = ./tools/lowvram 没挂上；把档位再降一档后重建
+MOTIONCAP_VRAM_GB=6 docker compose -f docker-compose-offline.yml up -d --force-recreate motioncap
+```
+显存实在不够（< 8GB）请改用在线版（`docker-compose-online.yml`）。
+
+**Q：日志里没有 `[lowvram]` 字样？**
+A：说明低显存钩子没生效。检查分发包是否含 `tools/lowvram/sitecustomize.py`，并确认
+`docker-compose-offline.yml` 里 motioncap 有 `./tools/lowvram:/app/tools/lowvram:ro`
+与 `PYTHONPATH=/app:/app/tools/lowvram`，补齐后 `--force-recreate motioncap`。
 
 **Q：端口 8200 被占用？**
 A：改 compose 文件里 app 的 `"8200:8200"` 左侧宿主机端口，再重新 `up -d`。
