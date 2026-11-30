@@ -36,3 +36,10 @@ assets
 # 文档与说明（运行时不需要）
 docs
 README.md
+
+# ★ 本地部署/测试目录（体积巨大，绝不能进构建上下文）
+#   test/ 内还含 mocap_models、storage、mocap_data 等大文件，实测 3.2G+
+test
+mocap_models
+mocap_data
+*.zip
