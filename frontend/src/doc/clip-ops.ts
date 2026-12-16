@@ -463,7 +463,7 @@ export function bezierEase(cp: readonly ControlPoint[] | undefined, t: number): 
   return bez(y1, y2, mid);
 }
 
-function slerp(a: Quat4, b: Quat4, t: number): Quat4 {
+export function slerp(a: Quat4, b: Quat4, t: number): Quat4 {
   let cos = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
   let bx = b.x;
   let by = b.y;

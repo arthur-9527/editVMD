@@ -4,6 +4,7 @@ import time
 from typing import Any
 
 TOOL_LABELS = {
+    "refine_hands": "正在试摆手部姿势…",
     "preview_motion": "正在编辑动作…",
     "generate_action": "正在生成动作…",
     "generate_action_from_text": "正在根据描述生成动作…",

@@ -224,6 +224,8 @@ export type BoneOverlayMode = "none" | "all" | "main";
 
 /** 一根骨骼的层级信息（供左栏建树） */
 export interface SkeletonBoneInfo {
+  bindTranslation: [number,number,number];
+  tail?: [number,number,number];
   name: string;
   parentIndex: number;
   children: number[];
@@ -730,6 +732,7 @@ export default function EngineHost({ onReady, onStatus, onRaycast, onGizmoDrag }
             return model.getSkeleton().bones.map((b) => ({
               name: toStdBone(b.name),
               parentIndex: b.parentIndex,
+              bindTranslation: b.bindTranslation, tail: b.tail,
               children: [...(b.children ?? [])],
             }));
           },

@@ -364,6 +364,14 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         {"target": dict, "frames": list},
     ),
     (
+        "refine_hands",
+        "仅试改当前模型的手部，等用户在界面确认入库。target 用非空采样的 inspect_motion 原件回执。"
+        "每个操作指定 side 左/右/双、start/end 含首尾、fade 正整数淡入淡出帧，2*fade<=end-start<=600。"
+        "op=thumbs_up 收拢四指并伸拇指，finger_pose 用 joints 指定标准指骨名到局部绝对四元数 {x,y,z,w}，"
+        "lift_wrist 传 height 模型单位，正值抬高。已有试改时传 inspect_motion 返回的 pendingVersion 以追加。",
+        {"target": dict, "operations": list, "pendingVersion": str},
+    ),
+    (
         "preview_motion",
         "仅用户要求修改时使用。target 用 inspect_motion 返回的目标。直接另存一份新 VMD。operationName 可为精简、精修、调整或修复。operations 按顺序执行，start/end 含首尾，块用编排帧。"
         "op=retime 传 speed 或 durationRatio 或 beat，可加 anchor 补偿、ease 缓动。hold/repeat/shift 传 frames。reverse 倒放。"
@@ -419,7 +427,7 @@ _IMAGE_TOOLS = {"capture_pose_image", "capture_motion_sheet"}
 _ENABLED = _IMAGE_TOOLS | {
     'get_model_info', 'list_bones', 'list_morphs', 'get_pose_at_frame', 'get_mmd_knowledge',
     'vision_status', 'vision_probe', 'vision_answer', 'schedule_motion', 'wrist_events',
-    'spatial_proposal', 'motion_report', 'inspect_motion', 'motion_page', 'preview_motion',
+    'spatial_proposal', 'motion_report', 'inspect_motion', 'motion_page', 'refine_hands', 'preview_motion',
     'generate_action', 'generate_action_from_text', 'generate_vmd', 'generate_emotion',
     'generate_walk_cycle', 'generate_idle_breath', 'generate_motion', 'export_vmd',
 }
@@ -861,6 +869,7 @@ async def _run_generate_emotion(args: dict[str, Any], bridge: ToolBridge) -> dic
     try:
         result = await asyncio.to_thread(
             expression_model.generate, text,
+            **({'peaks': args['peaks']} if args.get('peaks') else {}),
             name=(str(args.get("name")) if args.get("name") else None),
             frames=(int(frames) if frames else None),
             duration=(float(duration) if duration else None),
@@ -869,7 +878,6 @@ async def _run_generate_emotion(args: dict[str, Any], bridge: ToolBridge) -> dic
         )
     except Exception as exc:  # noqa: BLE001
         log.exception("[tool.generate_emotion] 生成异常")
-            **({'peaks': args['peaks']} if args.get('peaks') else {}),
         return _err(f"表情生成失败：{exc}")
 
     if not result.get("ok"):
@@ -968,6 +976,7 @@ async def _run_generate_vmd(args: dict[str, Any], bridge: ToolBridge) -> dict[st
             er = await asyncio.to_thread(
                 expression_model.render_records, expr_text, want_frames,
                 blink=blink, seed=seed,
+                **({'peaks': args['peaks']} if args.get('peaks') else {}),
             )
         except Exception as exc:  # noqa: BLE001
             log.exception("[tool.generate_vmd] 表情生成异常")
@@ -976,7 +985,6 @@ async def _run_generate_vmd(args: dict[str, Any], bridge: ToolBridge) -> dict[st
         if er.get("ok"):
             try:
                 merged, minfo = await asyncio.to_thread(
-                **({'peaks': args['peaks']} if args.get('peaks') else {}),
                     merge_vmd, action_bytes, er["records"],
                 )
                 expr_info = {
@@ -1091,14 +1099,6 @@ def make_forward(bridge: ToolBridge):
         if tool in _BACKEND_TOOLS:
             return await _run_backend_tool(tool, args, bridge)
 
-        result = await bridge.call(tool, args)
-        if not result.get("ok"):
-            return _err(f"工具 {tool} 执行失败：{result.get('error', '未知原因')}")
-        data = result.get("data")
-        if not (isinstance(data, dict) and "image_base64" in data):
-            text = json.dumps(data, ensure_ascii=False, indent=2, default=str)
-            if len(text) > 1_000_000:
-                return _err("结果超过分页上限，请缩小查询范围")
         if tool == 'preview_motion' and isinstance(args.get('operations'), list):
             operations = []
             for op in args['operations']:
@@ -1112,6 +1112,14 @@ def make_forward(bridge: ToolBridge):
                     op['weight'] = weight
                 operations.append(op)
             args = {**args, 'operations': operations}
+        result = await bridge.call(tool, args)
+        if not result.get("ok"):
+            return _err(f"工具 {tool} 执行失败：{result.get('error', '未知原因')}")
+        data = result.get("data")
+        if not (isinstance(data, dict) and "image_base64" in data):
+            text = json.dumps(data, ensure_ascii=False, indent=2, default=str)
+            if len(text) > 1_000_000:
+                return _err("结果超过分页上限，请缩小查询范围")
             if len(text) > 20000:
                 return page(text)
         return _to_content(tool, data)
@@ -1125,7 +1133,7 @@ _REQUIRED = {
     'generate_action': ['text'], 'generate_motion_model': ['text'],
     'generate_action_from_text': ['text'], 'generate_action_from_video': ['text', 'reference'],
     'generate_motion': ['keyposes'], 'generate_walk_cycle': [], 'generate_idle_breath': [],
-    'inspect_motion': ['target'], 'preview_motion': ['target', 'operations'],
+    'inspect_motion': ['target'], 'refine_hands': ['target', 'operations'], 'preview_motion': ['target', 'operations'],
     'export_vmd': ['target'], 'save_vmd_to_storage': ['target', 'name'],
     'capture_pose_image': ['target', 'frame'], 'capture_motion_sheet': ['target', 'from', 'to'],
     'capture_preview': ['target', 'from', 'to', 'fps'],
@@ -1139,16 +1147,16 @@ _REQUIRED = {
 def _tool_schema(name: str, fields: dict[str, type]) -> dict[str, Any]:
     types = {str: 'string', int: 'integer', float: 'number', bool: 'boolean', dict: 'object', list: 'array'}
     properties = {key: {'type': types[t]} for key, t in fields.items()}
+    if 'peaks' in properties:
+        properties['peaks']['additionalProperties'] = {'type': 'number', 'minimum': 0, 'maximum': 1}
     if 'operations' in properties:
         properties['operations'].update(minItems=1, maxItems=24, items={
             'type': 'object', 'required': ['op'], 'properties': {'op': {'type': 'string'}},
         })
     if 'target' in properties:
         required = ['kind', 'id']
-        if name in ('export_vmd', 'preview_motion'):
+        if name in ('export_vmd', 'preview_motion', 'refine_hands'):
             required.append('version')
-    if 'peaks' in properties:
-        properties['peaks']['additionalProperties'] = {'type': 'number', 'minimum': 0, 'maximum': 1}
         kinds = ['clip', 'placement']
         properties['target'].update(required=required, properties={
             'kind': {'enum': kinds},

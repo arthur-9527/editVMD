@@ -27,7 +27,7 @@ export function prepareMotion(st:MotionState,target:MotionTarget,operations:Edit
       throw Error(`操作越界，当前可用帧为 ${r.from+r.offset}–${hi-1+r.offset}（含两端）`);
     }
     if (op.op==='shift' && (op.start+Number(op.frames)<r.from||op.end+Number(op.frames)>=hi)) throw Error('错峰超出目标区间');
-    const res=editMotion(clip,op,op.sourceId?clipById(st.project,op.sourceId)?.clip:undefined);
+    const res=editMotion(clip,op,op.sourceId?clipById(st.project,op.sourceId)?.clip:undefined,st.rig);
     hi+=res.delta;
     clip=res.clip;
     return {op:op.op,start:res.start+r.offset,end:res.end+r.offset,delta:res.delta};
@@ -41,7 +41,7 @@ export function prepareMotion(st:MotionState,target:MotionTarget,operations:Edit
     provenance:{sourceId:source.id,version:r.receipt.version,requestId,operations:structuredClone(operations)}};
   const draft={kind:'draft' as const,id:requestId,version:versionOf(edited),from:r.receipt.from,to:hi+r.offset};
   const receipt={requestId,target:r.receipt,draft,steps,diff,noop};
-  return {receipt,edited,base:st.project,operations,block:r.block,delta:hi-r.to,name:source.name};
+  return {receipt,edited,original:r.clip,offset:r.offset,base:st.project,operations,block:r.block,delta:hi-r.to,name:source.name};
 }
 export type MotionDraft=ReturnType<typeof prepareMotion>;
 export function applyMotion(st:MotionState,draft:MotionDraft,operationName='调整') {

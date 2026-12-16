@@ -114,7 +114,7 @@ export function bakeComposition(project: Project): Clip {
 }
 
 export type MotionTarget = {kind:'clip'|'placement'|'composition'; id?:string; version?:string; from?:number; to?:number};
-export type MotionState = {project:Project; activeClipId:string|null; clip:Clip; model?:object|null};
+export type MotionState = {rig?:import('./hand-refine.ts').RigBone[]; project:Project; activeClipId:string|null; clip:Clip; model?:object|null};
 const versions = new WeakMap<object,string>();
 export function versionOf(obj:object) {
   if (!versions.has(obj)) versions.set(obj,newId());

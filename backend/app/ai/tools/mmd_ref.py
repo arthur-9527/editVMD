@@ -567,7 +567,7 @@ _TOOLS_TEXT = """\
 - 参数化生成：generate_motion / generate_walk_cycle / generate_idle_breath。
 生成成功即入动作库，不再检查或精修。失败时如实告知。
 仅用户要求改动已有动作时，用 inspect_motion 读取 @ 引用或明确的续改目标，
-将改动合并为一次 preview_motion，直接另存新文件，不替换原件和编排。
+手型、指节和抬腕精修先采样关键帧，用 refine_hands 试改，用户确认后才入库。其他改动合并为一次 preview_motion，直接另存新文件，不替换原件和编排。
 有歧义先提问。辅助图像仅供内部分析。仅明确要求下载时用 export_vmd。
 """
 

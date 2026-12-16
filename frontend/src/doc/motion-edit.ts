@@ -1,3 +1,4 @@
+import { refineHand, type RigBone } from './hand-refine.ts';
 import { makeBoneKeyframe, sampleBoneTrack, sampleMorphTrack, maxFrameOf } from './clip-ops.ts';
 import { stateAt } from './motion-target.ts';
 import { linearInterpolation, type BoneKeyframe, type Clip, type Quat4, type Vec3Like } from './types.ts';
@@ -6,7 +7,8 @@ import { rdpQuat, rdpVec3 } from './simplify-rdp.ts';
 
 /** 操作的 start/end 均包含，按上一项输出的帧域解释。 */
 export interface Edit {
-  op: 'retime'|'hold'|'reverse'|'repeat'|'scale_motion'|'rotate'|'mirror'|'copy'|'shift'|'morph'|'repair'|'smooth'|'bake'|'path'|'overlay'|'pin'|'seam'|'replace'|'reduce';
+  op: 'retime'|'hold'|'reverse'|'repeat'|'scale_motion'|'rotate'|'mirror'|'copy'|'shift'|'morph'|'repair'|'smooth'|'bake'|'path'|'overlay'|'pin'|'seam'|'replace'|'reduce'|'thumbs_up'|'finger_pose'|'lift_wrist';
+  side?: '左'|'右'|'双'; height?: number; joints?:Record<string,Quat4>;
   rotationDeg?: number; positionError?: number;
   start?: number; end?: number; bones?: string[]; morphs?: string[];
   speed?: number; durationRatio?: number; anchor?: number; beat?: number; ease?: boolean;
@@ -188,8 +190,12 @@ function reduceKeys(dense: BoneKeyframe[], start: number, end: number, edit: Edi
   return dense.slice(0, start).concat(keys, dense.slice(end+1));
 }
 
-export function editMotion(clip:Clip,e:Edit,source?:Clip) {
+export function editMotion(clip:Clip,e:Edit,source?:Clip,rig?:RigBone[]) {
   const last=clip.frameCount, a=integer(e.start??0,0,last), b=e.op==='hold'?a:integer(e.end??last,a,last);
+  if (['thumbs_up','finger_pose','lift_wrist'].includes(e.op)) {
+    if (!rig?.length) throw Error('手部精修需要加载模型');
+    return {clip:refineHand(clip,e,a,b,rig),start:a,end:b,delta:0};
+  }
   const timing=['retime','hold','repeat','reverse'].includes(e.op);
   const selected=e.bones!==undefined||e.morphs!==undefined;
   const bones=names(!selected&&timing?Object.keys(clip.boneTracks):e.bones);

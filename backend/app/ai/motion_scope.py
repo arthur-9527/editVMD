@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 TARGET_TOOLS = frozenset({
-    'inspect_motion', 'preview_motion', 'get_pose_at_frame', 'schedule_motion',
+    'inspect_motion', 'refine_hands', 'preview_motion', 'get_pose_at_frame', 'schedule_motion',
     'spatial_proposal', 'wrist_events', 'motion_report', 'capture_pose_image',
     'capture_motion_sheet', 'export_vmd',
 })
@@ -28,6 +28,7 @@ class MotionScope:
         self.refs: dict[tuple[str, str], dict] = {}
         self.saved: dict[tuple[str, str], dict] = {}
         self.checked: dict[tuple[str, str], dict] = {}
+        self.sampled = set()
         self.download = False
 
     def begin(self, context: str, prompt: str) -> str:
@@ -45,6 +46,7 @@ class MotionScope:
             self.refs = self.saved.copy() if len(self.saved) == 1 else {}
         self.saved.clear()
         self.checked.clear()
+        self.sampled.clear()
         self.download = bool(re.search(r'下载|导出|download|export', prompt, re.I))
         if not self.refs:
             return '无可用动作引用。修改已有动作时请用户用 @ 选择。'
@@ -68,7 +70,9 @@ class MotionScope:
         for field in ('from', 'to'):
             if field in ref and target.get(field, ref[field]) != ref[field]:
                 raise ValueError('请沿用引用范围，在操作中指定局部区间')
-        if tool == 'preview_motion':
+        if tool in ('preview_motion', 'refine_hands'):
+            if tool == 'refine_hands' and key not in self.sampled:
+                raise ValueError('手部精修前请用 inspect_motion 采样原动作关键帧')
             checked = self.checked.get(key)
             if not checked or not target.get('version') or checked.get('version') != target['version']:
                 raise ValueError('请先读取引用动作的版本')
@@ -87,6 +91,10 @@ class MotionScope:
         key = _key(target)
         if tool == 'inspect_motion' and key in self.refs:
             self.checked[key] = target
+            if data.get('samples'):
+                self.sampled.add(key)
+            else:
+                self.sampled.discard(key)
         elif tool in SAVE_TOOLS and data.get('saved') and key[0] == 'clip':
             self.saved[key] = target
 

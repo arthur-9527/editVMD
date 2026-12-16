@@ -18,7 +18,8 @@
  * 3. 所有错误都包成 {ok:false, error} 回传，后端会转成 is_error 的 tool result。
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { createElement, useCallback, useEffect, useRef, useState } from "react";
+import { HandPreview, type PreviewAction } from './HandPreview.tsx';
 import { checkMorphs } from '../doc/motion-morphs.ts';
 
 import { aiChannel } from "./channel.ts";
@@ -140,6 +141,29 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
   /** 本轮是否已开批次（写工具首次调用时开） */
   const batchOpenRef = useRef(false);
   const drafts = useRef(new DraftSession());
+  const [pending,setPending]=useState<MotionDraft>();
+  const saving=useRef(false);
+  async function onAction(d:MotionDraft,action:PreviewAction) {
+    const session=drafts.current;
+    if(saving.current||session.pending!==d) throw Error('候选已变化或正在保存');
+    const st={...readStudio(),rig:engineGetterRef.current()?.getSkeleton()};
+    const {requestId,draft}=d.receipt;
+    if(action==='apply') {
+      const {project,target}=applyMotion(st,d,'精修');
+      const entry=project.library.find(c=>c.id===target.id);
+      if(!entry||d.receipt.noop) throw Error('没有可保存的变化');
+      saving.current=true;
+      try {
+        await syncLibraryEntries([entry]);
+        const latest=readStudio().project;
+        actions.commitProject({...latest,library:[...latest.library,entry]},{label:'手部精修'});
+        session.pending=undefined;
+      } finally {saving.current=false;}
+    } else {
+      session.run(st,requestId,draft.version,action,()=>{},d.operations.length-1);
+    }
+    setPending(session.pending);
+  }
   const [capturing, setCapturing] = useState(false);
   const lastMotion = useRef<MotionTarget | null>(null);
   const capture = useRef<AbortController | null>(null);
@@ -228,7 +252,10 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
                 visible: stateAt(c.visibility,f)?.visible ?? null,
               };
             });
+            const current=drafts.current.pending;
+            const same=current?.base===st.project&&JSON.stringify(current.receipt.target)===JSON.stringify(r.receipt);
             return ok({target:r.receipt,name:r.name,space:"document-local",samples,morphCheck,unsupportedMorphs,
+              ...(same?{pendingVersion:current.receipt.draft.version,pendingSteps:current.operations}:{}),
               bones:Object.keys(c.boneTracks),morphs:Object.keys(c.morphTracks),ik:Object.keys(c.ikTracks),source:c.provenance,
               videoSource:c.videoSource ?? (r.entry?.sourceVideoId ? {kind:'capture',id:r.entry.sourceVideoId} : null)});
           }
@@ -236,7 +263,28 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
             const r = resolveMotion(st, a.target as MotionTarget, true);
             return ok({target: r.receipt, ...scheduleEvents(a.events as MotionEvent[], r.receipt.from, r.receipt.to)});
           }
+          case 'refine_hands': {
+            checkMotionTool('preview_motion',a,true);
+            checkMotionTool('capture_pose_image',a,false);
+            if(!engine?.getModelName()) throw Error('请先加载角色');
+            if(saving.current) throw Error('正在保存，请稍后再试');
+            const session=drafts.current,previous=session.pending;
+            const target=a.target as MotionTarget;
+            const r=resolveMotion(st,target,true);
+            if(!target.version||previous?.receipt.draft.version!==(a.pendingVersion||undefined)||
+               (previous&&JSON.stringify(previous.receipt.target)!==JSON.stringify(r.receipt))) {
+              throw Error('请重新检查原件及候选版本，或先丢弃其他试改');
+            }
+            const ops=a.operations as Edit[];
+            if(!Array.isArray(ops)||ops.some(op=>!['thumbs_up','finger_pose','lift_wrist'].includes(op.op)||
+              !Number.isSafeInteger(op.start)||!Number.isSafeInteger(op.end)||op.sourceId)) throw Error('请指定手部操作与起止帧');
+            const rig=engine.getSkeleton();
+            const receipt=session.preview({...st,rig},previous?.receipt.draft??r.receipt,ops,previous?.receipt.requestId??call.request_id);
+            setPending(session.pending);
+            return ok({target:r.receipt,saved:false,pendingVersion:receipt.draft.version,steps:receipt.steps,diff:receipt.diff,noop:receipt.noop});
+          }
           case "preview_motion": {
+            if(drafts.current.pending) throw Error('请先确认或丢弃当前手部试改');
             const ops = a.operations as Edit[];
             const known = engine?.getMorphNames() ?? [];
             const real=engine?.getRealBoneNames()??[];
@@ -954,7 +1002,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
   );
 
   return {
-    exec, capturing,
+    exec, capturing, pending, onAction,
     /** 一轮结束：关闭批次（把整轮合并成一步撤销） */
     endBatch: () => {
       if (!batchOpenRef.current) return;
@@ -1160,7 +1208,7 @@ function normalizeClip(raw: unknown): Clip {
  * 所以放在 App 内部、EngineHost 挂载之后。
  */
 export function ToolBridge(props: ToolBridgeDeps) {
-  const { exec, endBatch } = useToolExecutor(props);
+  const { exec, endBatch, pending, onAction } = useToolExecutor(props);
 
   const execRef = useRef(exec);
   execRef.current = exec;
@@ -1184,7 +1232,7 @@ export function ToolBridge(props: ToolBridgeDeps) {
         request_id: requestId, tool,
         args: {...(data.args as Record<string, unknown>), requestId},
       });
-      const write = WRITE_TOOLS.has(tool) || tool === 'preview_motion';
+      const write = WRITE_TOOLS.has(tool) || tool === 'preview_motion' || tool === 'refine_hands';
       const pending = write ? writes.then(run) : run();
       if (write) writes = pending.then(() => undefined, () => undefined);
       const result = await pending;
@@ -1206,10 +1254,11 @@ export function ToolBridge(props: ToolBridgeDeps) {
     return () => types.forEach((t) => aiChannel.off(t, finish));
   }, [endBatch]);
 
-  return null;
+  return pending ? createElement(HandPreview,{key:pending.receipt.draft.version,draft:pending,getEngine:props.getEngine,onAction}) : null;
 }
 
 const EDITOR_TOOLS = new Set([
+  'refine_hands',
   'get_model_info','list_bones','list_morphs','get_pose_at_frame','schedule_motion',
   'wrist_events','spatial_proposal','motion_report','inspect_motion','preview_motion',
   'capture_pose_image','capture_motion_sheet','import_vmd_bytes','import_emotion_vmd_bytes',
