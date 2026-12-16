@@ -35,7 +35,7 @@ GROUP_OTHER = "その他"
 # bone -> (english, group, note)
 BONE_REFERENCE: dict[str, tuple[str, str, str]] = {
     # ---------------------------------------------------------------- 躯干
-    "センター": ("center", GROUP_CENTER, "根骨，整体位移与朝向都从这里下；改位置优先动它"),
+    "センター": ("center", GROUP_CENTER, "控制身体重心，独立分支上的脚 IK 目标不会随它移动"),
     "グルーブ": ("groove", GROUP_CENTER, "センター的子骨，做骨盆倾斜/扭动"),
     "腰": ("waist", GROUP_CENTER, "腰节点，连接上半身与下半身"),
     "上半身": ("upper_body", GROUP_TORSO, "躯干主体，前俯/后仰/扭转用它"),
@@ -54,14 +54,14 @@ BONE_REFERENCE: dict[str, tuple[str, str, str]] = {
     "左手首": ("left_wrist", GROUP_ARM, "左腕，手掌朝向 / 手腕翻转"),
     "右手首": ("right_wrist", GROUP_ARM, "右腕"),
     # ---------------------------------------------------------------- 腿（左 / 右）
-    "左足": ("left_leg", GROUP_LEG, "左大腿，抬腿 / 前后摆；父骨是下半身"),
-    "右足": ("right_leg", GROUP_LEG, "右大腿"),
-    "左ひざ": ("left_knee", GROUP_LEG, "左膝，弯曲小腿（正值）"),
-    "右ひざ": ("right_knee", GROUP_LEG, "右膝"),
-    "左足首": ("left_ankle", GROUP_LEG, "左踝，脚掌朝向 / 蹲姿脚踝补偿"),
-    "右足首": ("right_ankle", GROUP_LEG, "右踝"),
-    "左つま先": ("left_toe", GROUP_LEG, "左脚趾（部分模型有），行走踮脚"),
-    "右つま先": ("right_toe", GROUP_LEG, "右脚趾"),
+    "左足": ("left_leg", GROUP_LEG, "左大腿，由左足ＩＫ 求解"),
+    "右足": ("right_leg", GROUP_LEG, "右大腿，由右足ＩＫ 求解"),
+    "左ひざ": ("left_knee", GROUP_LEG, "左膝，由左足ＩＫ 求解"),
+    "右ひざ": ("right_knee", GROUP_LEG, "右膝，由右足ＩＫ 求解"),
+    "左足首": ("left_ankle", GROUP_LEG, "左踝，落点由左足ＩＫ 控制"),
+    "右足首": ("right_ankle", GROUP_LEG, "右踝，落点由右足ＩＫ 控制"),
+    "左つま先": ("left_toe", GROUP_LEG, "左脚趾，使用左つま先ＩＫ 控制"),
+    "右つま先": ("right_toe", GROUP_LEG, "右脚趾，使用右つま先ＩＫ 控制"),
     # ---------------------------------------------------------------- IK
     "左足ＩＫ": ("left_leg_ik", GROUP_IK, "左腿 IK 目标，控制整条腿落点；开关用 IK 轨"),
     "右足ＩＫ": ("right_leg_ik", GROUP_IK, "右腿 IK 目标"),
