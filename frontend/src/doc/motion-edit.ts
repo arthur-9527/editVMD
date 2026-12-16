@@ -208,7 +208,9 @@ export function editMotion(clip:Clip,e:Edit,source?:Clip) {
   const scaling=e.op==='scale_motion';
   if (scaling && a===b) throw Error('单帧请使用旋转偏移');
   if (scaling && e.factor===1) return result(clip);
-  const fade=integer(e.fade??(scaling?Math.min(3,Math.floor((b-a)/2)):0),0,Math.ceil((b-a)/2));
+  const requestedFade=integer(e.fade??(scaling?Math.min(3,Math.floor((b-a)/2)):0),0,Math.ceil((b-a)/2));
+  // 偶数帧的表情区间也要留出达到目标权重的帧。
+  const fade=e.op==='morph'?Math.min(requestedFade,Math.floor((b-a)/2)):requestedFade;
   const gain=(i:number)=>{
     if (!fade) return 1;
     const t=scaling?Math.min(1,a?(i-a)/fade:1,b<last?(b-i)/fade:1):Math.min(1,(i-a+1)/(fade+1),(b-i+1)/(fade+1));

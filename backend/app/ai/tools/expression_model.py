@@ -25,6 +25,7 @@ import time
 from ...config import settings
 from ...gen_client import GenError, GenUnavailable, reachable
 from ...vmd_meta import parse_vmd_meta
+from .expression_peaks import normalize_records, normalize_vmd
 
 log = logging.getLogger("editvmd.ai.tools.expression_model")
 
@@ -40,6 +41,7 @@ def generate(
     text: str,
     *,
     name: str | None = None,
+    peaks: dict[str, float] | None = None,
     frames: int | None = None,
     duration: float | None = None,
     blink: bool = True,
@@ -80,7 +82,7 @@ def generate(
         return {"ok": False, "reason": f"表情生成服务不可用：{exc}"}
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
-    data: bytes = result["vmd_bytes"]
+    data = normalize_vmd(result["vmd_bytes"], text, peaks)
     meta = parse_vmd_meta(data)
     asset_name = (name or "").strip() or _default_name(text)
 
@@ -110,6 +112,7 @@ def render_records(
     text: str,
     frames: int,
     *,
+    peaks: dict[str, float] | None = None,
     blink: bool = True,
     seed: int | None = None,
 ) -> dict:
@@ -150,7 +153,7 @@ def render_records(
         }
     return {
         "ok": True,
-        "records": records,
+        "records": normalize_records(records, text, peaks),
         "backend": res.get("backend"),
         "timeline_source": res.get("timeline_source"),
         "states": res.get("states") or [],

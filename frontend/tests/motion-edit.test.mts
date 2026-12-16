@@ -69,6 +69,15 @@ test('T14 T22 T36 append on the edited timeline, retry, reject stale versions an
   assert.equal(commits,1);
   assert.equal(st.clip.frameCount,180);
 });
+test('short morph fades reach the requested peak before returning to zero',()=>{
+  const {clip}=fixture();
+  for (const weight of [1,0.5]) {
+    const result=editMotion(clip,{...smile,start:10,end:13,fade:2,weight});
+    const keys=result.clip.morphTracks['笑い'].slice(9,15);
+    assert.deepEqual(keys.map(k=>k.weight),[0,weight/2,weight,weight,weight/2,0]);
+  }
+});
+
 test('T06 T12 generated morphs distinguish unloaded, empty, and partial model tables',()=>{
   const {clip}=fixture();
   clip.morphTracks['笑い']=[{frame:0,morphName:'笑い',weight:1}];

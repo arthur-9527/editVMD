@@ -306,12 +306,14 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         "新建独立表情片段放进动作片段库。给已有动作只加微笑用 preview_motion 的 morph。"
         "\n▍输入是**自然口语**（不需要写 morph 名）：开心/生气/难过/惊讶/害羞/无语/疑惑/骄傲/"
         "翻白眼/瞪大眼睛/苦笑/嘟嘴/咧嘴笑/眯着眼笑…… 也支持组合与节奏（「缓缓闭上眼，又猛地睁开」）。"
+        "每个 morph 每次峰值默认 1。仅用户明确要求特殊幅度时传 peaks，键为 morph 名或 eyelids（眼睑）、smile（嘴角），值为 0..1。"
         "\n▍返回 morph_count / 写入的表情轨；模型里没有的表情会被丢弃并如实回报 dropped。"
         "\n★ 参数：text（情绪/神情描述）；frames（默认 90 ≈ 3 秒；要与某段动作对齐就传动作帧数）；"
         "duration（秒，frames 缺省时用）；blink（默认 true，叠加自主眨眼）；seed；name（片段名）。"
         "\n⚠ 不要用它做身体动作；纯表情也**不要**用 generate_action（那会生成肢体动作）。",
         {
             "text": str,
+            "peaks": dict,
             "frames": int,
             "duration": float,
             "blink": bool,
@@ -326,10 +328,12 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         "默认用 text2motion，text 只写简短中文身体动作口令如「右手轻轻挥手」，expression 单独写表情如「微笑」。"
         "真实位移、明确高精度或动捕、明显库外动作或收到 needs_video 时用 video=true，"
         "根据用户原意将 text 改写为连续的身体动作描述，保留表情设置。"
+        "每个 morph 每次峰值默认 1。仅用户明确要求特殊幅度时传 peaks，键为 morph 名或 eyelids（眼睑）、smile（嘴角），值为 0..1。"
         "duration 为动作秒数，frames 为表情帧数（默认跟随动作），blink 默认 true。",
         {
             "text": str,
             "expression": str,
+            "peaks": dict,
             "video": bool,
             "name": str,
             "duration": float,
@@ -365,7 +369,7 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         "op=retime 传 speed 或 durationRatio 或 beat，可加 anchor 补偿、ease 缓动。hold/repeat/shift 传 frames。reverse 倒放。"
         "局部指定 bones 或 morphs，局部变速必须传 anchor。scale_motion/smooth 传 factor，rotate/overlay 局部角度、path 位移传 vector {x,y,z}，"
         "mirror 左右交换，copy 单向镜像，repair 插值，pin 固定局部平移，bake 逐帧，reduce 骨骼减键可指定 rotationDeg 和 positionError，"
-        "seam 过渡至 sourceStart，morph 传 morphs 与 weight，replace 指定 sourceId 和 sourceStart。fade 为过渡帧数。",
+        "seam 过渡至 sourceStart，morph 传 morphs，默认 weight=1，只有用户指定半睁眼等特殊强度或清除时才降低，并在 weightReason 中引用用户要求。replace 指定 sourceId 和 sourceStart。fade 为过渡帧数。",
         {"target": dict, "operationName": str, "operations": list},
     ),
     (
@@ -865,6 +869,7 @@ async def _run_generate_emotion(args: dict[str, Any], bridge: ToolBridge) -> dic
         )
     except Exception as exc:  # noqa: BLE001
         log.exception("[tool.generate_emotion] 生成异常")
+            **({'peaks': args['peaks']} if args.get('peaks') else {}),
         return _err(f"表情生成失败：{exc}")
 
     if not result.get("ok"):
@@ -971,6 +976,7 @@ async def _run_generate_vmd(args: dict[str, Any], bridge: ToolBridge) -> dict[st
         if er.get("ok"):
             try:
                 merged, minfo = await asyncio.to_thread(
+                **({'peaks': args['peaks']} if args.get('peaks') else {}),
                     merge_vmd, action_bytes, er["records"],
                 )
                 expr_info = {
@@ -1093,6 +1099,19 @@ def make_forward(bridge: ToolBridge):
             text = json.dumps(data, ensure_ascii=False, indent=2, default=str)
             if len(text) > 1_000_000:
                 return _err("结果超过分页上限，请缩小查询范围")
+        if tool == 'preview_motion' and isinstance(args.get('operations'), list):
+            operations = []
+            for op in args['operations']:
+                if isinstance(op, dict) and op.get('op') == 'morph':
+                    op = op.copy()
+                    reason = op.pop('weightReason', None)
+                    weight = op.get('weight', 1)
+                    if not isinstance(reason, str) or not reason.strip():
+                        if type(weight) in (int, float) and 0 < weight < 1:
+                            weight = 1
+                    op['weight'] = weight
+                operations.append(op)
+            args = {**args, 'operations': operations}
             if len(text) > 20000:
                 return page(text)
         return _to_content(tool, data)
@@ -1128,6 +1147,8 @@ def _tool_schema(name: str, fields: dict[str, type]) -> dict[str, Any]:
         required = ['kind', 'id']
         if name in ('export_vmd', 'preview_motion'):
             required.append('version')
+    if 'peaks' in properties:
+        properties['peaks']['additionalProperties'] = {'type': 'number', 'minimum': 0, 'maximum': 1}
         kinds = ['clip', 'placement']
         properties['target'].update(required=required, properties={
             'kind': {'enum': kinds},
