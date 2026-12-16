@@ -1,4 +1,4 @@
-import { addClip, clipById, placementEnd, type Project } from './project.ts';
+import { addClip, clipById, type Project } from './project.ts';
 import { resolveMotion, versionOf, type MotionState, type MotionTarget } from './motion-target.ts';
 import { editMotion, type Edit } from './motion-edit.ts';
 import type { Clip } from './types.ts';
@@ -44,23 +44,24 @@ export function prepareMotion(st:MotionState,target:MotionTarget,operations:Edit
   return {receipt,edited,base:st.project,operations,block:r.block,delta:hi-r.to,name:source.name};
 }
 export type MotionDraft=ReturnType<typeof prepareMotion>;
-export function applyMotion(st:MotionState,draft:MotionDraft) {
-  const {receipt,base,edited,block,delta,name}=draft;
+export function applyMotion(st:MotionState,draft:MotionDraft,operationName='调整') {
+  const {receipt,base,edited,name}=draft;
   if (st.project!==base) throw Error('工程已变动，请重新预览');
   resolveMotion(st,receipt.target,true);
   if (receipt.noop) return {project:base,target:receipt.target};
-  const {project,clipId}=addClip(base,`${name} · 精修`,edited);
-  let target:MotionTarget={kind:'clip',id:clipId,version:versionOf(edited)};
-  if (block) {
-    const old=block.placement;
-    const stop=(old.out??block.libraryClip.clip.frameCount+1)+delta;
-    const p={...old,clipId,out:old.out===null&&stop===edited.frameCount+1?null:stop};
-    const end=placementEnd(p,edited);
-    if (delta>0 && block.track.placements.some(other=>other.id!==p.id && other.start>=placementEnd(old,block.libraryClip.clip)&&other.start<end)) throw Error('延长后与后续编排块重叠，请指定补偿锚点');
-    project.tracks=project.tracks.map(t=>t===block.track?{...t,placements:t.placements.map(v=>v===old?p:v)}:t);
-    target={kind:'placement',id:p.id,version:versionOf(edited)+'/'+versionOf(p)};
-  }
-  return {project,target};
+  const sourceEntry=draft.block?.libraryClip ?? clipById(base,receipt.target.id!)!;
+  const sourceSeries=sourceEntry.clip.provenance?.series;
+  const rootId=sourceSeries?.rootId ?? sourceEntry.id;
+  const baseName=(sourceSeries?.name ?? name).replace(/\.vmd$/i,'');
+  const number=base.library.reduce((max,entry)=>{
+    const series=entry.clip.provenance?.series;
+    return series?.rootId===rootId ? Math.max(max,series.number) : max;
+  },0)+1;
+  const label=['精简','精修','调整','修复'].includes(operationName) ? operationName : '调整';
+  const newName=`${String(number).padStart(2,'0')}_${label}_${baseName}`;
+  const copy={...edited,provenance:{...edited.provenance!,series:{rootId,name:baseName,number}}};
+  const {project,clipId}=addClip(base,newName,copy);
+  return {project,target:{kind:'clip' as const,id:clipId,version:versionOf(copy)}};
 }
 
 /** 每个编辑器自己的候选和短期回执。重试提交不再次写历史。 */

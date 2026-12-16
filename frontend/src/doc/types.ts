@@ -143,6 +143,8 @@ export interface SelfShadowKeyframe {
  * 展示层应标为「未知来源」，不要据此判脏或拒绝加载。
  */
 export interface ClipProvenance {
+  /** AI 副本沿用同一来源编号，文件名不参与身份判断。 */
+  series?: { rootId: string; name: string; number: number };
   /** 来源片段 / 素材 id */
   sourceId: string;
   /** 产生这一版的 AI 请求 id（重试去重用） */

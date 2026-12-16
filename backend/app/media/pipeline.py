@@ -124,7 +124,8 @@ def _video_to_vmd_bytes(session: Session, video_path: Path, *, session_id: str |
     # ---- offline：本地 motioncap 直接出 VMD（无需 glb2vmd）----
     if settings.mocap_is_offline:
         log.info("[pipeline] 动捕模式 offline（motioncap）：%s", video_path.name)
-        return flowhmr_client.video_to_vmd(video_path, pmx=pmx)
+        data = flowhmr_client.video_to_vmd(video_path, pmx=pmx)
+        return _finish_capture(data, video_path, pmx, session_id)
 
     # ---- online：AnimChar → glb → glb2vmd ----
     if session_id:
@@ -144,7 +145,15 @@ def _video_to_vmd_bytes(session: Session, video_path: Path, *, session_id: str |
             p.unlink(missing_ok=True)
         except OSError:
             pass
-    return data
+    return _finish_capture(data, video_path, pmx, session_id)
+
+
+def _finish_capture(data: bytes, video: Path, pmx: Path, session_id: str | None) -> bytes:
+    # AI 生成的视频由 generate_vmd 按文字要求合并表情。这里只处理用户上传的视频。
+    if session_id is not None:
+        return data
+    from .face_capture import add_video_expressions
+    return add_video_expressions(data, video, pmx)
 
 
 def video_file_to_vmd(

@@ -18,9 +18,7 @@
  * 3. 所有错误都包成 {ok:false, error} 回传，后端会转成 is_error 的 tool result。
  */
 
-import { createElement, useCallback, useEffect, useRef, useState } from "react";
-import { MotionPanel } from './MotionPanel.tsx';
-import type { MotionDraft } from '../doc/motion-draft.ts';
+import { useCallback, useEffect, useRef, useState } from "react";
 import { checkMorphs } from '../doc/motion-morphs.ts';
 
 import { aiChannel } from "./channel.ts";
@@ -32,7 +30,7 @@ import { captureColor, encodePreview } from './motion-media.ts';
 import { spatialProposal, type SpatialInput } from '../doc/motion-spatial.ts';
 import { scheduleEvents, wristExcursions, type MotionEvent } from '../doc/motion-events.ts';
 import type { StudioState } from "../state/studio-store.tsx";
-import { useStudioActions, useStudioSelector, useStudioSnapshotReader } from "../state/studio-store.tsx";
+import { useStudioActions, useStudioSnapshotReader } from "../state/studio-store.tsx";
 import { usePlaybackFrameRef } from "../state/playback-store.tsx";
 import {
   applyJoints,
@@ -55,7 +53,8 @@ import { listVmd, fetchVmdBytes, saveVmd as saveVmdApi, type VmdAsset } from "..
 import { parseVmd, type VmdTrackSelection } from "../io/vmd.ts";
 import { exportMotion, resolveMotion, stateAt, versionOf, type MotionTarget } from "../doc/motion-target.ts";
 import { sampleBoneTrack as readBone, sampleMorphTrack as readMorph } from "../doc/clip-ops.ts";
-import { DraftSession } from "../doc/motion-draft.ts";
+import { applyMotion, prepareMotion, DraftSession, type MotionDraft } from "../doc/motion-draft.ts";
+import { addClip, type LibraryClip } from "../doc/project.ts";
 import type { Edit } from "../doc/motion-edit.ts";
 import { base64ToBytes } from "../io/api.ts";
 import {
@@ -77,6 +76,7 @@ import {
 import { eulerDegToQuat, quatToEulerDeg } from "../lib/animation.ts";
 import { analyzeClipMotion, simplifyClipAdvanced } from "../doc/simplify-rdp.ts";
 import { capabilities, checkMotionTool, EDITOR_PREFIX } from './motion-capabilities.ts';
+import { syncLibraryEntries } from '../io/library-sync.ts';
 
 // ---------------------------------------------------------------- 类型
 
@@ -91,9 +91,6 @@ type ToolResult = { ok: true; data: unknown } | { ok: false; error: string };
 export interface ToolBridgeDeps {
   /** 引擎句柄（骨架数据 / 预览） */
   getEngine: () => EngineHostHandle | null;
-  placementIds?: string[];
-  panelOpen?: boolean;
-  setPanelOpen?: (open: boolean) => void;
 }
 
 // ---------------------------------------------------------------- 插值预设表
@@ -143,9 +140,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
   /** 本轮是否已开批次（写工具首次调用时开） */
   const batchOpenRef = useRef(false);
   const drafts = useRef(new DraftSession());
-  const [pending, setPending] = useState<MotionDraft>();
   const [capturing, setCapturing] = useState(false);
-  const openPanel = deps.setPanelOpen;
   const lastMotion = useRef<MotionTarget | null>(null);
   const capture = useRef<AbortController | null>(null);
   useEffect(()=>{
@@ -169,11 +164,30 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
       const a = call.args ?? {};
       const currentFrame = () => Math.round(frameRef.current);
 
-      const addGenerated = (name:string, clip:Clip) => {
-        const id = actions.importLibraryClip(name,clip);
-        const target:MotionTarget={kind:'clip',id,version:versionOf(clip)};
-        lastMotion.current=target;
-        return ok({clipId:id,target,name,frames:clip.frameCount,已入库:true});
+      const saveEntry = async (entry:LibraryClip, label:string) => {
+        await syncLibraryEntries([entry]);
+        // 等待 PUT 时用户可能已修改编排。只追加本次产物，不回写旧工程。
+        const latest = readStudio().project;
+        actions.commitProject({...latest, library:[...latest.library,entry]}, {label});
+        const target:MotionTarget = {kind:'clip',id:entry.id,version:versionOf(entry.clip)};
+        return ok({target,name:entry.name,frames:entry.clip.frameCount,saved:true});
+      };
+      const addGenerated = async (name:string, clip:Clip, requestId=call.request_id) => {
+        const project=readStudio().project;
+        const existing=project.library.find(item=>item.clip.provenance?.requestId===requestId);
+        if(existing) {
+          const target:MotionTarget={kind:'clip',id:existing.id,version:versionOf(existing.clip)};
+          return ok({target,name:existing.name,frames:existing.clip.frameCount,saved:true,replayed:true});
+        }
+        const base = name.trim().replace(/\.vmd$/i,'') || 'AI 动作';
+        const names = new Set(project.library.map(item=>item.name.replace(/\.vmd$/i,'')));
+        name = base;
+        for (let i=1; names.has(name); i++) name=`${String(i).padStart(2,'0')}_生成_${base}`;
+        const {project:next,clipId}=addClip(project,name,{
+          ...clip,
+          provenance:{sourceId:requestId,version:'generated',requestId,operations:[],series:{rootId:requestId,name,number:0}},
+        });
+        return saveEntry(next.library.find(item=>item.id===clipId)!, 'AI 动作生成');
       };
 
       /** 提交到文档 + 立即刷新视口 */
@@ -233,25 +247,23 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
             for (const op of ops) for (const n of op.morphs ?? []) {
               if (engine?.getModelName() && !known.includes(n)) throw Error(`当前模型缺少表情 ${n}`);
             }
-            const receipt = drafts.current.preview(st,a.target as MotionTarget,ops,str(a.requestId,""));
-            setPending(drafts.current.pending);
-            openPanel?.(true);
-            return ok(receipt);
-          }
-          case "finish_motion": {
-            const result = drafts.current.run(st,str(a.requestId,""),str(a.draftVersion,""),str(a.action,""),
-              project => actions.commitProject(project,{label:"AI 动作精修"}),a.index as number);
-            setPending(drafts.current.pending);
-            if (a.action === "apply" && !("replayed" in result && result.replayed) && "target" in result && result.target) lastMotion.current = result.target;
-            return ok(result);
+            const requestId=str(a.requestId,call.request_id);
+            const previous=st.project.library.find(item=>item.clip.provenance?.requestId===requestId);
+            if(previous) return ok({name:previous.name,target:{kind:'clip',id:previous.id,version:versionOf(previous.clip)},frames:previous.clip.frameCount,saved:true,replayed:true});
+            const target=a.target as MotionTarget | undefined;
+            if(!target?.version) throw Error('请先用 @ 选择要修改的动作');
+            const draft=prepareMotion(st,target,ops,requestId);
+            if(draft.receipt.noop) return ok({noop:true,saved:false});
+            const operationName=str(a.operationName,ops[0]?.op === 'reduce' ? '精简' : ops[0]?.op === 'repair' ? '修复' : '调整');
+            const {project,target:created}=applyMotion(st,draft,operationName);
+            const entry=project.library.find(item=>item.id===created.id);
+            if (!entry) throw Error('新动作未进入动作库');
+            return await saveEntry(entry,'AI 动作调整');
           }
           case "get_editor_state":
             return ok({
               protocol: EDITOR_PREFIX, capabilities,
-              lastMotion:lastMotion.current, pending:drafts.current.pending?.receipt,
-              activeClipId:st.activeClipId,
-              clips:st.project.library.map(c=>({id:c.id,name:c.name,version:versionOf(c.clip)})),
-              placements:st.project.tracks.flatMap(t=>t.placements.map(p=>({...p,locked:t.locked,track:t.id}))),
+              lastMotion:lastMotion.current,
               模型: st.model?.fileName ?? "未载入",
               模型名: st.model?.name ?? "",
               片段: st.clipName,
@@ -488,10 +500,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
                   check();return captureColor(engine,r,f,overlay);
                 },controller.signal);
                 check();
-                const link=document.createElement('a');
-                link.href=URL.createObjectURL(blob);link.download='preview.webm';
-                try {link.click();} finally {setTimeout(()=>URL.revokeObjectURL(link.href),30000);}
-                return ok({target,frames,fps,bytes:blob.size,delivery:'download_requested'});
+                return ok({target,frames,fps,bytes:blob.size,internalMedia:true});
               }
               if(tool==='motion_report') {
                 sourceFrame(r,from);sourceFrame(r,to);
@@ -712,7 +721,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
               easing: (opts.easing as "linear") ?? "linear",
             });
             // ★ 生成类默认进动作片段库，不打断当前编辑
-            return addGenerated(name,clip);
+            return await addGenerated(name,clip,str(a.requestId,call.request_id));
           }
 
           case "generate_walk_cycle": {
@@ -724,7 +733,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
               cycles: num(opts.cycles, 2),
               amplitude: num(opts.amplitude, 1),
             });
-            return addGenerated(name,clip);
+            return await addGenerated(name,clip,str(a.requestId,call.request_id));
           }
 
           case "generate_idle_breath": {
@@ -736,7 +745,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
               cycles: num(opts.cycles, 2),
               amplitude: num(opts.amplitude, 1),
             });
-            return addGenerated(name,clip);
+            return await addGenerated(name,clip,str(a.requestId,call.request_id));
           }
 
           // ============================================================ 情绪生成（仅 morph）
@@ -749,7 +758,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
           case "add_action_to_library": {
             const name = str(a.name, "AI 动作");
             const clip = normalizeClip(a.clip);
-            return addGenerated(name,clip);
+            return await addGenerated(name,clip,str(a.requestId,call.request_id));
           }
 
           // ============================================================ 精简 / 抖动分析
@@ -920,19 +929,8 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
             const videoId = str(a.video_asset_id, '').trim();
             const parentId = str(a.parent_video_id, '').trim();
             const imported: Clip = videoId ? {...clip,videoSource:{kind:'generated',id:videoId,...(parentId ? {parentId} : {})}} : clip;
-            const id = actions.importLibraryClip(name, imported);
-            lastMotion.current = {kind:"clip",id,version:versionOf(imported)};
-            return ok({
-              target:lastMotion.current,
-              videoSource:imported.videoSource,
-              clipId: id,
-              name,
-              frames: clip.frameCount,
-              bone_tracks: Object.keys(clip.boneTracks).length,
-              morph_tracks: morphCount,
-              已入库: true,
-              kept, dropped, morphCheck,
-            });
+            const saved=await addGenerated(name,imported,str(a.requestId,call.request_id));
+            return saved.ok ? ok({...saved.data as object,bone_tracks:Object.keys(clip.boneTracks).length,morph_tracks:morphCount,kept,dropped,morphCheck}) : saved;
           }
 
           case "export_vmd": {
@@ -952,11 +950,11 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
         return { ok: false, error: `${tool} 执行异常：${msg}` };
       }
     },
-    [actions, frameRef, beginBatchIfNeeded, openPanel, readStudio],
+    [actions, frameRef, beginBatchIfNeeded, readStudio],
   );
 
   return {
-    exec, pending, capturing,
+    exec, capturing,
     /** 一轮结束：关闭批次（把整轮合并成一步撤销） */
     endBatch: () => {
       if (!batchOpenRef.current) return;
@@ -1162,13 +1160,13 @@ function normalizeClip(raw: unknown): Clip {
  * 所以放在 App 内部、EngineHost 挂载之后。
  */
 export function ToolBridge(props: ToolBridgeDeps) {
-  const { exec, endBatch, pending, capturing } = useToolExecutor(props);
-  const state = useStudioSelector((s) => s);
+  const { exec, endBatch } = useToolExecutor(props);
 
   const execRef = useRef(exec);
   execRef.current = exec;
 
   useEffect(() => {
+    let writes = Promise.resolve();
     const handler = async (data: Record<string, unknown>) => {
       const requestId = String(data.request_id ?? "");
       if (!requestId) return;
@@ -1177,11 +1175,19 @@ export function ToolBridge(props: ToolBridgeDeps) {
         aiChannel.send('tool:result', {request_id: requestId, ok: false, error: '编辑器工具协议不匹配，请同步更新前后端并刷新页面'});
         return;
       }
-      const result = await execRef.current({
-        request_id: requestId,
-        tool: wireTool.slice(EDITOR_PREFIX.length),
-        args: (data.args as Record<string, unknown>) ?? {},
+      const tool = wireTool.slice(EDITOR_PREFIX.length);
+      if (!EDITOR_TOOLS.has(tool)) {
+        aiChannel.send('tool:result', {request_id:requestId, ok:false, error:'仅支持 VMD 专用工具'});
+        return;
+      }
+      const run = () => execRef.current({
+        request_id: requestId, tool,
+        args: {...(data.args as Record<string, unknown>), requestId},
       });
+      const write = WRITE_TOOLS.has(tool) || tool === 'preview_motion';
+      const pending = write ? writes.then(run) : run();
+      if (write) writes = pending.then(() => undefined, () => undefined);
+      const result = await pending;
       if (result.ok) {
         aiChannel.send("tool:result", { request_id: requestId, ok: true, data: result.data });
       } else {
@@ -1200,9 +1206,12 @@ export function ToolBridge(props: ToolBridgeDeps) {
     return () => types.forEach((t) => aiChannel.off(t, finish));
   }, [endBatch]);
 
-  return props.panelOpen ? createElement(MotionPanel, {
-    state, pending, capturing, placementIds: props.placementIds,
-    close: () => props.setPanelOpen?.(false),
-    invoke: (tool, args) => exec({request_id: 'panel', tool, args}),
-  }) : null;
+  return null;
 }
+
+const EDITOR_TOOLS = new Set([
+  'get_model_info','list_bones','list_morphs','get_pose_at_frame','schedule_motion',
+  'wrist_events','spatial_proposal','motion_report','inspect_motion','preview_motion',
+  'capture_pose_image','capture_motion_sheet','import_vmd_bytes','import_emotion_vmd_bytes',
+  'generate_walk_cycle','generate_idle_breath','generate_motion','export_vmd',
+]);

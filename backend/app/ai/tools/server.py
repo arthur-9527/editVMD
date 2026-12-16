@@ -53,7 +53,7 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
     ),
     (
         "get_pose_at_frame",
-        "读取指定 target 在 frame 的世界坐标。支持 inspect_motion 的目标或 preview_motion 的 draft。块用编排帧，evaluatedFrame 是源帧。",
+        "读取指定 target 在 frame 的世界坐标。块用编排帧，evaluatedFrame 是源帧。",
         {"frame": int, "target": dict},
     ),
     (
@@ -115,7 +115,7 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
     ),
     (
         "capture_pose_image",
-        "指定 target 或候选 draft 的 PNG。view 可选 front/side/top 骨架或 color 视口。overlay 为 none/main/all，focus 为特写骨名或空串。检查 fallback。",
+        "指定 target 的内部 PNG。view 可选 front/side/top 骨架或 color 视口。overlay 为 none/main/all，focus 为特写骨名或空串。检查 fallback。",
         {"target": dict, "view": str, "frame": int, "overlay": str, "focus": str},
     ),
     (
@@ -336,13 +336,14 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         "① 【正常】本地动作模型生成动作 VMD + 表情小模型生成情绪 VMD → 合并；"
         "② 本地动作模型做不了（有位移 / 精细 / 识别不出）时【自动】改走『文本→视频→动捕』得到动作 VMD，再与情绪 VMD 合并。"
         "\n▍参数：text（身体动作；若同时给了 expression，则 text 只写身体动作）；"
-        "expression（情绪/神情，可省略——省略时会自动从 text 里识别情绪）；"
+        "expression（情绪/神情，可省略——省略时会自动从 text 里识别情绪）；video=true 直接走视频动捕再合并表情；"
         "name；duration（动作时长秒）；frames（表情帧数，默认 = 动作帧数）；blink（默认 true）；seed。"
         "\n▍耗时：正常毫秒级~秒级；走视频兜底时约 1~5 分钟，调用后请先跟用户说一句稍候。"
         "\n做不了才返回『无法生成：原因』，如实转告，不要改用其它工具拼凑。",
         {
             "text": str,
             "expression": str,
+            "video": bool,
             "name": str,
             "duration": float,
             "frames": int,
@@ -368,22 +369,17 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
     ),
     (
         "inspect_motion",
-        "只读。target 为 {kind:clip或placement,id} 或 {kind:composition} 或预览回执 draft，可指定 [from,to)，块使用编排帧。frames 为最多24个整数，空数组仅返回版本与轨道。",
+        "只读检查明确引用的动作目标。target 为 @ 引用绑定的目标或 {kind:clip,id}，可指定 [from,to)，块使用编排帧。frames 为最多24个整数，空数组仅返回内部检查数据。",
         {"target": dict, "frames": list},
     ),
     (
         "preview_motion",
-        "仅准备候选。target 原样传检查回执，requestId 唯一。operations 按顺序执行，start/end 含首尾，块用编排帧。"
+        "仅用户要求修改时使用。target 用 inspect_motion 返回的目标。直接另存一份新 VMD。operationName 可为精简、精修、调整或修复。operations 按顺序执行，start/end 含首尾，块用编排帧。"
         "op=retime 传 speed 或 durationRatio 或 beat，可加 anchor 补偿、ease 缓动。hold/repeat/shift 传 frames。reverse 倒放。"
         "局部指定 bones 或 morphs，局部变速必须传 anchor。scale_motion/smooth 传 factor，rotate/overlay 局部角度、path 位移传 vector {x,y,z}，"
         "mirror 左右交换，copy 单向镜像，repair 插值，pin 固定局部平移，bake 逐帧，reduce 骨骼减键可指定 rotationDeg 和 positionError，"
         "seam 过渡至 sourceStart，morph 传 morphs 与 weight，replace 指定 sourceId 和 sourceStart。fade 为过渡帧数。",
-        {"target": dict, "requestId": str, "operations": list},
-    ),
-    (
-        "finish_motion",
-        "处理候选，传入已核对回执的 requestId 和 draftVersion（draft.version）。action 为 apply（仅用户同意后）、discard 或 remove（删除候选中的第 index 项，从0起）。版本过期须重新确认。应用会新建版本，块目标只替换该块引用。",
-        {"requestId": str, "draftVersion": str, "action": str, "index": int},
+        {"target": dict, "operationName": str, "operations": list},
     ),
     (
         "motion_page",
@@ -427,8 +423,16 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
     ),
 ]
 
-# 需要把返回体里的 base64 图片转成 MCP image content 的工具
-_IMAGE_TOOLS = {"capture_pose_image", "capture_motion_sheet", "compare_motion"}
+# 只有这里列出的能力会注册到 SDK，旧版原地编辑、列库及任意路径接口不可调用。
+_IMAGE_TOOLS = {"capture_pose_image", "capture_motion_sheet"}
+_ENABLED = _IMAGE_TOOLS | {
+    'get_model_info', 'list_bones', 'list_morphs', 'get_pose_at_frame', 'get_mmd_knowledge',
+    'vision_status', 'vision_probe', 'vision_answer', 'schedule_motion', 'wrist_events',
+    'spatial_proposal', 'motion_report', 'inspect_motion', 'motion_page', 'preview_motion',
+    'generate_action', 'generate_action_from_text', 'generate_vmd', 'generate_emotion',
+    'generate_walk_cycle', 'generate_idle_breath', 'generate_motion', 'export_vmd',
+}
+TOOL_SPECS = [spec for spec in TOOL_SPECS if spec[0] in _ENABLED]
 
 
 # ---------------------------------------------------------------- 结果包装
@@ -444,6 +448,14 @@ def _err(msg: str) -> dict[str, Any]:
 
 def _to_content(tool: str, data: Any) -> dict[str, Any]:
     """把前端回的数据转成 MCP content。"""
+    if isinstance(data, dict) and 'importReceipt' in data:
+        if not data.get('已加入动作片段库'):
+            return _err(data.get('note') or '未能确认动作库保存成功，请检查动作库。')
+        receipt = data['importReceipt']
+        data = {**data, 'name': receipt.get('name') or data.get('name')}
+        data.pop('video_path', None)
+        if tool == 'generate_vmd' and receipt.get('morph_tracks') == 0:
+            data['表情'] = {'enabled': False, 'reason': '已保存身体动作，未能添加可用的表情轨道'}
     if isinstance(data, dict) and isinstance(data.get("image_base64"), str):
         text = str(data.get("note") or "已生成骨架图")
         if data.get("path"):
@@ -464,7 +476,7 @@ def _to_content(tool: str, data: Any) -> dict[str, Any]:
         if isinstance(data, dict) and isinstance(data.get('importReceipt'), dict):
             receipt = data['importReceipt']
             summary = {key: data[key] for key in ('frames', 'video_asset_id', '已加入动作片段库') if key in data}
-            summary['importReceipt'] = {key: receipt[key] for key in ('target', 'clipId', 'frames') if key in receipt}
+            summary['importReceipt'] = {key: receipt[key] for key in ('target', 'name', 'saved', 'frames', 'morph_tracks') if key in receipt}
             summary['warning'] = '详细结果过长，已省略。请按入库回执查询实际轨道，无目标时请停止。'
             text = json.dumps(summary, ensure_ascii=False, default=str)
         else:
@@ -523,7 +535,7 @@ async def _import_vmd_bytes(
     """把生成物的**字节**交给浏览器动作库（L2）。
 
     ★ 生成物只进动作库：不写 storage/vmd、不建 VmdAsset。这里把字节 base64
-      通过桥接工具交给前端 parseVmd → 动作库（显示「未存盘」）。
+      通过桥接工具交给前端 parseVmd → 写入动作库文件 → 返回保存结果。
     ★ 表情已由后端生成并合并进字节（见 generate_emotion / generate_vmd），
       前端只负责解析入库；`generate_emotion` 走 import_emotion_vmd_bytes
       以过滤掉当前模型不存在的 morph。
@@ -540,7 +552,9 @@ async def _import_vmd_bytes(
         resp = await bridge.call(tool, args)
         if resp.get("ok"):
             data_out = resp.get("data") or {}
-            return True, "", (data_out if isinstance(data_out, dict) else {})
+            if not isinstance(data_out, dict) or not data_out.get('target'):
+                return False, '未收到动作库保存结果，请刷新后查看动作库。', {}
+            return True, "", data_out
         return False, f"（未能自动加入动作片段库：{resp.get('error')}）", {}
     except Exception as exc:  # noqa: BLE001
         return False, f"（加入动作库失败：{exc}）", {}
@@ -945,7 +959,15 @@ async def _run_generate_vmd(args: dict[str, Any], bridge: ToolBridge) -> dict[st
             pass
 
     # ① 动作（本地模型优先，必要时自动走视频管线）
-    r = await _resolve_action(action_args, bridge)
+    if args.get('video') is True:
+        try:
+            video = await _video_action_bytes(action_args, bridge)
+        except Exception:
+            log.exception('视频动捕生成失败')
+            return _err('视频动捕生成失败，未保存动作')
+        r = {'ok': True, 'source': '视频管线', **video}
+    else:
+        r = await _resolve_action(action_args, bridge)
     if not r.get("ok"):
         return _err(f"无法生成：{r.get('reason')}")
 
@@ -1061,6 +1083,8 @@ def make_forward(bridge: ToolBridge):
         return _to_content("motion_page", {"jsonPart": text[:6000], "cursor": cursor})
 
     async def forward(tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        if tool not in _ENABLED:
+            return _err('仅支持 VMD 专用工具')
         if tool == "vision_status":
             return _to_content(tool, vision.status())
         if tool == "vision_probe":
@@ -1103,7 +1127,7 @@ _REQUIRED = {
     'generate_action': ['text'], 'generate_motion_model': ['text'],
     'generate_action_from_text': ['text'], 'generate_action_from_video': ['text', 'reference'],
     'generate_motion': ['keyposes'], 'generate_walk_cycle': [], 'generate_idle_breath': [],
-    'inspect_motion': ['target'], 'finish_motion': ['requestId', 'draftVersion', 'action'],
+    'inspect_motion': ['target'], 'preview_motion': ['target', 'operations'],
     'export_vmd': ['target'], 'save_vmd_to_storage': ['target', 'name'],
     'capture_pose_image': ['target', 'frame'], 'capture_motion_sheet': ['target', 'from', 'to'],
     'capture_preview': ['target', 'from', 'to', 'fps'],
@@ -1122,12 +1146,10 @@ def _tool_schema(name: str, fields: dict[str, type]) -> dict[str, Any]:
             'type': 'object', 'required': ['op'], 'properties': {'op': {'type': 'string'}},
         })
     if 'target' in properties:
-        required = ['kind', 'version'] if name in ('preview_motion', 'export_vmd', 'save_vmd_to_storage') else ['kind']
+        required = ['kind', 'id']
+        if name in ('export_vmd', 'preview_motion'):
+            required.append('version')
         kinds = ['clip', 'placement']
-        if name not in ('preview_motion', 'schedule_motion', 'spatial_proposal', 'compare_motion'):
-            kinds.append('composition')
-        if name not in ('export_vmd', 'save_vmd_to_storage', 'schedule_motion', 'spatial_proposal', 'compare_motion'):
-            kinds.append('draft')
         properties['target'].update(required=required, properties={
             'kind': {'enum': kinds},
             'id': {'type': 'string'}, 'version': {'type': 'string'},

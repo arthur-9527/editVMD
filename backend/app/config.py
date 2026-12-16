@@ -60,17 +60,12 @@ class Settings(BaseSettings):
     ai_model: str = ""
     ai_api_key: str = Field(default="", repr=False)
     ai_max_turns: int = 20
-    # 不做审批回调：bypassPermissions 直接放行
+    # 仅允许专用 VMD 工具与联网检索；不开放通用命令或文件工具。
     ai_permission_mode: str = "bypassPermissions"
-    # ★ 基础工具白名单（tools）：只暴露这些内置工具，刻意**不含 Task/Agent**，
-    #   从源头避免派生后台子 agent。逗号分隔。
-    ai_tools: str = "Read,Write,Edit,Glob,Grep,Bash,WebSearch,WebFetch"
-    # ★ 明确禁用（disallowed_tools）：即使上面写错也不会放进来
-    ai_deny_tools: str = "Task,Agent"
-    # ★ 禁止后台执行：PreToolUse 钩子拦 Task 与 Bash run_in_background
+    ai_tools: str = "WebSearch,WebFetch"
+    ai_deny_tools: str = "Task,Agent,Bash,Read,Write,Edit,Glob,Grep"
     ai_deny_background: bool = True
-    # 逗号分隔；默认给文件读写 + 脚本 + 联网（自动放行，不走审批）
-    ai_allowed_tools: str = "Read,Write,Edit,Glob,Grep,Bash,WebSearch,WebFetch"
+    ai_allowed_tools: str = "WebSearch,WebFetch"
     # ★ 串行：同一会话上一轮未结束时不接受新消息（一次只跑一条）
     ai_serial: bool = True
     # 追加到 CLI 默认系统提示之后（中文人设见 ai/options.py）

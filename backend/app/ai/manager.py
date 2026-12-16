@@ -145,7 +145,7 @@ class AISessionManager:
         """新对话：不与旧会话共享上下文（新 client + 新 UUID）。"""
         return await self.get_or_create(None)
 
-    async def send(self, prompt: str, editor_context: str, session_id: str | None) -> str:
+    async def send(self, prompt: str, editor_context: str, session_id: str | None, *, client_id: str = '') -> str:
         """发送消息（session_id 为空时自动新建会话）。
 
         ★ 串行闸门：同一会话上一轮还没结束时直接拒绝，保证「一次只跑一条」，
@@ -156,7 +156,7 @@ class AISessionManager:
         sess = await self.get_or_create(session_id) if session_id else await self.new_session()
         if settings.ai_serial and sess.is_streaming:
             raise RuntimeError("上一轮还在执行中，请等待完成或先停止")
-        await sess.send(prompt, editor_context)
+        await sess.send(prompt, editor_context, client_id=client_id)
         return sess.session_id
 
     async def interrupt(self, session_id: str | None = None) -> str | None:

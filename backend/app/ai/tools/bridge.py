@@ -18,11 +18,7 @@ MCP 工具在**后端**（Python）里执行，但真正的编辑器状态在**�
     resolve(request_id, ok, data|error)        router 收到 tool:result 时调用
       → set_result，await 结束
 
-扇出语义（按需求）
-------------------
-一个 session 可能同时被多个浏览器标签打开 → 广播给该 session 的**全部** ws；
-哪条先回结果就用哪条（其余同 request_id 的结果忽略）。工具结果因此天然同步。
-标签页全断 → 超时，返回结构化错误给模型（让它自己重试或换方案）。
+每轮只投递到发起请求的页面。页面断开时，不向其他标签页转发写入。
 
 线程 / 事件循环
 --------------
@@ -34,10 +30,11 @@ asyncio.Lock 即可，不需要跨线程原语。
 from __future__ import annotations
 
 import asyncio
-import itertools
 import logging
-import time
+from uuid import uuid4
 from typing import Any, Awaitable, Callable
+
+from ..motion_scope import MotionScope, SAVE_TOOLS
 
 log = logging.getLogger("editvmd.ai.tools.bridge")
 
@@ -65,7 +62,8 @@ class ToolBridge:
         self._broadcast = broadcast
         self._timeout = timeout
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        self._counter = itertools.count(1)
+        self.scope = MotionScope()
+        self.client_id = ''
 
     @property
     def session_id(self) -> str | None:
@@ -81,7 +79,12 @@ class ToolBridge:
         if not session_id:
             return {"ok": False, "error": "会话尚未建立，无法定位编辑器"}
 
-        request_id = f"{tool}-{next(self._counter)}-{int(time.time() * 1000) % 100000}"
+        args = dict(args)
+        try:
+            self.scope.authorize(tool, args)
+        except (ValueError, TypeError, AttributeError) as exc:
+            return {"ok": False, "error": str(exc)}
+        request_id = uuid4().hex
         loop = asyncio.get_event_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending[request_id] = fut
@@ -92,6 +95,7 @@ class ToolBridge:
                 {
                     "request_id": request_id,
                     "session_id": session_id,
+                    "client_id": self.client_id,
                     "tool": EDITOR_PREFIX + tool,
                     "args": args,
                 },
@@ -103,6 +107,12 @@ class ToolBridge:
 
         try:
             result = await asyncio.wait_for(fut, timeout=self._timeout)
+            if result['ok'] and tool in SAVE_TOOLS:
+                data = result.get('data')
+                if not (tool == 'preview_motion' and isinstance(data, dict) and data.get('noop') is True):
+                    if not confirmed_save(data):
+                        return {'ok': False, 'error': '未确认动作库写入成功，请检查动作库。'}
+            self.scope.record(tool, result)
             if not result['ok'] and EDITOR_PREFIX in result['error']:
                 return {'ok': False, 'error': '编辑器工具协议不匹配，请更新前端并刷新页面'}
             return result
@@ -136,3 +146,11 @@ class ToolBridge:
             if not fut.done():
                 fut.set_result({"ok": False, "error": reason})
         self._pending.clear()
+
+
+def confirmed_save(data: Any) -> bool:
+    if not isinstance(data, dict) or data.get('saved') is not True:
+        return False
+    target = data.get('target')
+    return bool(isinstance(target, dict) and target.get('kind') == 'clip'
+                and target.get('id') and target.get('version') and data.get('name'))

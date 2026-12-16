@@ -13,9 +13,8 @@
 import { memo, useCallback, useMemo, useState } from "react";
 
 import { renderMarkdown } from "../../ai/markdown.ts";
-import type { AIBlock, AIMessage as AIMessageType, AITask } from "../../ai/types.ts";
+import type { AIBlock, AIMessage as AIMessageType } from "../../ai/types.ts";
 import { cn } from "../cn.ts";
-import { TaskCard, ToolRow } from "./ToolProcess.tsx";
 
 /** 解析 AI 输出里的 ## options 块（参考项目同款交互） */
 function parseOptions(text: string): { prompt?: string; choices: string[]; rest: string } {
@@ -84,18 +83,13 @@ function TextBlock({ text }: { text: string }) {
 
 export const AIMessage = memo(function AIMessage({
   msg,
-  tasks,
-  onStopTask,
   onContinue,
   disabled,
 }: {
   msg: AIMessageType;
-  tasks?: AITask[];
-  onStopTask?: (taskId: string) => void;
   onContinue?: (text: string) => void;
   disabled?: boolean;
 }) {
-  const [showContext, setShowContext] = useState(false);
   const isUser = msg.role === "user";
 
   // options 块从「整条消息的全部文本」里解析（通常出现在最后一段）
@@ -117,33 +111,25 @@ export const AIMessage = memo(function AIMessage({
         <div className="max-w-[86%] whitespace-pre-wrap break-words rounded-card bg-accent-soft px-2.5 py-1.5 text-[12px] leading-relaxed text-fg">
           {msg.text}
         </div>
-        {msg.editorContext && (
-          <button
-            type="button"
-            onClick={() => setShowContext((v) => !v)}
-            className="px-1 text-[10px] text-faint transition-colors hover:text-dim"
-            title="查看随消息发送的编辑器状态"
-          >
-            {showContext ? "隐藏上下文" : "编辑器上下文"}
-          </button>
-        )}
-        {showContext && msg.editorContext && (
-          <div className="max-w-[86%] rounded-chip bg-ground/60 px-2 py-1 font-mono text-[10px] leading-relaxed text-faint">
-            {msg.editorContext}
-          </div>
-        )}
       </div>
     );
   }
 
   // ---------------------------------------------------------------- 助手消息
-  // 兼容旧数据：没有 blocks 的历史消息用单段 text 兜底
-  const blocks: AIBlock[] =
-    msg.blocks && msg.blocks.length > 0
-      ? msg.blocks
-      : msg.text
-        ? [{ kind: "text", text: msg.text }]
-        : [];
+  // 只渲染助手面向用户的文字；工具块及历史内部标记均不展示。
+  const stripInternal = (value: string) => value
+    .replace(/<details\b[^>]*>[\s\S]*?(?:<\/details\s*>|$)/gi, "")
+    .split(/\r?\n/)
+    .filter(line => !/request_?id|draft_?version|当前候选版本|importReceipt|modelVersion|mcp__|data:image\/|\.(?:webm|mp4|png|jpe?g|gif)\b/i.test(line))
+    .join("\n")
+    .trim();
+  const blocks: AIBlock[] = msg.blocks && msg.blocks.length > 0
+    ? msg.blocks
+    : msg.text ? [{ kind: "text", text: msg.text }] : [];
+  const visibleBlocks = blocks
+    .filter((block): block is Extract<AIBlock,{kind:"text"}> => block.kind === "text")
+    .map(block => ({...block, text:stripInternal(block.text)}))
+    .filter(block => block.text);
   const hasTool = blocks.some((b) => b.kind === "tool");
 
   return (
@@ -152,35 +138,10 @@ export const AIMessage = memo(function AIMessage({
         ✦
       </div>
       <div className="group relative min-w-0 flex-1">
-        {msg.text && <CopyButton text={msg.text} />}
+        {visibleBlocks.length > 0 && <CopyButton text={visibleBlocks.map(block => block.text).join("\n\n")} />}
 
-        {/* 后台任务卡片（监管兜底）固定在顶部 */}
-        {tasks && tasks.length > 0 && (
-          <div className="mb-1 flex flex-col gap-1">
-            {tasks.map((t) => (
-              <TaskCard key={t.taskId} task={t} onStop={onStopTask} disabled={disabled} />
-            ))}
-          </div>
-        )}
-
-        {/* ★ 严格按 blocks 顺序渲染：文本与工具交替，工具回到真实位置 */}
         <div className="flex flex-col gap-1">
-          {blocks.map((b, i) =>
-            b.kind === "text" ? (
-              <TextBlock key={`t-${i}`} text={stripOptions(b.text)} />
-            ) : (
-              <ToolRow
-                key={`tool-${b.toolId || i}`}
-                tool={{
-                  toolId: b.toolId,
-                  name: b.name,
-                  input: b.input,
-                  result: b.result,
-                  status: b.status,
-                }}
-              />
-            ),
-          )}
+          {visibleBlocks.map((block, i) => <TextBlock key={`t-${i}`} text={stripOptions(block.text)} />)}
         </div>
 
         {msg.streaming && !msg.text && !hasTool && (
@@ -227,11 +188,6 @@ export const AIMessage = memo(function AIMessage({
         {msg.cancelled && <div className="mt-1 text-[11px] text-warn">⏹ 已中断</div>}
         {msg.error && <div className="mt-1 text-[11px] text-danger">⚠ {msg.error}</div>}
 
-        {msg.durationMs ? (
-          <div className="mt-1 text-right text-[10px] text-faint">
-            {(msg.durationMs / 1000).toFixed(1)}s
-          </div>
-        ) : null}
       </div>
     </div>
   );

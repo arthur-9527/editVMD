@@ -110,7 +110,6 @@ import { AIProvider } from "./ai/store.tsx";
 import type { MentionCandidate } from "./ai/types.ts";
 import { ToolBridge } from "./ai/tools.ts";
 
-import { aiChannel } from "./ai/channel.ts";
 import { AISidebar } from "./ui/sidebar/AISidebar.tsx";
 import { VideoWindow } from "./ui/VideoWindow.tsx";
 import {
@@ -303,35 +302,11 @@ function StudioShell() {
       return true;
     }
   });
-  /**
-   * 随每条消息发给 AI 的编辑器快照。
-   *
-   * ★ 用 ref 而不是把依赖塞进 AISidebar：侧边栏不该知道 studio-store 的
-   *   内部结构，否则以后加字段要改两处。这里只暴露一段人类可读的文本，
-   *   AI 也能直接引用（系统提示里已说明）。
-   */
-  const editorContextRef = useRef<() => string>(() => "");
-  editorContextRef.current = () => {
-    const parts: string[] = [];
-    if (model) {
-      parts.push(`模型=${model.fileName}${model.name && model.name !== model.fileName ? `（${model.name}）` : ""}`);
-    } else {
-      parts.push("模型=未载入");
-    }
-    parts.push(`片段=${clipName || "未命名"}（${clip.frameCount} 帧）`);
-    parts.push(`当前帧=${Math.round(currentFrame)}`);
-    if (cameraSelected) parts.push("选中=相机轨");
-    else if (selection.kind === "bone") parts.push(`选中骨骼=${selection.name}`);
-    else if (selection.kind === "morph") parts.push(`选中表情=${selection.name}`);
-    else parts.push("选中=无");
-    if (lastLabel) parts.push(`上一步=${lastLabel}`);
-    return parts.join(" · ");
-  };
 
   /**
    * 输入框 `@` 引用的候选项（动作库条目 + 编排块）。
    *
-   * ★ 与 `editorContextRef` 同一套路：侧边栏不解 project 结构，
+   * 侧边栏不解析 project 结构，
    *   这里每次渲染按当前 `project` 现造一份候选。
    *   - 动作库：`origin !== "derived"` 的条目（与左栏素材一致）；
    *   - 编排：**每个块各一项**（用户选择 B），带轨名 / 区间 / 权重。
@@ -352,7 +327,7 @@ function StudioShell() {
         kind: "library",
         label: `动作库:${uniq}`,
         hint: `${c.clip.frameCount} 帧`,
-        detail: `名称=${c.name} · id=${c.id} · 帧数=${c.clip.frameCount} · ${c.assetId ? "已存盘" : "未存盘"}`,
+        detail: JSON.stringify({kind:'clip', id:c.id, from:0, to:c.clip.frameCount+1}),
       });
     }
 
@@ -374,7 +349,7 @@ function StudioShell() {
           kind: "arrange",
           label: `编排:${uniq}`,
           hint: `轨:${track.name}`,
-          detail: `轨=${track.name} · 片段=${clipName} · placementId=${p.id} · clipId=${p.clipId} · 编排区间=[${p.start},${end}) · in=${p.in} · out=${p.out ?? "auto"} · weight=${p.weight ?? 1}`,
+          detail: JSON.stringify({kind:'placement', id:p.id, from:p.start, to:end, clipId:p.clipId, in:p.in}),
         });
       }
     }
@@ -1074,7 +1049,6 @@ function StudioShell() {
   );
 
   const [selectedPlacements, setSelectedPlacements] = useState<PlacementId[]>([]);
-  const [motionPanelOpen, setMotionPanelOpen] = useState(false);
   // ---------------------------------------------------------------- 导出 VMD
   const handleExport = useCallback(
     (tracks: VmdTrackSelection) => {
@@ -2072,20 +2046,6 @@ function StudioShell() {
     return () => window.clearInterval(id);
   }, [videoWindowOpen, videos, refreshVideos]);
 
-  /**
-   * ★ AI 生成 / 再编辑视频后，立刻把新视频拉进参考视频窗口。
-   *   视频本身在会话目录里、已由后端登记为 VideoAsset；
-   *   AI 走完后端进程内管线后不会触发 status 轮询，所以这里显式刷新一次。
-   */
-  const videoWindowOpenRef = useRef(videoWindowOpen);
-  videoWindowOpenRef.current = videoWindowOpen;
-  useEffect(() => {
-    const onDone = () => {
-      if (videoWindowOpenRef.current) void refreshVideos();
-    };
-    aiChannel.on("message:complete", onDone);
-    return () => aiChannel.off("message:complete", onDone);
-  }, [refreshVideos]);
 
   /**
    * 某个视频转换完成（ready）→ 拉取它生成的 VMD **字节**加入动作库。
@@ -2894,19 +2854,12 @@ function StudioShell() {
       {/* AI 工具桥：监听 tool:call 并执行（读写 studio / engine），工具结果按会话回传 */}
       <ToolBridge
         getEngine={() => engineHandleRef.current}
-        placementIds={timelineMode === 'arrange' ? selectedPlacements : undefined}
-        panelOpen={motionPanelOpen}
-        setPanelOpen={setMotionPanelOpen}
       />
       <WindowChrome
         title="editVMD"
         subtitle={clipName ? `${clipName}${model ? ` — ${model.name}` : ""}` : "未命名.vmd"}
         actions={
           <div className="flex items-center gap-2">
-          <Button size="xs" variant={motionPanelOpen ? 'primary' : 'secondary'}
-            onClick={() => setMotionPanelOpen(open => !open)} title="精修当前片段或选中的编排块">
-            动作精修
-          </Button>
           <Button
             size="xs"
             variant={aiOpen ? "primary" : "secondary"}
@@ -3152,7 +3105,6 @@ function StudioShell() {
         <AISidebar
           open={aiOpen}
           onToggle={() => setAiOpen((v) => !v)}
-          getEditorContext={() => editorContextRef.current()}
           getMentions={() => mentionsRef.current()}
         />
 

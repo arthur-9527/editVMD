@@ -25,6 +25,7 @@ from typing import Any, Awaitable, Callable
 
 from . import options as opt
 from . import store
+from .motion_scope import public_reply
 
 log = logging.getLogger("editvmd.ai.session")
 
@@ -263,7 +264,7 @@ class AISession:
 
     # ------------------------------------------------------------ 发送
 
-    async def send(self, prompt: str, editor_context: str = "") -> str:
+    async def send(self, prompt: str, editor_context: str = "", *, client_id: str = '') -> str:
         """发送用户消息，返回 message_id。
 
         存库分两份：content 是用户原文，raw 里另存 editor_context，
@@ -302,14 +303,13 @@ class AISession:
             {"message_id": message_id, "role": "user", "session_id": self.session_id},
         )
 
-        # ③ 拼成一条完整 prompt（上下文在前，用户原文在后）
-        # ★ 会话专属工作目录放在**动态**的编辑器上下文里，而不是 system prompt。
-        #   这样 system（含很长的人设 + 工具描述）对所有会话逐字节一致，
-        #   供应商的前缀缓存可以跨会话命中；工作目录依然能传给模型。
-        ctx = f"工作目录={self.cwd}"
-        if editor_context:
-            ctx = f"{ctx} · {editor_context}"
-        full_prompt = f"[编辑器上下文] {ctx}\n[用户消息] {prompt}"
+        # ③ 仅附加输入框明确绑定的 @ 引用。工作目录和当前编辑器状态均为内部信息。
+        if self._bridge:
+            self._bridge.client_id = client_id
+            scope = self._bridge.scope.begin(editor_context, prompt)
+        else:
+            scope = '编辑器未连接'
+        full_prompt = f"[动作引用] {scope}\n[用户消息] {prompt}"
 
         await self._client.query(full_prompt)
         self._state = SessionState.STREAMING
@@ -397,32 +397,7 @@ class AISession:
                     if tc.get("id") == block.tool_use_id:
                         matched = tc.get("tool", "")
                         break
-            preview = str(block.content)[:500]
-            is_error = bool(getattr(block, "is_error", False))
-            store.append_message(
-                self.session_id,
-                "tool_result",
-                "assistant",
-                preview,
-                raw={
-                    "tool": matched,
-                    "tool_use_id": block.tool_use_id,
-                    "result": preview,
-                    "is_error": is_error,
-                },
-                turn_index=-1,
-            )
-            await self._broadcast(
-                "message:tool_result",
-                {
-                    "message_id": self._current_message_id,
-                    "tool_name": matched,
-                    "tool_result": preview,
-                    "tool_id": block.tool_use_id,
-                    "is_error": is_error,
-                    "session_id": self.session_id,
-                },
-            )
+            # 工具回执只供模型内部消费，不写入聊天记录，也不广播给用户界面。
 
     # ------------------------------------------------ 后台任务（监管兜底）
 
@@ -500,91 +475,12 @@ class AISession:
             return False
 
     async def _handle_assistant(self, msg: Any) -> None:
-        """处理一个 AssistantMessage 的各个内容块。"""
-        from claude_agent_sdk.types import (
-            TextBlock,
-            ThinkingBlock,
-            ToolResultBlock,
-            ToolUseBlock,
-        )
+        """只保留最后一次回答，工具前的过程说明和推理不进入聊天。"""
+        from claude_agent_sdk.types import TextBlock, ToolUseBlock
 
-        for block in msg.content:
-            if isinstance(block, TextBlock):
-                self._current_text.append(block.text)
-                await self._broadcast(
-                    "message:text",
-                    {
-                        "message_id": self._current_message_id,
-                        "text": block.text,
-                        "is_delta": True,
-                        "session_id": self.session_id,
-                    },
-                )
-
-            elif isinstance(block, ThinkingBlock):
-                # 不入库，只广播（前端默认折叠）
-                await self._broadcast(
-                    "message:thinking",
-                    {
-                        "message_id": self._current_message_id,
-                        "thinking": block.thinking,
-                        "session_id": self.session_id,
-                    },
-                )
-
-            elif isinstance(block, ToolUseBlock):
-                self._tool_calls.append(
-                    {"tool": block.name, "input": block.input, "id": block.id}
-                )
-                store.append_message(
-                    self.session_id,
-                    "tool_use",
-                    "assistant",
-                    f"{block.name}",
-                    raw={"tool": block.name, "input": block.input, "id": block.id},
-                    turn_index=-1,
-                )
-                await self._broadcast(
-                    "message:tool_use",
-                    {
-                        "message_id": self._current_message_id,
-                        "tool_name": block.name,
-                        "tool_input": block.input,
-                        "tool_id": block.id,
-                        "session_id": self.session_id,
-                    },
-                )
-
-            elif isinstance(block, ToolResultBlock):
-                matched = ""
-                if block.tool_use_id:
-                    for tc in self._tool_calls:
-                        if tc.get("id") == block.tool_use_id:
-                            matched = tc.get("tool", "")
-                            break
-                preview = str(block.content)[:500]
-                store.append_message(
-                    self.session_id,
-                    "tool_result",
-                    "assistant",
-                    preview,
-                    raw={
-                        "tool": matched,
-                        "tool_use_id": block.tool_use_id,
-                        "result": preview,
-                    },
-                    turn_index=-1,
-                )
-                await self._broadcast(
-                    "message:tool_result",
-                    {
-                        "message_id": self._current_message_id,
-                        "tool_name": matched,
-                        "tool_result": preview,
-                        "tool_id": block.tool_use_id,
-                        "session_id": self.session_id,
-                    },
-                )
+        self._current_text = [] if any(isinstance(b, ToolUseBlock) for b in msg.content) else [
+            block.text for block in msg.content if isinstance(block, TextBlock)
+        ]
 
     async def _handle_result(self, msg: Any) -> None:
         """一轮结束：落助手消息 + 广播 message:complete。"""
@@ -601,10 +497,9 @@ class AISession:
                 except Exception as exc:  # noqa: BLE001
                     log.warning("[ai] 迁移会话行失败: %s", exc)
 
-        full_text = "".join(self._current_text) or (getattr(msg, "result", "") or "")
-        content = full_text.strip()
-
         is_error = bool(getattr(msg, "is_error", False))
+        full_text = "".join(self._current_text) or ("" if is_error else getattr(msg, "result", ""))
+        content = public_reply(full_text or "")
         stop_reason = getattr(msg, "stop_reason", "") or ""
         num_turns = int(getattr(msg, "num_turns", 0) or 0)
         max_turns = opt.settings.ai_max_turns
@@ -664,7 +559,7 @@ class AISession:
                 "message_id": self._current_message_id,
                 "success": success,
                 "content": content,
-                "error": getattr(msg, "result", None) if is_error else None,
+                "error": "处理未完成，请稍后重试。" if is_error else None,
                 "duration_ms": duration,
                 "num_turns": num_turns,
                 "total_cost_usd": cost,

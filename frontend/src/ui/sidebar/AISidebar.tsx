@@ -23,6 +23,8 @@ import { AIMessage } from "./AIMessage.tsx";
 import { MentionPopup } from "./MentionPopup.tsx";
 import { SessionPanel } from "./SessionPanel.tsx";
 
+import { moveBindings, referenceContext, type Binding } from '../../ai/mentions.ts';
+
 const STORAGE_KEY = "editvmd.ai.sidebar.open";
 
 /** 浮层最多显示多少条（再多就是没在过滤，翻不动） */
@@ -57,20 +59,16 @@ export interface AISidebarProps {
   /** 展开 / 收起 */
   open: boolean;
   onToggle: () => void;
-  /** 生成随消息发送的编辑器上下文（当前模型 / 片段 / 帧 / 选中） */
-  getEditorContext?: () => string;
   /** 当前可被 `@` 引用的候选（动作库条目 + 编排块） */
   getMentions?: () => MentionCandidate[];
 }
 
-export function AISidebar({ open, onToggle, getEditorContext, getMentions }: AISidebarProps) {
+export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
   const {
     state,
     messages,
-    tasks,
     send,
     cancel,
-    stopTask,
     newSession,
     switchSession,
     renameSession,
@@ -86,15 +84,13 @@ export function AISidebar({ open, onToggle, getEditorContext, getMentions }: AIS
 
   /** 当前活跃的 `@查询词`（null = 浮层关闭） */
   const [mention, setMention] = useState<{ start: number; query: string } | null>(null);
+  const [boundMentions, setBoundMentions] = useState<Binding[]>([]);
+  const [mentionError, setMentionError] = useState('');
   /** 键盘当前高亮项（在过滤后的候选数组里的下标） */
   const [activeIndex, setActiveIndex] = useState(0);
 
-  const { available, error: statusError, model } = state.status;
+  const { available, model } = state.status;
   const executing = state.isExecuting;
-  const runningTasks = useMemo(
-    () => tasks.filter((t) => t.status === "running" || t.status === "stopping"),
-    [tasks],
-  );
 
   /** 全部候选（浮层要渲染时才现造，避免每帧遍历 project） */
   const allMentions = useMemo(
@@ -140,6 +136,11 @@ export function AISidebar({ open, onToggle, getEditorContext, getMentions }: AIS
       }
       const token = `@${candidate.label} `;
       const next = text.slice(0, active.start) + token + text.slice(caret);
+      setMentionError('');
+      setBoundMentions(previous => [
+        ...moveBindings(previous, text, next),
+        { start: active.start, token: token.trimEnd(), key: candidate.key, detail: candidate.detail },
+      ]);
       const nextCaret = active.start + token.length;
       setText(next);
       setMention(null);
@@ -156,36 +157,25 @@ export function AISidebar({ open, onToggle, getEditorContext, getMentions }: AIS
     [text],
   );
 
-  /** 扫描文本里的 `@标签`，把命中候选的 detail 汇总成一段上下文。 */
-  const resolveMentionsContext = useCallback((): string => {
-    const list = getMentions?.() ?? [];
-    if (list.length === 0) return "";
-    const seen = new Set<string>();
-    const lines: string[] = [];
-    for (const c of list) {
-      if (seen.has(c.key)) continue;
-      if (!text.includes(`@${c.label}`)) continue;
-      seen.add(c.key);
-      lines.push(`引用-${c.kind === "library" ? "动作库" : "编排"}：${c.detail}`);
-    }
-    if (lines.length === 0) return "";
-    lines.push(
-      "（需要更多细节时可用 list_arrangement / list_library_clips / get_bone_track 等工具自行读取）",
-    );
-    return lines.join("\n");
-  }, [getMentions, text]);
+  const resolveMentionsContext = useCallback(() => referenceContext(
+    text, boundMentions, boundMentions.length ? getMentions?.() ?? [] : [],
+  ), [boundMentions, getMentions, text]);
 
   const handleSend = useCallback(() => {
     const value = text.trim();
     if (!value || executing || !available) return;
-    const extra = resolveMentionsContext();
-    const base = getEditorContext?.() ?? "";
-    const context = extra ? (base ? `${base}\n${extra}` : extra) : base;
-    send(value, context);
-    setText("");
-    setMention(null);
-    if (taRef.current) taRef.current.style.height = "auto";
-  }, [text, executing, available, send, getEditorContext, resolveMentionsContext]);
+    try {
+      const context = resolveMentionsContext();
+      send(value, context);
+      setText("");
+      setBoundMentions([]);
+      setMention(null);
+      if (taRef.current) taRef.current.style.height = "auto";
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setMentionError(message);
+    }
+  }, [text, executing, available, send, resolveMentionsContext]);
 
   const onKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -224,6 +214,8 @@ export function AISidebar({ open, onToggle, getEditorContext, getMentions }: AIS
 
   const autoResize = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value;
+    setMentionError('');
+    setBoundMentions(previous => moveBindings(previous, text, value));
     setText(value);
     // 依光标位置判断是否处在 `@查询词` 里
     const caret = e.target.selectionStart ?? value.length;
@@ -237,7 +229,7 @@ export function AISidebar({ open, onToggle, getEditorContext, getMentions }: AIS
     const el = e.target;
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
-  }, []);
+  }, [text]);
 
   /** 点击 / 方向键移动光标后，`@查询词` 的边界可能变了，需重算 */
   const syncMentionFromCaret = useCallback(() => {
@@ -255,10 +247,7 @@ export function AISidebar({ open, onToggle, getEditorContext, getMentions }: AIS
     return "bg-faint";
   }, [available, executing, state.channelStatus]);
 
-  const onContinue = useCallback(
-    (value: string) => send(value, getEditorContext?.() ?? ""),
-    [send, getEditorContext],
-  );
+  const onContinue = useCallback((value: string) => send(value, ""), [send]);
 
   // ---------------------------------------------------------------- 收起态
   if (!open) {
@@ -325,24 +314,14 @@ export function AISidebar({ open, onToggle, getEditorContext, getMentions }: AIS
       {/* 不可用提示 */}
       {!available && (
         <div className="shrink-0 border-b border-warn/30 bg-warn/10 px-2 py-1.5 text-[10.5px] leading-relaxed text-warn">
-          {statusError || "AI 不可用"}
-          <div className="mt-0.5 text-warn/70">
-            配置见 <code className="font-mono">backend/.env</code>，依赖安装：
-            <code className="font-mono">bash scripts/setup-ai.sh</code>
-          </div>
+          AI 暂不可用，请检查服务配置。
         </div>
       )}
 
       {/* 镜像库异常提示（结构不匹配 / 写库失败）—— 与「未配置」分开，避免混淆 */}
       {state.status.db_error && (
         <div className="shrink-0 border-b border-danger/30 bg-danger/10 px-2 py-1.5 text-[10.5px] leading-relaxed text-danger">
-          <div className="font-medium">AI 会话库异常</div>
-          <div className="mt-0.5 break-all font-mono text-[10px] text-danger/80">
-            {state.status.db_error}
-          </div>
-          <div className="mt-0.5 text-danger/70">
-            可执行 <code className="font-mono">bash scripts/dev.sh restart</code> 触发迁移
-          </div>
+          暂时无法保存聊天记录。
         </div>
       )}
 
@@ -361,7 +340,7 @@ export function AISidebar({ open, onToggle, getEditorContext, getMentions }: AIS
         />
       ) : (
         <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto p-2">
-          {messages.length === 0 && runningTasks.length === 0 ? (
+          {messages.length === 0 ? (
             <div className="grid place-items-center gap-2 py-10 text-center">
               <span className="text-[20px] opacity-40">✦</span>
               <div className="text-[11.5px] text-faint">
@@ -370,23 +349,20 @@ export function AISidebar({ open, onToggle, getEditorContext, getMentions }: AIS
               {available && (
                 <div className="max-w-[240px] space-y-1 text-[10.5px] leading-relaxed text-faint/70">
                   <div>
-                    试试：<span className="text-dim">帮我写个脚本把这个目录的 VMD 批量改名</span>
+                    试试：<span className="text-dim">帮我生成一个自然挥手并微笑的动作</span>
                   </div>
                   <div>
-                    或：<span className="text-dim">解释一下当前动作的关键帧插值</span>
+                    或：<span className="text-dim">@招手 把动作放慢一点</span>
                   </div>
                 </div>
               )}
             </div>
           ) : (
             <div className="flex flex-col gap-2.5">
-              {messages.map((m: AIMessageType, idx) => (
+              {messages.map((m: AIMessageType) => (
                 <AIMessage
                   key={m.id}
                   msg={m}
-                  // 后台任务卡片挂在最后一条助手消息上（同一会话共用）
-                  tasks={idx === messages.length - 1 ? runningTasks : undefined}
-                  onStopTask={stopTask}
                   onContinue={onContinue}
                   disabled={executing}
                 />
@@ -399,7 +375,7 @@ export function AISidebar({ open, onToggle, getEditorContext, getMentions }: AIS
       {/* 错误条 */}
       {state.error && (
         <div className="flex shrink-0 items-start gap-1.5 border-t border-danger/30 bg-danger/10 px-2 py-1 text-[10.5px] leading-snug text-danger">
-          <span className="min-w-0 flex-1">{state.error}</span>
+          <span className="min-w-0 flex-1">请求未完成，请检查连接后重试。</span>
           <button type="button" onClick={clearError} className="shrink-0 hover:text-fg">
             ✕
           </button>
@@ -410,6 +386,7 @@ export function AISidebar({ open, onToggle, getEditorContext, getMentions }: AIS
           打开历史面板时不显示（让位给列表）。 */}
       {!showHistory && (
         <div className="shrink-0 border-t border-line p-2">
+          {mentionError && <div role="alert" className="mb-1 text-xs text-warn">{mentionError}</div>}
           {/* ★ 浮层定位在输入框上方：容器 relative，浮层 absolute bottom-full */}
           <div className="relative">
             {mentionOpen && (

@@ -36,7 +36,7 @@ python-dotenv>=1.0.0
 # ---------------------------------------------------------------- 远端推理服务
 # ★ 动作 / 表情生成已**去内嵌化**：本进程不再加载 onnxruntime / tokenizers，
 #   改为通过 HTTP 调用独立的 text2motion 服务（见 backend/app/gen_client.py）。
-#   因此这里**不再需要任何推理依赖**，镜像体积减少约 665MB。
+#   上传视频的面部关键点使用下方独立的本地 CPU 推理依赖。
 #   视频动捕同理：offline 模式走 motioncap 服务（backend/app/media/flowhmr_client.py）。
 
 # ---------------------------------------------------------------- 媒体（视频 → 动作）
@@ -50,3 +50,7 @@ requests>=2.31.0
 #     backend/.venv/lib/python3.12/site-packages/（同 Python 3.12、ABI 一致）。
 pygltflib==1.16.5
 pymeshio==3.0.1
+
+# 内置 FaceMesh 权重。此版 Linux wheel 支持 x86_64，OpenCV 4.12 起要求 numpy 2。
+mediapipe==0.10.21 ; platform_machine == 'x86_64' and python_version < '3.13'
+opencv-contrib-python==4.11.0.86 ; platform_machine == 'x86_64' and python_version < '3.13'

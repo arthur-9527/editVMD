@@ -125,15 +125,17 @@ class AIChannelHub:
     async def __call__(self, msg_type: str, data: dict[str, Any]) -> None:
         """session.py / manager.py 注入的 BroadcastFn。
 
-        ★ `tool:call` 只发给该会话的订阅者；其余广播给所有客户端。
+        ★ `tool:call` 只发给本轮消息的发起页，避免多个标签页重复入库。
         ★ 同样必须套 `_sse_frame`：否则 message:*/tool:call 全被浏览器丢弃。
         """
         payload = _sse_frame(msg_type, data)
         async with self._lock:
 
             if msg_type == "tool:call":
-                sid = str(data.get("session_id") or "")
-                targets = set(self._session_clients.get(sid, ())) or set(self._queues)
+                owner = data.get('client_id')
+                if not owner or owner not in self._queues:
+                    raise RuntimeError('发起请求的编辑器已断开，请重新连接。')
+                targets = {owner}
             else:
                 targets = set(self._queues)
             for client_id in targets:
@@ -302,7 +304,7 @@ async def ai_send_message(body: dict[str, Any]) -> dict[str, Any]:
 
     manager = get_manager()
     try:
-        used_sid = await manager.send(prompt, editor_context, session_id)
+        used_sid = await manager.send(prompt, editor_context, session_id, client_id=client_id)
     except Exception as exc:  # noqa: BLE001 - 含「上一轮未结束」的串行拒绝
         log.exception("[ai.http] 发送失败: %s", exc)
         # 把运行态回给前端，避免按钮卡在「执行中」

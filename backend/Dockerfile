@@ -23,7 +23,7 @@ FROM python:3.12-slim
 # ★ 已去内嵌化：本镜像不再加载 onnxruntime / tokenizers，无需 libgomp1。
 #   仅保留 ca-certificates 供 HTTPS 客户端（调用远端推理服务）使用。
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates \
+ && apt-get install -y --no-install-recommends ca-certificates libgl1 libegl1 libglib2.0-0 libportaudio2 \
  && rm -rf /var/lib/apt/lists/*
 
 ENV PYTHONUNBUFFERED=1 \

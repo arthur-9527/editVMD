@@ -568,16 +568,12 @@ _TOOLS_TEXT = """\
 - generate_vmd: 文本 → 动作VMD + 情绪VMD → **合并**成最终 VMD（本地动作做不了会自动走视频兜底）。
 显式动作细分：
 - generate_action_from_text 慢(1~5min): 有明确位移(向前走/向前跳/后退/冲过去) 或 用户要精细/高精度/动捕。
-- generate_action_from_video 仅供用户确认重新生成，reference 传已核实的 video_path。
-- inspect_motion 读取文档，preview_motion 返回精修差异，finish_motion 管理候选。沿用应用回执。
-判定：看站立位置是否真正平移；转身/转圈脚不挪窝=原地。generate_action 内部会自动降级。
-失败：返回「无法生成：…」→ 如实告知，不要用 pose_body 偷偷拼凑。
-参数化(用户要自己摆时)：pose_body / apply_pose_preset / generate_motion / generate_walk_cycle /
-generate_idle_breath / mirror_pose / add_action_to_library。
-可选辅助图像有 capture_pose_image 和 capture_motion_sheet。识图不可用时使用数值检查。
-存储：save_vmd_to_storage / import_vmd_from_storage / export_vmd。
-本机 skill(非 MCP)：minimax-video(t2v/i2v/fl2v/ref2v/regen/context-ir, 人物动作 768P/4~5s/9:16)、
-image-gen(t2i/edit)、animchar-mocap(pose/motion/glb2vmd)；后端已封装到 media/，优先用 MCP。
+- 有位移且需要表情时用 generate_vmd(video=true)，动捕后合并表情，只交付一份 VMD。
+- 参数化生成：generate_motion / generate_walk_cycle / generate_idle_breath。
+生成成功即入动作库，不再检查或精修。失败时如实告知。
+仅用户要求改动已有动作时，用 inspect_motion 读取 @ 引用或明确的续改目标，
+将改动合并为一次 preview_motion，直接另存新文件，不替换原件和编排。
+有歧义先提问。辅助图像仅供内部分析。仅明确要求下载时用 export_vmd。
 """
 
 _SEMI_TEXT = """\

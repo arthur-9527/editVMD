@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -258,6 +259,18 @@ def make_sandbox_hook(root: Path):
     return _sandbox_hook
 
 
+async def _vmd_search_hook(input_data: dict, tool_use_id: str | None, context: dict) -> dict:
+    """只向搜索服务提交简短的动作或 MMD 术语，不允许指定网址。"""
+    params = input_data.get('tool_input') or {}
+    query = params.get('query') if isinstance(params, dict) else None
+    if (not isinstance(query, str) or not re.fullmatch(r'[\w \-、，]+', query)
+            or len(query) > 96 or re.search(r'[a-f0-9-]{20,}', query, re.I)
+            or not re.search(r'\b(?:mmd|vmd|pmx|mikumikuDance|motion|animation|expression|pose|dance|morphs?)\b|动作|表情|姿势|舞蹈|骨骼|动捕|步态|口型|眨眼|モーション|ボーン', query, re.I)):
+        return _deny('请仅搜索与动作、表情或 MMD 相关的通用描述词')
+    return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'allow',
+                                   'updatedInput': {'query': query.strip()}}}
+
+
 def build_options(
     *,
     session_id: str | None = None,
@@ -279,21 +292,25 @@ def build_options(
     if ClaudeAgentOptions is None:  # pragma: no cover
         raise RuntimeError("claude-agent-sdk 未安装")
 
-    allowed = list(settings.ai_allowed_tools_list)
+    # 永远不继承 .env 中可能遗留的通用 Agent 权限。
+    allowed = ["WebSearch"]
     if extra_allowed_tools:
-        allowed.extend(t for t in extra_allowed_tools if t not in allowed)
+        allowed.extend(
+            tool for tool in extra_allowed_tools
+            if tool.startswith("mcp__editvmd__") and tool not in allowed
+        )
 
     kwargs: dict[str, Any] = {
         "env": cli_env(),
         "model": settings.ai_model,
         "max_turns": settings.ai_max_turns,
-        "permission_mode": settings.ai_permission_mode,
-        # ★ 基础工具白名单：刻意不含 Task/Agent，从源头掐掉子 agent
-        "tools": settings.ai_tools_list,
+        "permission_mode": "dontAsk",
+        # 只提供检索和本项目的专用 MCP 工具，不加载编码 Agent 工具。
+        "tools": ["WebSearch"],
         # 自动放行（不走审批）；含 mcp__editvmd__* 编辑器工具
         "allowed_tools": allowed,
         # ★ 显式禁用：双保险，即使白名单写错也不会派生后台子 agent
-        "disallowed_tools": settings.ai_deny_tools_list,
+        "disallowed_tools": ["WebFetch", "Task", "Agent", "Bash", "Read", "Write", "Edit", "Glob", "Grep"],
         # ★ 唯一可读写根：文件工具都被限制在这里（另有沙箱钩子兜住 Bash）
         "cwd": Path(cwd) if cwd is not None else Path(settings.ai_workdir),
         # 只加载我们显式给的 MCP，不让 CLI 自行读 .mcp.json
@@ -304,12 +321,7 @@ def build_options(
         # ★ append 必须是**会话无关的常量**（见 prompts.build_static_prefix），
         #   否则供应商的前缀缓存跨会话失效。当前模型 / 片段 / 帧 / 工作目录
         #   一律走 user message 的 `[编辑器上下文]`（session.py::send）。
-        "system_prompt": {
-            "type": "preset",
-            "preset": "claude_code",
-            "append": build_system_append(),
-            "exclude_dynamic_sections": True,
-        },
+        "system_prompt": build_system_append(),
     }
 
     # ★ 编辑器工具：in-process MCP server（按会话构造，闭包绑定该会话的 bridge）。
@@ -327,8 +339,10 @@ def build_options(
         #     不依赖 SDK 是否支持自定义 context 键。
         if cwd is not None:
             pre_hooks.append(make_sandbox_hook(cwd))
+        matchers = [HookMatcher(matcher='^WebSearch$', hooks=[_vmd_search_hook])]
         if pre_hooks:
-            kwargs["hooks"] = {"PreToolUse": [HookMatcher(matcher=None, hooks=pre_hooks)]}
+            matchers.append(HookMatcher(matcher=None, hooks=pre_hooks))
+        kwargs["hooks"] = {"PreToolUse": matchers}
 
     if session_id:
         kwargs["session_id"] = session_id

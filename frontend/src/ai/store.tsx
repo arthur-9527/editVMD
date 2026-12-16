@@ -471,27 +471,7 @@ function toMessages(rows: Array<Record<string, unknown>>): AIMessage[] {
     const content = String(row.content ?? "");
     const raw = (row.raw ?? null) as Record<string, unknown> | null;
 
-    if (type === "tool_use") {
-      const block: Extract<AIBlock, { kind: "tool" }> = {
-        kind: "tool",
-        toolId: String(raw?.id ?? ""),
-        name: String(raw?.tool ?? content),
-        input: raw?.input,
-        status: "done",
-      };
-      ensureAssistant().blocks!.push(block);
-      toolIndex.set(block.toolId, block);
-      continue;
-    }
-    if (type === "tool_result") {
-      const toolId = String(raw?.tool_use_id ?? "");
-      const block = toolIndex.get(toolId);
-      if (block) {
-        block.result = String(raw?.result ?? content);
-        block.status = raw?.is_error ? "error" : "done";
-      }
-      continue;
-    }
+    if (type === "tool_use" || type === "tool_result") continue;
     if (type === "thinking") continue;
 
     // 新的文本消息：开新气泡
@@ -503,7 +483,6 @@ function toMessages(rows: Array<Record<string, unknown>>): AIMessage[] {
         id: `hist-${String(row.id ?? Math.random())}`,
         role: "user",
         text: stripEditorPrefix(userText),
-        editorContext: raw?.editor_context ? String(raw.editor_context) : undefined,
       });
     } else {
       const msg = ensureAssistant();
