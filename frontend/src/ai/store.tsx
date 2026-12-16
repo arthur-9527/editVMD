@@ -25,6 +25,7 @@ import {
 
 import { aiChannel } from "./channel.ts";
 import { stripEditorPrefix } from "./markdown.ts";
+import { readProgress, type AIProgress } from "./progress.ts";
 import type {
   AIBlock,
   AIMessage,
@@ -44,6 +45,7 @@ interface State {
   sessions: AISessionMeta[];
   currentSessionId: string | null;
   isExecuting: boolean;
+  progress: AIProgress | null;
   /** 正在流式输出的 message_id */
   streamingId: string | null;
   error: string | null;
@@ -61,8 +63,8 @@ type Action =
    */
   | { type: "adopt"; sessionId: string; messages?: AIMessage[] }
   | { type: "newLocal" }
-  | { type: "executing"; value: boolean }
-  | { type: "error"; error: string | null }
+  | { type: "executing"; sessionId: string | null; progress: AIProgress | null }
+  | { type: "error"; sessionId?: string; error: string | null }
   | { type: "append"; sessionId: string | null; message: AIMessage }
   | { type: "streamText"; sessionId: string; messageId: string; delta: string }
   | { type: "thinking"; sessionId: string; messageId: string; text: string }
@@ -97,6 +99,7 @@ const initialState: State = {
   sessions: [],
   currentSessionId: null,
   isExecuting: false,
+  progress: null,
   streamingId: null,
   error: null,
 };
@@ -213,6 +216,7 @@ function reducer(state: State, action: Action): State {
         // 删的是当前会话 → 回到「新对话」并复位执行态
         currentSessionId: isCurrent ? null : state.currentSessionId,
         isExecuting: isCurrent ? false : state.isExecuting,
+        progress: isCurrent ? null : state.progress,
         streamingId: isCurrent ? null : state.streamingId,
       };
     }
@@ -222,6 +226,7 @@ function reducer(state: State, action: Action): State {
         ...state,
         currentSessionId: action.sessionId,
         isExecuting: false,
+        progress: null,
         streamingId: null,
         messagesBySession: action.messages
           ? { ...state.messagesBySession, [keyOf(action.sessionId)]: action.messages }
@@ -248,15 +253,23 @@ function reducer(state: State, action: Action): State {
         ...state,
         currentSessionId: null,
         isExecuting: false,
+        progress: null,
         streamingId: null,
         messagesBySession: { ...state.messagesBySession, [NEW_KEY]: [] },
       };
 
-    case "executing":
-      return { ...state, isExecuting: action.value };
+    case "executing": {
+      // 同批次的 switch/adopt 可能还没有渲染，在 reducer 内核对会话。
+      if (action.sessionId !== state.currentSessionId) return state;
+      const progress = action.progress;
+      if (progress && state.progress?.label === progress.label) return state;
+      return { ...state, isExecuting: !!progress, progress };
+    }
 
     case "error":
-      return { ...state, error: action.error, isExecuting: false, streamingId: null };
+      if (action.sessionId && action.sessionId !== state.currentSessionId) return state;
+      if (action.error === null) return { ...state, error: null };
+      return { ...state, error: action.error, isExecuting: false, progress: null, streamingId: null };
 
     case "append":
       return {
@@ -387,9 +400,11 @@ function reducer(state: State, action: Action): State {
     }
 
     case "complete":
+      if (action.sessionId !== state.currentSessionId) return state;
       return {
         ...state,
         isExecuting: false,
+        progress: null,
         streamingId: null,
         messagesBySession: patchList(state, action.sessionId, (prev) =>
           upsertAssistant(prev, action.messageId, (m) => {
@@ -534,7 +549,8 @@ export function AIProvider({ children }: { children: ReactNode }) {
           const active = (data.active_sessions as Array<Record<string, unknown>>) ?? [];
           const me = active.find((s) => s.session_id === currentRef.current);
           if (me) {
-            dispatch({ type: "executing", value: Boolean(me.is_streaming) });
+            dispatch({ type: "executing", sessionId: currentRef.current,
+              progress: me.is_streaming ? readProgress(me.tool_progress) : null });
             dispatch({ type: "tasksSync", sessionId: currentRef.current!, tasks: toTasks(me.active_tasks) });
           }
           const sid = currentRef.current ?? sessions[0]?.session_id ?? null;
@@ -581,12 +597,14 @@ export function AIProvider({ children }: { children: ReactNode }) {
       }],
       ["session:status", (data) => {
         const sid = (data.session_id as string) ?? currentRef.current;
-        if (sid && sid === currentRef.current) {
-          dispatch({ type: "executing", value: Boolean(data.is_streaming) });
-        }
-        if (sid) dispatch({ type: "tasksSync", sessionId: sid, tasks: toTasks(data.active_tasks) });
+        if (!sid) return;
+        dispatch({ type: "executing", sessionId: sid,
+          progress: data.is_streaming ? readProgress(data.tool_progress) : null });
+        dispatch({ type: "tasksSync", sessionId: sid, tasks: toTasks(data.active_tasks) });
       }],
-      ["message:start", () => dispatch({ type: "executing", value: true })],
+      ["message:start", (data) => {
+        dispatch({ type: "executing", sessionId: String(data.session_id ?? ""), progress: readProgress(null) });
+      }],
       ["message:text", (data) => {
         const sid = currentRef.current;
         if (!sid) return;
@@ -668,7 +686,7 @@ export function AIProvider({ children }: { children: ReactNode }) {
         });
       }],
       ["message:complete", (data) => {
-        const sid = currentRef.current;
+        const sid = String(data.session_id ?? currentRef.current ?? "");
         if (!sid) return;
         dispatch({
           type: "complete",
@@ -684,7 +702,7 @@ export function AIProvider({ children }: { children: ReactNode }) {
         aiChannel.send("session:list", { limit: 50 });
       }],
       ["system:error", (data) => {
-        dispatch({ type: "error", error: String(data.error ?? "未知错误") });
+        dispatch({ type: "error", sessionId: data.session_id as string | undefined, error: String(data.error ?? "未知错误") });
       }],
     ];
 
@@ -713,7 +731,7 @@ export function AIProvider({ children }: { children: ReactNode }) {
         editorContext: editorContext || undefined,
       },
     });
-    dispatch({ type: "executing", value: true });
+    dispatch({ type: "executing", sessionId: sid, progress: readProgress(null) });
     aiChannel.send("message:send", { prompt, editor_context: editorContext, session_id: sid });
   }, []);
 

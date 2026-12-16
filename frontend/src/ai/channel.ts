@@ -212,6 +212,7 @@ class AIChannel {
         this.dispatch("session:status", {
           session_id: sessionId,
           is_streaming: Boolean(res.is_streaming),
+          tool_progress: res.tool_progress,
           active_tasks: [],
         });
         return;

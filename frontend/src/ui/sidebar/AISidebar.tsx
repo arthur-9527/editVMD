@@ -15,6 +15,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { elapsedHint, type AIProgress } from "../../ai/progress.ts";
 import { useAI } from "../../ai/store.tsx";
 import type { AIMessage as AIMessageType, MentionCandidate } from "../../ai/types.ts";
 import { Card } from "../primitives/Card.tsx";
@@ -26,6 +27,24 @@ import { SessionPanel } from "./SessionPanel.tsx";
 import { moveBindings, referenceContext, type Binding } from '../../ai/mentions.ts';
 
 const STORAGE_KEY = "editvmd.ai.sidebar.open";
+
+function ProgressLine({ label, startedAt }: AIProgress) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  return (
+    <div className="flex items-center gap-1.5 px-1 py-1 text-[11.5px] text-dim">
+      <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-accent" />
+      <span role="status">{label}</span>
+      <span aria-hidden="true" className="shrink-0 tabular-nums text-faint">
+        {elapsedHint(startedAt, now)}
+      </span>
+    </div>
+  );
+}
 
 /** 浮层最多显示多少条（再多就是没在过滤，翻不动） */
 const MAX_SUGGESTIONS = 30;
@@ -117,7 +136,7 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
     if (!el) return;
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
     if (nearBottom) el.scrollTop = el.scrollHeight;
-  }, [messages]);
+  }, [messages, state.progress]);
 
   // ---- 收起状态持久化 ----
   useEffect(() => {
@@ -340,7 +359,7 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
         />
       ) : (
         <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto p-2">
-          {messages.length === 0 ? (
+          {messages.length === 0 && !executing ? (
             <div className="grid place-items-center gap-2 py-10 text-center">
               <span className="text-[20px] opacity-40">✦</span>
               <div className="text-[11.5px] text-faint">
@@ -367,6 +386,7 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
                   disabled={executing}
                 />
               ))}
+              {state.progress && <ProgressLine {...state.progress} />}
             </div>
           )}
         </div>

@@ -268,7 +268,11 @@ async def ai_messages(
         await _hub.subscribe(client_id, session_id)
     msgs = manager.messages(session_id, limit=limit, offset=offset)
     runtime = manager.runtime_state(session_id) or {"is_streaming": False}
-    return {**msgs, "is_streaming": bool(runtime.get("is_streaming", False))}
+    return {
+        **msgs,
+        "is_streaming": bool(runtime.get("is_streaming", False)),
+        "tool_progress": runtime.get("tool_progress"),
+    }
 
 
 @router.patch("/sessions/{session_id}")
@@ -323,6 +327,10 @@ async def ai_send_message(body: dict[str, Any]) -> dict[str, Any]:
     # 新会话：把真实 session_id 回给前端，避免「每条消息新建一个会话」
     if session_id is None and client_id:
         await _hub.send_to(client_id, "session:switch", {"session_id": used_sid})
+        # 首个工具可能在浏览器收到新会话 ID 前就已开始。
+        runtime = manager.runtime_state(used_sid)
+        if runtime:
+            await _hub.send_to(client_id, "session:status", runtime)
         await _hub.send_to(
             client_id, "session:list", {"sessions": manager.list(limit=50)}
         )

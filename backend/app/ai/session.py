@@ -26,6 +26,7 @@ from typing import Any, Awaitable, Callable
 from . import options as opt
 from . import store
 from .motion_scope import public_reply
+from .tool_progress import ToolProgress
 
 log = logging.getLogger("editvmd.ai.session")
 
@@ -105,7 +106,7 @@ class AISession:
         # 当前消息的聚合缓冲
         self._current_message_id: str | None = None
         self._current_text: list[str] = []
-        self._tool_calls: list[dict[str, Any]] = []
+        self._progress = ToolProgress()
         self._interrupted = False
 
         # ★ 活跃后台任务登记（task_id -> info）。
@@ -136,6 +137,7 @@ class AISession:
         return {
             "session_id": self.session_id,
             "is_streaming": self.is_streaming,
+            "tool_progress": self._progress.snapshot() if self.is_streaming else None,
             "sdk_session_id": self.sdk_session_id or "",
             # ★ 前台工具之外的「后台任务」清单（正常为空）；前端据此显示可停止卡片
             "active_tasks": [
@@ -250,11 +252,14 @@ class AISession:
                 log.warning("[ai] disconnect 异常 session=%s: %s", self.session_id, exc)
         self._client = None
         self._connected = False
+        self._state = SessionState.IDLE
+        self._progress = ToolProgress()
         log.info("[ai] session 已停止: %s", self.session_id)
 
     async def interrupt(self) -> None:
         """中断当前 turn（会话保持）。"""
         self._interrupted = True
+        self._progress = ToolProgress()
         if self._client is not None and self._connected:
             try:
                 await self._client.interrupt()
@@ -276,7 +281,7 @@ class AISession:
         message_id = new_message_id()
         self._current_message_id = message_id
         self._current_text = []
-        self._tool_calls = []
+        self._progress = ToolProgress()
         self._interrupted = False
         self._last_used = time.time()
 
@@ -311,8 +316,14 @@ class AISession:
             scope = '编辑器未连接'
         full_prompt = f"[动作引用] {scope}\n[用户消息] {prompt}"
 
-        await self._client.query(full_prompt)
+        # 消息泵可能在 query 返回前就收到首个工具调用。
         self._state = SessionState.STREAMING
+        try:
+            await self._client.query(full_prompt)
+        except BaseException:
+            self._state = SessionState.IDLE
+            self._progress = ToolProgress()
+            raise
         await self._notify_status()
         return message_id
 
@@ -329,6 +340,7 @@ class AISession:
             log.exception("[ai] 消息泵异常 session=%s: %s", self.session_id, exc)
             # 自愈：复位状态，避免前端按钮卡在「执行中」
             self._state = SessionState.IDLE
+            self._progress = ToolProgress()
             self._interrupted = False
             try:
                 if self._client is not None:
@@ -337,7 +349,7 @@ class AISession:
                 pass
             self._client = None
             self._connected = False
-            await self._broadcast("system:error", {"error": f"AI 连接异常：{exc}"})
+            await self._broadcast("system:error", {"session_id": self.session_id, "error": f"AI 连接异常：{exc}"})
             await self._notify_status()
 
     async def _dispatch(self, msg: Any) -> None:
@@ -345,8 +357,7 @@ class AISession:
 
         ★ 顺序很重要：Task*Message 继承自 SystemMessage，必须先判子类再判父类，
           否则会被 SystemMessage 分支吞掉（参考项目同款坑）。
-        ★ UserMessage 里携带的是**工具结果**（ToolResultBlock）——之前直接 pass
-          导致前端永远收不到 tool_result，工具行卡在「运行中」。这里必须派发。
+        ★ UserMessage 里的 ToolResultBlock 用于结束对应的临时进度。
         """
         from claude_agent_sdk.types import (
             AssistantMessage,
@@ -377,11 +388,7 @@ class AISession:
             pass
 
     async def _handle_user(self, msg: Any) -> None:
-        """处理 UserMessage：主要承载工具执行结果（ToolResultBlock）。
-
-        ★ 这是「工具行一直运行中」的根因所在：SDK 把 tool_result 放在下一条
-          UserMessage 的 content 里，而不是 AssistantMessage。
-        """
+        """只用回执 ID 匹配结束的调用，忽略回执正文。"""
         from claude_agent_sdk.types import ToolResultBlock
 
         content = getattr(msg, "content", None)
@@ -389,15 +396,10 @@ class AISession:
             return
 
         for block in content:
-            if not isinstance(block, ToolResultBlock):
-                continue
-            matched = ""
-            if block.tool_use_id:
-                for tc in self._tool_calls:
-                    if tc.get("id") == block.tool_use_id:
-                        matched = tc.get("tool", "")
-                        break
-            # 工具回执只供模型内部消费，不写入聊天记录，也不广播给用户界面。
+            if isinstance(block, ToolResultBlock):
+                self._progress.finish(block.tool_use_id)
+        if self._progress.update():
+            await self._notify_status()
 
     # ------------------------------------------------ 后台任务（监管兜底）
 
@@ -476,15 +478,32 @@ class AISession:
 
     async def _handle_assistant(self, msg: Any) -> None:
         """只保留最后一次回答，工具前的过程说明和推理不进入聊天。"""
-        from claude_agent_sdk.types import TextBlock, ToolUseBlock
+        from claude_agent_sdk.types import ServerToolResultBlock, ServerToolUseBlock, TextBlock, ToolUseBlock
 
-        self._current_text = [] if any(isinstance(b, ToolUseBlock) for b in msg.content) else [
-            block.text for block in msg.content if isinstance(block, TextBlock)
-        ]
+        if not self.is_streaming or self._interrupted:
+            return
+        # 只根据本条消息判断是否含有答复，避免缺失的工具回执吞掉后续正文。
+        self._current_text = []
+        pending: set[str] = set()
+        for block in msg.content:
+            if isinstance(block, (ToolUseBlock, ServerToolUseBlock)):
+                self._current_text.clear()
+                pending.add(block.id)
+                name = "WebSearch" if block.name == "web_search" else block.name
+                self._progress.start(block.id, name, block.input)
+            elif isinstance(block, ServerToolResultBlock):
+                # 服务端搜索的回执和最终答复可能在同一条消息中。
+                pending.discard(block.tool_use_id)
+                self._progress.finish(block.tool_use_id)
+            elif isinstance(block, TextBlock) and not pending:
+                self._current_text.append(block.text)
+        if self._progress.update():
+            await self._notify_status()
 
     async def _handle_result(self, msg: Any) -> None:
         """一轮结束：落助手消息 + 广播 message:complete。"""
         start = time.time()
+        self._progress = ToolProgress()
 
         # 捕获 SDK 的真实 session_id（首次会话时与临时 id 不同）
         sdk_sid = getattr(msg, "session_id", None)
