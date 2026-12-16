@@ -314,7 +314,7 @@ class AISession:
             scope = self._bridge.scope.begin(editor_context, prompt)
         else:
             scope = '编辑器未连接'
-        full_prompt = f"[动作引用] {scope}\n[用户消息] {prompt}"
+        full_prompt = f"[动作和视频引用] {scope}\n[用户消息] {prompt}"
 
         # 消息泵可能在 query 返回前就收到首个工具调用。
         self._state = SessionState.STREAMING

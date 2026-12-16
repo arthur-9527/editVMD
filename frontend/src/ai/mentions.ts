@@ -1,4 +1,19 @@
 import type { MentionCandidate } from './types.ts';
+import type { VideoAsset } from '../io/media.ts';
+
+export function videoMentions(videos: VideoAsset[]): MentionCandidate[] {
+  const status = {queued:'未动捕', converting:'动捕中', ready:'已动捕', failed:'动捕失败'};
+  const used = new Set<string>();
+  return videos.filter(v => v.origin === 'uploaded' && !v.session_id).map(v => {
+    const base = `视频:${v.name.trim() || '未命名'}`;
+    let label = base;
+    for (let i = 2; used.has(label); i++) label = `${base}#${i}`;
+    used.add(label);
+    const duration = v.duration_ms ? `${(v.duration_ms / 1000).toFixed(1)}s · ` : '';
+    return {kind:'video', key:`video:${v.id}`, label, hint:duration + status[v.status],
+      detail:JSON.stringify({kind:'video', id:v.id, label})};
+  });
+}
 
 export type Binding = Pick<MentionCandidate, 'key' | 'detail'> & { start: number; token: string };
 
@@ -31,11 +46,11 @@ export function referenceContext(text: string, items: Binding[], choices: Mentio
     if (!choice || choice.detail !== item.detail || `@${choice.label}` !== item.token ||
         !text.startsWith(item.token, item.start) || /\S/.test(text[end] ?? '') ||
         text.slice(cursor, item.start).includes('@')) {
-      throw Error('动作引用已变化，请用 @ 重新选择。');
+      throw Error('动作或视频引用已变化，请用 @ 重新选择。');
     }
     targets.push(JSON.parse(choice.detail));
     cursor = end;
   }
-  if (text.slice(cursor).includes('@')) throw Error('请从 @ 列表中选择动作。');
+  if (text.slice(cursor).includes('@')) throw Error('请从 @ 列表中选择动作或视频。');
   return targets.length ? JSON.stringify(targets) : '';
 }

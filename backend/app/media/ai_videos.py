@@ -18,8 +18,7 @@ AI 生成的视频有**三重身份**：
 
 ★ 安全边界（需求：每个会话只能操控自己的目录）
    `resolve_reference` 只放行两种 ref：
-     * 32 位 hex 的 asset_id —— 且必须属于**本会话**，或是一份**上传类**视频
-       （参考视频窗口上传的，用户显式给了许可）；
+     * 本会话生成的视频 ID，或服务端从当前消息绑定中传入的上传视频 ID。
      * 路径 —— resolve 之后必须落在**本会话目录**内。
    其它一切（`../`、绝对路径越界、别的会话的目录）都抛 MediaError，
    错误信息是中文可读的，会原样回给模型，让它自己改。
@@ -36,6 +35,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..config import settings
+from ..storage import legacy_media_video_path
 from ..models import VideoAsset, VmdAsset
 from ..storage import (
     PathEscapeError,
@@ -140,7 +140,7 @@ def mark_failed(session: Session, video: VideoAsset, reason: str) -> None:
 # ---------------------------------------------------------------- 解析参考
 
 
-def resolve_reference(session: Session, session_id: str, ref: str) -> Path:
+def resolve_reference(session: Session, session_id: str, ref: str, *, uploads: frozenset[str] = frozenset()) -> Path:
     """把模型给的 reference 解析成本会话内一个**可读的 mp4 路径**。
 
     ref 支持三种写法：
@@ -159,12 +159,15 @@ def resolve_reference(session: Session, session_id: str, ref: str) -> Path:
         asset = session.get(VideoAsset, raw.lower())
         if asset is None:
             raise MediaError(f"参考视频不存在：{raw}")
-        if asset.session_id and asset.session_id != session_id:
-            raise MediaError("这段视频属于其它会话，不能作为参考")
+        uploaded = asset.origin == 'uploaded' and not asset.session_id and raw in uploads
+        if not uploaded and (asset.origin != 'generated' or asset.session_id != session_id):
+            raise MediaError("请用 @ 选择上传视频，或使用本会话生成的视频")
         try:
             path = resolve_under(settings.storage_root, asset.rel_path)
         except PathEscapeError as exc:
             raise MediaError(f"视频路径非法：{exc}") from None
+        if uploaded and not path.is_file():
+            path = legacy_media_video_path(asset.id)
         return _validate_video(path)
 
     # ---- ② / ③ 路径 ----

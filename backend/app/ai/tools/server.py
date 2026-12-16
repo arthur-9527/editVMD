@@ -279,13 +279,19 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         },
     ),
     (
+        "inspect_video", "只读分析本轮 @ 上传视频的采样时间和姿态，图集验证通过时附关键帧。", {"reference": str},
+    ),
+    (
+        "capture_video_motion", "提取本轮 @ 上传视频的原始动作，复用已有结果并入库。", {"reference": str},
+    ),
+    (
+        "transfer_video_face", "按本轮 @ 视频重建检查过的动作表情，保留骨骼并另存。",
+        {"reference": str, "target": dict},
+    ),
+    (
         "generate_action_from_video",
-        "【视频再编辑】以一段**已生成的视频**为参考，按修改要求重新生成动作并动捕（进动作片段库）。"
-        "★ 用户要调整上一段动作时（幅度大一点/慢一点/换左手/身体再转过去一点）**用它**，不要凭空重新生成。"
-        "reference 传上次结果的 video_path（形如 ai_videos/xxx.mp4）或 video_asset_id；"
-        "text 只写要改的部分，不复述整段。默认 768P / 4 秒；用户明确要求才传 duration。"
-        "参考视频必须是**本会话目录内**的（越权路径会被拒）。"
-        "★ 只生成骨骼；纯表情用 generate_emotion，动作+表情用 generate_vmd。",
+        "按 text 修改参考视频，再动捕为新动作并入库。reference 使用本轮 @ 视频 id 或本会话生成的 video_asset_id。"
+        "仅在用户要求修改视频生成新动作时使用。默认 4 秒，用户指定时传 duration。",
         {
             "text": str,
             "reference": str,
@@ -425,6 +431,7 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
 # 只有这里列出的能力会注册到 SDK，旧版原地编辑、列库及任意路径接口不可调用。
 _IMAGE_TOOLS = {"capture_pose_image", "capture_motion_sheet"}
 _ENABLED = _IMAGE_TOOLS | {
+    'inspect_video', 'capture_video_motion', 'transfer_video_face', 'generate_action_from_video',
     'get_model_info', 'list_bones', 'list_morphs', 'get_pose_at_frame', 'get_mmd_knowledge',
     'vision_status', 'vision_probe', 'vision_answer', 'schedule_motion', 'wrist_events',
     'spatial_proposal', 'motion_report', 'inspect_motion', 'motion_page', 'refine_hands', 'preview_motion',
@@ -654,7 +661,10 @@ async def _run_action_from_video(args: dict[str, Any], bridge: ToolBridge) -> di
         return _err("缺少 reference（参考视频的 video_path 或 video_asset_id）")
 
     change = str(args.get("text") or "").strip()
-    name = str(args.get("name") or "").strip() or (change[:24] or "视频调整")
+    if not change:
+        return _err('请提供视频修改要求')
+    uploads = frozenset(bridge.scope.videos)
+    name = str(args.get("name") or "").strip() or change[:24]
     duration = args.get("duration")
     resolution = args.get("resolution")
     ratio = args.get("ratio")
@@ -675,7 +685,7 @@ async def _run_action_from_video(args: dict[str, Any], bridge: ToolBridge) -> di
         session = SessionLocal()
         try:
             result, video = pipeline.reference_to_vmd(
-                session, session_id, ref, change, name,
+                session, session_id, ref, change, name, uploads=uploads,
                 duration=int(duration) if duration not in (None, "", 0) else None,
                 resolution=str(resolution) if resolution else None,
                 ratio=str(ratio) if ratio else None,
@@ -1078,6 +1088,35 @@ def make_forward(bridge: ToolBridge):
     async def forward(tool: str, args: dict[str, Any]) -> dict[str, Any]:
         if tool not in _ENABLED:
             return _err('仅支持 VMD 专用工具')
+        if tool in ('inspect_video', 'capture_video_motion', 'transfer_video_face'):
+            ref = args.get('reference')
+            if not isinstance(ref, str) or ref not in bridge.scope.videos:
+                return _err('请在本轮用 @ 选择上传视频')
+            from . import uploaded_video
+            from fastapi import HTTPException
+            from ...media import MediaError
+            try:
+                if tool == 'inspect_video':
+                    data = await asyncio.to_thread(uploaded_video.analyze, ref, vision.status()['sheet'])
+                    return _to_content(tool, data)
+                if tool == 'capture_video_motion':
+                    await uploaded_video.capture(ref)
+                    result = await bridge.call('import_capture', {'reference': ref})
+                else:
+                    request = {'target': args.get('target')}
+                    bridge.scope.authorize(tool, request)
+                    face = await asyncio.to_thread(uploaded_video.analyze, ref, False, True)
+                    result = await bridge.call(tool, {**request, **face})
+                if not result.get('ok'):
+                    return _err(result.get('error') or '动作未入库')
+                return _to_content(tool, result['data'])
+            except HTTPException as exc:
+                return _err(str(exc.detail))
+            except (MediaError, ValueError) as exc:
+                return _err(str(exc))
+            except Exception:
+                log.exception('上传视频处理失败')
+                return _err('视频处理失败，请检查视频格式和动捕依赖')
         if tool == "vision_status":
             return _to_content(tool, vision.status())
         if tool == "vision_probe":
@@ -1155,7 +1194,7 @@ def _tool_schema(name: str, fields: dict[str, type]) -> dict[str, Any]:
         })
     if 'target' in properties:
         required = ['kind', 'id']
-        if name in ('export_vmd', 'preview_motion', 'refine_hands'):
+        if name in ('export_vmd', 'preview_motion', 'refine_hands', 'transfer_video_face'):
             required.append('version')
         kinds = ['clip', 'placement']
         properties['target'].update(required=required, properties={

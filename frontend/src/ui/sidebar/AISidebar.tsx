@@ -22,10 +22,11 @@ import type { AIMessage as AIMessageType, MentionCandidate } from "../../ai/type
 import { Card } from "../primitives/Card.tsx";
 import { cn } from "../cn.ts";
 import { AIMessage } from "./AIMessage.tsx";
-import { MentionPopup } from "./MentionPopup.tsx";
+import { MentionPopup, type MentionCategory } from "./MentionPopup.tsx";
 import { SessionPanel } from "./SessionPanel.tsx";
 
-import { moveBindings, referenceContext, type Binding } from '../../ai/mentions.ts';
+import { moveBindings, referenceContext, videoMentions, type Binding } from '../../ai/mentions.ts';
+import { listVideos } from '../../io/media.ts';
 
 const STORAGE_KEY = "editvmd.ai.sidebar.open";
 
@@ -120,6 +121,8 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
 
   /** 当前活跃的 `@查询词`（null = 浮层关闭） */
   const [mention, setMention] = useState<{ start: number; query: string } | null>(null);
+  const [mentionCategory, setMentionCategory] = useState<MentionCategory>("all");
+  const [videoLoadState, setVideoLoadState] = useState<"idle" | "loading" | "loaded" | "error">("idle");
   const [boundMentions, setBoundMentions] = useState<Binding[]>([]);
   const [mentionError, setMentionError] = useState('');
   /** 键盘当前高亮项（在过滤后的候选数组里的下标） */
@@ -128,6 +131,26 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
   const { available, model } = state.status;
   const executing = state.isExecuting;
 
+  const [videoChoices, setVideoChoices] = useState<MentionCandidate[]>([]);
+  const mentionStart = mention?.start;
+  useEffect(() => {
+    if (mentionStart == null) return;
+    let active = true;
+    setVideoLoadState("loading");
+    listVideos().then(list => {
+      if (active) {
+        setVideoChoices(videoMentions(list));
+        setVideoLoadState("loaded");
+      }
+    }).catch(() => {
+      if (active) {
+        setVideoChoices([]);
+        setVideoLoadState("error");
+      }
+    });
+    return () => { active = false; };
+  }, [mentionStart]);
+
   /** 全部候选（浮层要渲染时才现造，避免每帧遍历 project） */
   const allMentions = useMemo(
     () => (mention ? (getMentions?.() ?? []) : []),
@@ -135,12 +158,36 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
     [mention?.start, mention?.query, text, getMentions],
   );
 
-  const filtered = useMemo(
-    () => (mention ? allMentions.filter((c) => matches(c, mention.query)).slice(0, MAX_SUGGESTIONS) : []),
-    [allMentions, mention],
+  const matchingMentions = useMemo(
+    () => mention ? [allMentions, videoChoices].flatMap(group =>
+      group.filter(c => matches(c, mention.query)).slice(0, MAX_SUGGESTIONS)) : [],
+    [allMentions, videoChoices, mention],
   );
+  const mentionCounts = useMemo(() => ({
+    all: matchingMentions.length,
+    library: matchingMentions.filter(c => c.kind === "library").length,
+    arrange: matchingMentions.filter(c => c.kind === "arrange").length,
+    video: matchingMentions.filter(c => c.kind === "video").length,
+  }), [matchingMentions]);
+  const filtered = useMemo(
+    () => mentionCategory === "all"
+      ? matchingMentions
+      : matchingMentions.filter(candidate => candidate.kind === mentionCategory),
+    [matchingMentions, mentionCategory],
+  );
+  const emptyMentionMessage = mentionCategory === "video"
+    ? videoLoadState === "loading" || videoLoadState === "idle"
+      ? "正在加载已上传视频…"
+      : videoLoadState === "error"
+        ? "视频列表加载失败，请稍后重试"
+        : mention?.query
+          ? "没有匹配的视频"
+          : "暂无已上传视频"
+    : mention?.query
+      ? "没有匹配的候选"
+      : "此分类暂无候选";
 
-  const mentionOpen = mention !== null && filtered.length > 0;
+  const mentionOpen = mention !== null;
 
   // 过滤后条数变少时把高亮夹回合法范围
   useEffect(() => {
@@ -193,15 +240,17 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
     [text],
   );
 
-  const resolveMentionsContext = useCallback(() => referenceContext(
-    text, boundMentions, boundMentions.length ? getMentions?.() ?? [] : [],
-  ), [boundMentions, getMentions, text]);
-
-  const handleSend = useCallback(() => {
+  const checking = useRef(false);
+  const handleSend = useCallback(async () => {
     const value = text.trim();
-    if (!value || executing || !available) return;
+    if (!value || executing || !available || checking.current) return;
+    checking.current = true;
     try {
-      const context = resolveMentionsContext();
+      const videos = boundMentions.some(b => b.key.startsWith('video:'))
+        ? videoMentions(await listVideos()) : [];
+      if (taRef.current?.value !== text) return;
+      const context = referenceContext(text, boundMentions,
+        boundMentions.length ? [...(getMentions?.() ?? []), ...videos] : []);
       send(value, context);
       setText("");
       setBoundMentions([]);
@@ -210,8 +259,10 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       setMentionError(message);
+    } finally {
+      checking.current = false;
     }
-  }, [text, executing, available, send, resolveMentionsContext]);
+  }, [text, executing, available, send, boundMentions, getMentions]);
 
   const onKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -219,12 +270,12 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
       if (mentionOpen) {
         if (e.key === "ArrowDown") {
           e.preventDefault();
-          setActiveIndex((i) => (i + 1) % filtered.length);
+          if (filtered.length) setActiveIndex((i) => (i + 1) % filtered.length);
           return;
         }
         if (e.key === "ArrowUp") {
           e.preventDefault();
-          setActiveIndex((i) => (i - 1 + filtered.length) % filtered.length);
+          if (filtered.length) setActiveIndex((i) => (i - 1 + filtered.length) % filtered.length);
           return;
         }
         if (e.key === "Enter" || e.key === "Tab") {
@@ -388,7 +439,7 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
                     试试：<span className="text-dim">帮我生成一个自然挥手并微笑的动作</span>
                   </div>
                   <div>
-                    或：<span className="text-dim">@招手 把动作放慢一点</span>
+                    或用 @ 选择已上传视频，提取动作或为已有动作重做表情
                   </div>
                 </div>
               )}
@@ -431,6 +482,13 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
               <div className="absolute inset-x-0 bottom-full z-20 mb-1">
                 <MentionPopup
                   candidates={filtered}
+                  counts={mentionCounts}
+                  category={mentionCategory}
+                  onCategoryChange={(nextCategory) => {
+                    setMentionCategory(nextCategory);
+                    setActiveIndex(0);
+                  }}
+                  emptyMessage={emptyMentionMessage}
                   activeIndex={activeIndex}
                   onPick={insertMention}
                   onHover={setActiveIndex}
@@ -463,7 +521,7 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
                   ? "AI 未配置"
                   : executing
                     ? "AI 正在执行…"
-                    : "输入消息，@ 引用动作库/编排，Enter 发送"
+                    : "输入消息，@ 引用动作、编排或视频，Enter 发送"
               }
               className="block max-h-[140px] flex-1 resize-none bg-transparent py-0.5 text-[12px] leading-relaxed text-fg outline-none placeholder:text-faint/70 disabled:opacity-50"
             />

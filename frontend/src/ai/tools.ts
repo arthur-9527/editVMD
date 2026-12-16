@@ -52,7 +52,8 @@ import {
 } from "./skeleton-image.ts";
 import { listVmd, fetchVmdBytes, saveVmd as saveVmdApi, type VmdAsset } from "../io/assets.ts";
 import { parseVmd, type VmdTrackSelection } from "../io/vmd.ts";
-import { exportMotion, resolveMotion, stateAt, versionOf, type MotionTarget } from "../doc/motion-target.ts";
+import { transferFace, type FaceCapture } from "../doc/video-face.ts";
+import { exportMotion, targetClip, resolveMotion, stateAt, versionOf, type MotionTarget } from "../doc/motion-target.ts";
 import { sampleBoneTrack as readBone, sampleMorphTrack as readMorph } from "../doc/clip-ops.ts";
 import { applyMotion, prepareMotion, DraftSession, type MotionDraft } from "../doc/motion-draft.ts";
 import { addClip, type LibraryClip } from "../doc/project.ts";
@@ -90,6 +91,7 @@ interface ToolCall {
 type ToolResult = { ok: true; data: unknown } | { ok: false; error: string };
 
 export interface ToolBridgeDeps {
+  importCapture: (id:string) => Promise<string>;
   /** 引擎句柄（骨架数据 / 预览） */
   getEngine: () => EngineHostHandle | null;
 }
@@ -135,6 +137,8 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
   const frameRef = usePlaybackFrameRef();
 
   const readStudio = useStudioSnapshotReader();
+  const captureImporter = useRef(deps.importCapture);
+  captureImporter.current = deps.importCapture;
   const engineGetterRef = useRef(deps.getEngine);
   engineGetterRef.current = deps.getEngine;
 
@@ -232,6 +236,21 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
         }
         // ============================================================ 只读：状态
         switch (tool) {
+          case 'import_capture': {
+            const id = await captureImporter.current(String(a.reference));
+            const entry = readStudio().project.library.find(c => c.id === id && c.sourceVideoId === a.reference);
+            if (!entry) throw Error('视频关联动作已失效');
+            await syncLibraryEntries([entry]);
+            const {receipt:target} = resolveMotion(readStudio(), {kind:'clip', id, version:versionOf(entry.clip)});
+            return ok({target, name:entry.name, frames:entry.clip.frameCount, saved:true});
+          }
+          case 'transfer_video_face': {
+            const source = resolveMotion(st, a.target as MotionTarget, true);
+            const face = transferFace(targetClip(source), a as unknown as FaceCapture,
+              engine?.getModelName() ? engine.getMorphNames() : null);
+            const result = await addGenerated(`${source.name.replace(/\.vmd$/i, '')}_视频表情`, face.clip);
+            return result.ok ? ok({...result.data as object, updated:face.updated}) : result;
+          }
           case "inspect_motion": {
             const r = drafts.current.read(st, a.target as MotionTarget);
             const frames = a.frames ?? [];
@@ -1016,6 +1035,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
 
 /** 会修改文档的工具（首次调用时开撤销批次） */
 const WRITE_TOOLS = new Set<string>([
+  'import_capture', 'transfer_video_face',
   "set_bone_rotation",
   "set_bone_translation",
   "set_bone_transform",
@@ -1258,7 +1278,7 @@ export function ToolBridge(props: ToolBridgeDeps) {
 }
 
 const EDITOR_TOOLS = new Set([
-  'refine_hands',
+  'refine_hands', 'import_capture', 'transfer_video_face',
   'get_model_info','list_bones','list_morphs','get_pose_at_frame','schedule_motion',
   'wrist_events','spatial_proposal','motion_report','inspect_motion','preview_motion',
   'capture_pose_image','capture_motion_sheet','import_vmd_bytes','import_emotion_vmd_bytes',

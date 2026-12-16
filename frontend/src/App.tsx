@@ -2056,51 +2056,62 @@ function StudioShell() {
    * ★ 去重判据是库条目的 `sourceVideoId`（持久化），所以刷新后不会重复导入；
    *   `importedVideoRef` 只用于防止同一轮轮询并发请求。
    */
+  const captureJobs = useRef(new Map<string, Promise<string>>());
+  const ensureCapture = useCallback((v: VideoAsset) => {
+    const existing = captureState.current.library.find(c => c.sourceVideoId === v.id);
+    if (existing) {
+      videoLibraryRef.current.set(v.id, existing.id);
+      importedVideoRef.current.delete(v.id);
+      return Promise.resolve(existing.id);
+    }
+    const pending = captureJobs.current.get(v.id);
+    if (pending) return pending;
+    importedVideoRef.current.add(v.id);
+    const job = (async () => {
+      const res = await fetch(videoVmdUrl(v.id));
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const buffer = await res.arrayBuffer();
+      const {library, videos: latest} = captureState.current;
+      if (!importedVideoRef.current.has(v.id) || !latest.some(item => item.id === v.id && item.status === 'ready') ||
+          library.some(entry => entry.sourceVideoId === v.id)) {
+        importedVideoRef.current.delete(v.id);
+        throw Error("视频或动作已变化");
+      }
+      const parsed = parseVmd(buffer);
+      const name = v.name?.trim() || "视频动作";
+      const legacy = latest.filter(item => item.name === v.name).length === 1 && v.name
+        ? legacyCapture(library, name, parsed.clip) : undefined;
+      if (legacy) {
+        setLibraryClipSource(legacy.id, v.id);
+        videoLibraryRef.current.set(v.id, legacy.id);
+        return legacy.id;
+      }
+      const clipId = importLibraryClip(name, {...parsed.clip, videoSource:{kind:'capture', id:v.id}}, undefined, { videoId: v.id });
+      videoLibraryRef.current.set(v.id, clipId);
+      setStatus("ready", `已加入动作库：${name}（${parsed.clip.frameCount} 帧，未存盘）`);
+      return clipId;
+    })().finally(() => {
+      captureJobs.current.delete(v.id);
+      importedVideoRef.current.delete(v.id);
+    });
+    captureJobs.current.set(v.id, job);
+    return job;
+  }, [importLibraryClip, setLibraryClipSource, setStatus]);
+
   useEffect(() => {
     for (const v of videos) {
-      if (v.status !== "ready") continue;
-
-      // 动作库里已经有一条来自这段视频的动作 → 只补索引，绝不重复导入
-      const existing = project.library.find((c) => c.sourceVideoId === v.id);
-      if (existing) {
-        videoLibraryRef.current.set(v.id, existing.id);
-        importedVideoRef.current.delete(v.id);
-        continue;
-      }
-
-      if (importedVideoRef.current.has(v.id)) continue;
-      importedVideoRef.current.add(v.id);
-      void (async () => {
-        try {
-          const res = await fetch(videoVmdUrl(v.id));
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          const buffer = await res.arrayBuffer();
-          const {library, videos: latest} = captureState.current;
-          if (!importedVideoRef.current.has(v.id) || !latest.some(item => item.id === v.id && item.status === 'ready') ||
-              library.some(entry => entry.sourceVideoId === v.id)) {
-            importedVideoRef.current.delete(v.id);
-            return;
-          }
-          const parsed = parseVmd(buffer);
-          const name = v.name?.trim() || "视频动作";
-          const legacy = latest.filter(item => item.name === v.name).length === 1 && v.name
-            ? legacyCapture(library, name, parsed.clip) : undefined;
-          if (legacy) {
-            setLibraryClipSource(legacy.id, v.id);
-            videoLibraryRef.current.set(v.id, legacy.id);
-            return;
-          }
-          const clipId = importLibraryClip(name, {...parsed.clip, videoSource:{kind:'capture', id:v.id}}, undefined, { videoId: v.id });
-          videoLibraryRef.current.set(v.id, clipId);
-          setStatus("ready", `已加入动作库：${name}（${parsed.clip.frameCount} 帧，未存盘）`);
-        } catch (err) {
-          // 失败后允许下一轮轮询重试（不要把失败也记成「已导入」）
-          importedVideoRef.current.delete(v.id);
-          console.warn("[editVMD] 拉取视频动作失败：", err);
-        }
-      })();
+      if (v.status === 'ready') void ensureCapture(v).catch(err => console.warn('拉取视频动作失败', err));
     }
-  }, [videos, project.library, importLibraryClip, setLibraryClipSource, setStatus]);
+  }, [videos, project.library, ensureCapture]);
+
+  const importCapture = useCallback(async (id: string) => {
+    const list = await listVideos();
+    const video = list.find(v => v.id === id && v.status === 'ready' && v.origin === 'uploaded');
+    if (!video) throw Error('视频动捕结果已失效');
+    captureState.current.videos = list;
+    setVideos(list);
+    return ensureCapture(video);
+  }, [ensureCapture]);
 
   /** 导入视频（外部文件 → 系统存储） */
   const handleUploadVideo = useCallback(
@@ -2853,6 +2864,7 @@ function StudioShell() {
     <div className="flex h-full min-h-0 flex-col bg-ground text-fg">
       {/* AI 工具桥：监听 tool:call 并执行（读写 studio / engine），工具结果按会话回传 */}
       <ToolBridge
+        importCapture={importCapture}
         getEngine={() => engineHandleRef.current}
       />
       <WindowChrome

@@ -8,10 +8,11 @@ from typing import Any
 TARGET_TOOLS = frozenset({
     'inspect_motion', 'refine_hands', 'preview_motion', 'get_pose_at_frame', 'schedule_motion',
     'spatial_proposal', 'wrist_events', 'motion_report', 'capture_pose_image',
-    'capture_motion_sheet', 'export_vmd',
+    'capture_motion_sheet', 'export_vmd', 'transfer_video_face',
 })
 SAVE_TOOLS = frozenset({
     'preview_motion', 'import_vmd_bytes', 'import_emotion_vmd_bytes',
+    'import_capture', 'transfer_video_face',
     'generate_motion', 'generate_walk_cycle', 'generate_idle_breath',
 })
 
@@ -26,32 +27,41 @@ def _key(target: Any) -> tuple[str, str]:
 class MotionScope:
     def __init__(self) -> None:
         self.refs: dict[tuple[str, str], dict] = {}
+        self.videos: dict[str, dict] = {}
         self.saved: dict[tuple[str, str], dict] = {}
         self.checked: dict[tuple[str, str], dict] = {}
         self.sampled = set()
         self.download = False
 
     def begin(self, context: str, prompt: str) -> str:
+        self.videos = {}
         if context:
             self.refs = {}
             try:
                 items = json.loads(context)
                 if not isinstance(items, list):
                     raise ValueError
-                self.refs = {_key(t): {k: t[k] for k in ('kind', 'id', 'from', 'to', 'version') if k in t}
-                             for t in items}
+                for t in items:
+                    if isinstance(t, dict) and t.get('kind') == 'video':
+                        ref = t.get('id')
+                        if not isinstance(ref, str) or not re.fullmatch('[0-9a-f]{32}', ref):
+                            raise ValueError
+                        self.videos[ref] = {'kind': 'video', 'id': ref, 'label': str(t.get('label', ''))[:256]}
+                    else:
+                        self.refs[_key(t)] = {k: t[k] for k in ('kind', 'id', 'from', 'to', 'version') if k in t}
             except (TypeError, ValueError):
                 self.refs = {}
+                self.videos = {}
         elif self.saved:
             self.refs = self.saved.copy() if len(self.saved) == 1 else {}
         self.saved.clear()
         self.checked.clear()
         self.sampled.clear()
         self.download = bool(re.search(r'下载|导出|download|export', prompt, re.I))
-        if not self.refs:
+        if not self.refs and not self.videos:
             return '无可用动作引用。修改已有动作时请用户用 @ 选择。'
         label = '本次 @ 引用' if context else '仅供明确续改、追问或回答澄清时使用'
-        return label + json.dumps(list(self.refs.values()), ensure_ascii=False)
+        return label + json.dumps([*self.refs.values(), *self.videos.values()], ensure_ascii=False)
 
     def authorize(self, tool: str, args: dict) -> None:
         if tool not in TARGET_TOOLS:
@@ -70,7 +80,7 @@ class MotionScope:
         for field in ('from', 'to'):
             if field in ref and target.get(field, ref[field]) != ref[field]:
                 raise ValueError('请沿用引用范围，在操作中指定局部区间')
-        if tool in ('preview_motion', 'refine_hands'):
+        if tool in ('preview_motion', 'refine_hands', 'transfer_video_face'):
             if tool == 'refine_hands' and key not in self.sampled:
                 raise ValueError('手部精修前请用 inspect_motion 采样原动作关键帧')
             checked = self.checked.get(key)
@@ -97,6 +107,8 @@ class MotionScope:
                 self.sampled.discard(key)
         elif tool in SAVE_TOOLS and data.get('saved') and key[0] == 'clip':
             self.saved[key] = target
+            if tool == 'import_capture':
+                self.refs[key] = target
 
 
 def public_reply(value: str) -> str:

@@ -50,7 +50,9 @@ try {
     function Harness() {
       actions = useStudioActions();
       read = useStudioSnapshotReader();
-      return h(ToolBridge, {getEngine: () => null});
+      return h(ToolBridge, {getEngine: () => null, importCapture: async videoId =>
+        read().project.library.find(item => item.sourceVideoId === videoId)?.id ??
+        actions.importLibraryClip('动捕', clip, undefined, {videoId})});
     }
     const root = createRoot(document.querySelector('#root'));
     root.render(h(StudioProvider, null, h(PlaybackProvider, null, h(Harness))));
@@ -94,6 +96,15 @@ try {
     const state = read();
     if (downloads.length || document.querySelector('[aria-label="动作精修"]')) throw Error('Unexpected UI');
     await call('export_vmd', {target:second.target});
+    window.testVideo = async () => {
+      const reference = 'a'.repeat(32);
+      const first = await call('import_capture', {reference});
+      const again = await call('import_capture', {reference});
+      const {target} = await call('inspect_motion', {target:again.target});
+      const face = await call('transfer_video_face', {target, channels:[['あ']], samples:[[0,0],[.5,.75],[1,0]]});
+      return [first.target.id === again.target.id, face.target.id !== target.id, face.updated,
+        read().project.library.length - state.project.library.length];
+    };
     return {failed, replayed:replay.replayed, rejected, active:state.activeClipId === active,
       unchanged:JSON.stringify(project.tracks) === JSON.stringify(state.project.tracks),
       names:state.project.library.map(item => item.name), downloads};
@@ -112,7 +123,16 @@ try {
     });
   }, files);
   assert.deepEqual(tracks, [[120,120,false],[150,150,false],[150,150,true]]);
-  console.log('Passed: failed save, retry, replay, two edits, VMD round trips and explicit download');
+  assert.deepEqual(await page.evaluate(() => window.testVideo()), [true, true, ['あ'], 2]);
+  assert.equal(files.length, 5);
+  const face = await page.evaluate(async files => {
+    const {parseVmd} = await import('/src/io/vmd.ts');
+    const [source, saved] = files.map(f => parseVmd(Uint8Array.from(atob(f.data_base64), c => c.charCodeAt(0)).buffer).clip);
+    return [JSON.stringify(source.boneTracks) === JSON.stringify(saved.boneTracks),
+      source.morphTracks['あ'].length, saved.morphTracks['あ'].map(k => [k.frame,k.weight])];
+  }, files.slice(3));
+  assert.deepEqual(face, [true, 1, [[0,0],[60,.75],[120,0]]]);
+  console.log('Passed: delivery, VMD round trips, capture reuse and independent face transfer');
 } finally {
   await server?.close();
   await browser.close();

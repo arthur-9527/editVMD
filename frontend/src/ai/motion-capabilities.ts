@@ -18,7 +18,7 @@ export function checkMotionTool(tool: string, args: Record<string, unknown>, _wr
   if (!flags.motion_inspect && ['inspect_motion', 'motion_report', 'wrist_events', 'get_pose_at_frame'].includes(tool)) {
     throw Error('动作检查已停用');
   }
-  if (!flags.motion_edit_preview && (tool === 'preview_motion' || tool === 'finish_motion' && args.action !== 'discard')) {
+  if (!flags.motion_edit_preview && (['preview_motion', 'transfer_video_face', 'import_capture'].includes(tool) || tool === 'finish_motion' && args.action !== 'discard')) {
     throw Error('动作精修和 AI 文档写入已停用');
   }
   if (!flags.visual_capture && ['capture_pose_image', 'capture_motion_sheet', 'compare_motion'].includes(tool)) {

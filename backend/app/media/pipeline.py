@@ -237,11 +237,12 @@ def reference_to_vmd(
     change: str,
     name: str,
     *,
+    uploads: frozenset[str] = frozenset(),
     duration: int | None = None,
     resolution: str | None = None,
     ratio: str | None = None,
 ) -> tuple[VmdResult, object]:
-    """能力3：本会话视频 + 改动描述 → ref2v → mp4 → 动捕 → 旁挂 VMD。
+    """能力3：本轮上传引用或本会话视频 + 改动描述 → ref2v → mp4 → 动捕 → 旁挂 VMD。
 
     Args:
         ref: 参考视频（asset_id / 相对会话目录路径 / 会话目录内绝对路径）。
@@ -249,7 +250,7 @@ def reference_to_vmd(
     Returns:
         (VmdResult, 新 VideoAsset)；新视频的 parent_video_id 指向参考视频。
     """
-    ref_path = ai_videos.resolve_reference(session, session_id, ref)
+    ref_path = ai_videos.resolve_reference(session, session_id, ref, uploads=uploads)
     parent_id = _parent_video_id(session_id, ref)
 
     prompt = build_refine_prompt(change)

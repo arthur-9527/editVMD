@@ -77,7 +77,7 @@ export interface AIMessage {
 export interface MentionCandidate {
   /** 唯一键：library → `lib:<id>`；arrange → `pl:<placementId>` */
   key: string;
-  kind: "library" | "arrange";
+  kind: "library" | "arrange" | "video";
   /** 浮层显示的标题，也是插入输入框的 token 主体（不含开头的 `@`） */
   label: string;
   /** 副标题（浮层右侧灰字）：帧数 / 区间等一眼可读的量 */
