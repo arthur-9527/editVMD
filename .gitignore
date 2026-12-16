@@ -63,7 +63,7 @@ backend/app/expressiongen/data/
 
 # 本地 compose 覆盖
 docker-compose.override.yml
-
+docker-compose.yml
 # 内部文档（技术细节，不公开；仅本地保留，也不进镜像）
 docs/
 
