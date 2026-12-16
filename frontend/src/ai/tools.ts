@@ -18,14 +18,21 @@
  * 3. 所有错误都包成 {ok:false, error} 回传，后端会转成 is_error 的 tool result。
  */
 
-import { useCallback, useEffect, useRef } from "react";
+import { createElement, useCallback, useEffect, useRef, useState } from "react";
+import { MotionPanel } from './MotionPanel.tsx';
+import type { MotionDraft } from '../doc/motion-draft.ts';
+import { checkMorphs } from '../doc/motion-morphs.ts';
 
 import { aiChannel } from "./channel.ts";
 import type { EngineHostHandle } from "../engine/EngineHost.ts";
 import type { Clip, ControlPoint } from "../doc/types.ts";
-import { emptyClip, frameToSeconds } from "../doc/types.ts";
+import { emptyClip } from "../doc/types.ts";
+import { analyzePoints, boneStatus, sampleAt, sheetFrames, sourceFrame } from '../doc/motion-checks.ts';
+import { captureColor, encodePreview } from './motion-media.ts';
+import { spatialProposal, type SpatialInput } from '../doc/motion-spatial.ts';
+import { scheduleEvents, wristExcursions, type MotionEvent } from '../doc/motion-events.ts';
 import type { StudioState } from "../state/studio-store.tsx";
-import { useStudioActions, useStudioSelector } from "../state/studio-store.tsx";
+import { useStudioActions, useStudioSelector, useStudioSnapshotReader } from "../state/studio-store.tsx";
 import { usePlaybackFrameRef } from "../state/playback-store.tsx";
 import {
   applyJoints,
@@ -41,12 +48,16 @@ import {
   canvasToBase64,
   drawMotionSheet,
   drawSkeleton,
-  snapshotSkeleton,
+  mainSkeleton,
   type ViewKind,
 } from "./skeleton-image.ts";
 import { listVmd, fetchVmdBytes, saveVmd as saveVmdApi, type VmdAsset } from "../io/assets.ts";
-import { parseVmd, writeVmd, type VmdTrackSelection } from "../io/vmd.ts";
-import { base64ToBytes, bytesToBase64 } from "../io/api.ts";
+import { parseVmd, type VmdTrackSelection } from "../io/vmd.ts";
+import { exportMotion, resolveMotion, stateAt, versionOf, type MotionTarget } from "../doc/motion-target.ts";
+import { sampleBoneTrack as readBone, sampleMorphTrack as readMorph } from "../doc/clip-ops.ts";
+import { DraftSession } from "../doc/motion-draft.ts";
+import type { Edit } from "../doc/motion-edit.ts";
+import { base64ToBytes } from "../io/api.ts";
 import {
   concatClips,
   deleteBoneKeys,
@@ -65,6 +76,7 @@ import {
 } from "../doc/clip-ops.ts";
 import { eulerDegToQuat, quatToEulerDeg } from "../lib/animation.ts";
 import { analyzeClipMotion, simplifyClipAdvanced } from "../doc/simplify-rdp.ts";
+import { capabilities, checkMotionTool, EDITOR_PREFIX } from './motion-capabilities.ts';
 
 // ---------------------------------------------------------------- 类型
 
@@ -79,6 +91,9 @@ type ToolResult = { ok: true; data: unknown } | { ok: false; error: string };
 export interface ToolBridgeDeps {
   /** 引擎句柄（骨架数据 / 预览） */
   getEngine: () => EngineHostHandle | null;
+  placementIds?: string[];
+  panelOpen?: boolean;
+  setPanelOpen?: (open: boolean) => void;
 }
 
 // ---------------------------------------------------------------- 插值预设表
@@ -115,20 +130,29 @@ const INTERP_PRESETS: Record<string, ControlPoint[]> = {
 /**
  * 创建「执行一个工具调用」的函数。
  *
- * ★ 用 ref 持有 studio 最新快照（stateRef）、playback 实时帧号（frameRef）——
- *   工具可能在任意时刻到达，必须读到当下的文档，而不是挂载时的闭包值。
+ * 连续工具调用可能早于 React 的下一次渲染，执行时直接读取 store。
  */
 export function useToolExecutor(deps: ToolBridgeDeps) {
   const actions = useStudioActions();
   const frameRef = usePlaybackFrameRef();
 
-  /** 由 ToolBridge 每次渲染后写入最新 studio 快照 */
-  const stateRef = useRef<StudioState | null>(null);
+  const readStudio = useStudioSnapshotReader();
   const engineGetterRef = useRef(deps.getEngine);
   engineGetterRef.current = deps.getEngine;
 
   /** 本轮是否已开批次（写工具首次调用时开） */
   const batchOpenRef = useRef(false);
+  const drafts = useRef(new DraftSession());
+  const [pending, setPending] = useState<MotionDraft>();
+  const [capturing, setCapturing] = useState(false);
+  const openPanel = deps.setPanelOpen;
+  const lastMotion = useRef<MotionTarget | null>(null);
+  const capture = useRef<AbortController | null>(null);
+  useEffect(()=>{
+    const cancel=()=>capture.current?.abort();
+    aiChannel.on('message:cancel',cancel);
+    return ()=>{cancel();aiChannel.off('message:cancel',cancel);};
+  },[]);
 
   const beginBatchIfNeeded = useCallback(() => {
     if (batchOpenRef.current) return;
@@ -138,26 +162,96 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
 
   const exec = useCallback(
     async (call: ToolCall): Promise<ToolResult> => {
-      const st = stateRef.current;
-      if (!st) return { ok: false, error: "编辑器状态尚未就绪" };
+      const st = readStudio();
       const engine = engineGetterRef.current();
 
       const tool = call.tool;
       const a = call.args ?? {};
       const currentFrame = () => Math.round(frameRef.current);
 
+      const addGenerated = (name:string, clip:Clip) => {
+        const id = actions.importLibraryClip(name,clip);
+        const target:MotionTarget={kind:'clip',id,version:versionOf(clip)};
+        lastMotion.current=target;
+        return ok({clipId:id,target,name,frames:clip.frameCount,已入库:true});
+      };
+
       /** 提交到文档 + 立即刷新视口 */
       const commitClip = (next: Clip, label: string): Record<string, unknown> => {
+        if(st.activeClipId) {
+          resolveMotion(st,{kind:'clip',id:st.activeClipId},true);
+          if(st.project.tracks.flatMap(t=>t.placements).filter(p=>p.clipId===st.activeClipId).length>1) throw Error('源片段有多个引用，请指定编排块并使用候选编辑');
+        }
         actions.commit(next, { label });
         engine?.syncClip(next, currentFrame());
         return { ok: true, frames: next.frameCount };
       };
 
       try {
+        checkMotionTool(tool, a, WRITE_TOOLS.has(tool));
+        if (['export_vmd','save_vmd_to_storage'].includes(tool) && !(a.target as MotionTarget)?.version) {
+          throw Error('请先检查目标，使用 inspect_motion 返回的版本导出');
+        }
         // ============================================================ 只读：状态
         switch (tool) {
+          case "inspect_motion": {
+            const r = drafts.current.read(st, a.target as MotionTarget);
+            const frames = a.frames ?? [];
+            if (!Array.isArray(frames) || frames.length > 24) throw Error("最多读取 24 帧");
+            const c = r.clip;
+            const {morphCheck, dropped: unsupportedMorphs} = checkMorphs(c, engine?.getModelName() ? engine.getMorphNames() : null);
+            const samples = frames.map(frame => {
+              const f = frame - r.offset;
+              if (!Number.isSafeInteger(frame) || f < r.from || f >= r.to) throw Error("采样帧越界");
+              return {
+                frame, sourceFrame: f,
+                bones: Object.fromEntries(Object.entries(c.boneTracks).map(([n,t]) => {
+                  const k = readBone(t,f);
+                  return [n,k ? {rotation:k.rotation,translation:k.translation} : null];
+                })),
+                morphs: Object.fromEntries(Object.entries(c.morphTracks).map(([n,t]) => [n,readMorph(t,f)])),
+                ik: Object.fromEntries(Object.entries(c.ikTracks).map(([n,t]) => [n,stateAt(t,f)?.enabled ?? null])),
+                visible: stateAt(c.visibility,f)?.visible ?? null,
+              };
+            });
+            return ok({target:r.receipt,name:r.name,space:"document-local",samples,morphCheck,unsupportedMorphs,
+              bones:Object.keys(c.boneTracks),morphs:Object.keys(c.morphTracks),ik:Object.keys(c.ikTracks),source:c.provenance,
+              videoSource:c.videoSource ?? (r.entry?.sourceVideoId ? {kind:'capture',id:r.entry.sourceVideoId} : null)});
+          }
+          case 'schedule_motion': {
+            const r = resolveMotion(st, a.target as MotionTarget, true);
+            return ok({target: r.receipt, ...scheduleEvents(a.events as MotionEvent[], r.receipt.from, r.receipt.to)});
+          }
+          case "preview_motion": {
+            const ops = a.operations as Edit[];
+            const known = engine?.getMorphNames() ?? [];
+            const real=engine?.getRealBoneNames()??[];
+            for (const op of ops) for (const n of op.bones ?? []) {
+              const status=boneStatus(n,real,engine?.getBoneMap()?.mapping);
+              if (['conflict','folded','missing'].includes(status.mapping)) throw Error(`请检查骨骼映射 ${n} → ${status.model} (${status.mapping})`);
+            }
+            for (const op of ops) for (const n of op.morphs ?? []) {
+              if (engine?.getModelName() && !known.includes(n)) throw Error(`当前模型缺少表情 ${n}`);
+            }
+            const receipt = drafts.current.preview(st,a.target as MotionTarget,ops,str(a.requestId,""));
+            setPending(drafts.current.pending);
+            openPanel?.(true);
+            return ok(receipt);
+          }
+          case "finish_motion": {
+            const result = drafts.current.run(st,str(a.requestId,""),str(a.draftVersion,""),str(a.action,""),
+              project => actions.commitProject(project,{label:"AI 动作精修"}),a.index as number);
+            setPending(drafts.current.pending);
+            if (a.action === "apply" && !("replayed" in result && result.replayed) && "target" in result && result.target) lastMotion.current = result.target;
+            return ok(result);
+          }
           case "get_editor_state":
             return ok({
+              protocol: EDITOR_PREFIX, capabilities,
+              lastMotion:lastMotion.current, pending:drafts.current.pending?.receipt,
+              activeClipId:st.activeClipId,
+              clips:st.project.library.map(c=>({id:c.id,name:c.name,version:versionOf(c.clip)})),
+              placements:st.project.tracks.flatMap(t=>t.placements.map(p=>({...p,locked:t.locked,track:t.id}))),
               模型: st.model?.fileName ?? "未载入",
               模型名: st.model?.name ?? "",
               片段: st.clipName,
@@ -189,11 +283,11 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
           case "list_bones": {
             const skeleton = engine?.getSkeleton() ?? [];
             const boneMap = engine?.getBoneMap()?.mapping;
+            const real = engine?.getRealBoneNames() ?? [];
             return ok(
               skeleton.map((b) => ({
                 jp: b.name, // ★ 标准骨名（写动作时用它）
-                model: boneMap?.[b.name] ?? b.name, // 模型里的真实骨名（仅供核对）
-                mapped: boneMap ? !!boneMap[b.name] : true,
+                ...boneStatus(b.name,real,boneMap),
                 parentIndex: b.parentIndex,
                 parent: b.parentIndex >= 0 ? skeleton[b.parentIndex]?.name ?? "" : "",
                 children: b.children.map((i) => skeleton[i]?.name ?? ""),
@@ -206,13 +300,10 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
 
           case "get_pose_at_frame": {
             if (!engine) return { ok: false, error: "模型未加载" };
-            const frame = num(a.frame, 0);
-            const prev = currentFrame();
-            seekEngine(engine, frame);
-            const snap = snapshotSkeleton(engine);
-            seekEngine(engine, prev); // 还原播放头
-            if (!snap) return { ok: false, error: "无法读取骨架" };
-            const bones = snap.bones;
+            const frame = a.frame as number;
+            const r=drafts.current.read(st,a.target as MotionTarget);
+            const snap=sampleAt(r,frame,engine.sampleFrame);
+            const bones=engine.getSkeleton();
             const out: Record<string, { x: number; y: number; z: number }> = {};
             for (let i = 0; i < bones.length; i++) {
               out[bones[i]!.name] = {
@@ -221,7 +312,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
                 z: round3(snap.positions[i * 3 + 2] ?? 0),
               };
             }
-            return ok({ frame, bones: out });
+            return ok({ target:r.receipt, requestedFrame:frame, evaluatedFrame:snap.evaluatedFrame, space:'engine-world', bones: out });
           }
 
           case "get_bone_track": {
@@ -260,6 +351,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
                 name: c.name,
                 frames: c.clip.frameCount,
                 assetId: c.assetId ?? null,
+                videoSource: c.clip.videoSource ?? (c.sourceVideoId ? {kind:'capture',id:c.sourceVideoId} : null),
                 已存盘: !!c.assetId && !c.dirty,
               })),
             );
@@ -305,39 +397,137 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
           }
 
           // ============================================================ 看图
-          case "capture_pose_image": {
-            if (!engine) return { ok: false, error: "模型未加载" };
-            const view = viewOf(a.view);
-            const frame = a.frame != null ? num(a.frame, 0) : null;
-            const canvas = renderSkeletonImage(engine, view, frame, currentFrame());
-            if (!canvas) return { ok: false, error: "无法生成骨架图" };
-            return ok({
-              image_base64: canvasToBase64(canvas),
-              note: `姿势图（${view}${frame != null ? ` @${frame}` : ""}）`,
-            });
+          case 'cancel_capture': {
+            const running=!!capture.current;
+            capture.current?.abort();
+            return ok({running});
           }
-
-          case "capture_motion_sheet": {
-            if (!engine) return { ok: false, error: "模型未加载" };
+          case 'compare_motion': {
+            if (!engine || capture.current) throw Error('请等待引擎空闲');
+            const draft = drafts.current.pending;
+            if (!draft || !a.target || (a.draft as {kind?:string})?.kind !== 'draft') throw Error('需要原件和有效候选');
+            const source = resolveMotion(st, a.target as MotionTarget);
+            const candidate = drafts.current.read(st, a.draft as MotionDraft['receipt']['draft']);
+            if (JSON.stringify(source.receipt) !== JSON.stringify(draft.receipt.target)) throw Error('原件与候选来源不符');
+            const { frames, editedFrames = frames } = a;
+            if (!Array.isArray(frames) || !Array.isArray(editedFrames) || !frames.length || frames.length > 8 || frames.length !== editedFrames.length) throw Error('需要 1–8 对帧号');
+            const bones = engine.getSkeleton();
+            const take = (r: typeof source | typeof candidate, f: number) => mainSkeleton({bones,positions:sampleAt(r,f,engine.sampleFrame).positions});
+            const snaps = [...frames.map(f=>take(source,f)),...editedFrames.map(f=>take(candidate,f))];
             const view = viewOf(a.view);
-            const from = num(a.from, 0);
-            const to = Math.max(from, num(a.to, from));
-            const count = Math.max(2, Math.min(24, Math.round(num(a.count, 6))));
-            const frames: number[] = [];
-            for (let i = 0; i < count; i++) {
-              frames.push(Math.round(from + ((to - from) * i) / (count - 1)));
-            }
-            const prev = currentFrame();
-            const snaps = frames.map((f) => {
-              seekEngine(engine, f);
-              return snapshotSkeleton(engine);
-            });
-            seekEngine(engine, prev);
-            const canvas = drawMotionSheet(frames, snaps, view);
-            return ok({
-              image_base64: canvasToBase64(canvas),
-              note: `动作接触表 ${from}..${to}（${count} 帧，${view}）`,
-            });
+            const canvas = drawMotionSheet([...frames,...editedFrames],snaps,view,224,frames.length);
+            return ok({image_base64:canvasToBase64(canvas),note:JSON.stringify({view,original:source.receipt,draft:candidate.receipt,top:frames,bottom:editedFrames})});
+          }
+          case 'spatial_proposal':
+          case 'wrist_events':
+          case 'motion_report':
+          case 'capture_preview':
+          case 'capture_pose_image':
+          case 'capture_motion_sheet': {
+            if (!engine) throw Error('模型未加载');
+            if (capture.current) throw Error('正在采样，请等待或取消');
+            if (!a.target) throw Error('请选择采样目标');
+            const r=drafts.current.read(st,a.target as MotionTarget);
+            const controller=new AbortController();
+            const check=()=>{
+              controller.signal.throwIfAborted();
+              const current = readStudio();
+              if (current.project !== st.project || current.model !== st.model || engineGetterRef.current() !== engine) throw Error('工程或模型已变动');
+              drafts.current.read(st,r.receipt);
+            };
+            const bones=engine.getSkeleton();
+            const snapshot=(frame:number)=>{
+              check();
+              const {positions}=sampleAt(r,frame,engine.sampleFrame);
+              return mainSkeleton({bones,positions});
+            };
+            const target=r.receipt;
+            const view=viewOf(a.view);
+            const from=a.from as number,to=a.to as number;
+            const overlay=str(a.overlay,'none');
+            capture.current=controller;
+            setCapturing(true);
+            try {
+              if (tool === 'spatial_proposal' || tool === 'wrist_events') {
+                if (a.side !== '左' && a.side !== '右') throw Error('请指定角色侧别');
+                const names = engine.getBoneNames();
+                const real = engine.getRealBoneNames();
+                const needed = tool === 'spatial_proposal' && a.kind === 'support'
+                  ? ['足ＩＫ','足首'] : tool === 'wrist_events' ? ['腕','手首'] : ['腕','ひじ','手首'];
+                for (const part of needed) {
+                  const name = a.side + part;
+                  const status = boneStatus(name, real, engine.getBoneMap()?.mapping);
+                  if (!['identity','mapped'].includes(status.mapping) || names.indexOf(name) < 0 || names.indexOf(name) !== names.lastIndexOf(name)) throw Error(`请检查映射 ${name}`);
+                }
+                if (tool === 'spatial_proposal') {
+                  if (target.kind === 'draft' || target.kind === 'composition') throw Error('请选择片段或编排块');
+                  resolveMotion(st, target, true);
+                  if (a.kind === 'support' && a.confirmed !== true) throw Error('需用户确认支撑期并排除滑步、跳跃和转身');
+                  const proposal = await spatialProposal(r, a as unknown as SpatialInput, names, engine.sampleFrame, check);
+                  check();
+                  return ok({target, ...proposal, requiresConfirmation:true});
+                }
+                sourceFrame(r, from); sourceFrame(r, to);
+                const axis = ['x','y','z'].indexOf(String(a.axis));
+                if (axis < 0 || to < from || to-from > 300) throw Error('需要 x/y/z 和最多 301 个连续帧');
+                const wrist = names.indexOf(a.side+'手首')*3+axis;
+                const arm = names.indexOf(a.side+'腕')*3+axis;
+                const readings = [];
+                for (let frame=from; frame<=to; frame++) {
+                  if ((frame-from)%4 === 0) await new Promise(resolve=>setTimeout(resolve,0));
+                  check();
+                  const p = sampleAt(r, frame, engine.sampleFrame).positions;
+                  readings.push({frame, relative:p[wrist]-p[arm]});
+                }
+                return ok({target, from, to, side:a.side, axis:a.axis, ...wristExcursions(readings,from,to,a.threshold as number)});
+              }
+              if(tool==='capture_preview') {
+                sourceFrame(r,from);sourceFrame(r,to-1);
+                const fps=a.fps as number;
+                const {blob,frames}=await encodePreview(from,to,fps,f=>{
+                  check();return captureColor(engine,r,f,overlay);
+                },controller.signal);
+                check();
+                const link=document.createElement('a');
+                link.href=URL.createObjectURL(blob);link.download='preview.webm';
+                try {link.click();} finally {setTimeout(()=>URL.revokeObjectURL(link.href),30000);}
+                return ok({target,frames,fps,bytes:blob.size,delivery:'download_requested'});
+              }
+              if(tool==='motion_report') {
+                sourceFrame(r,from);sourceFrame(r,to);
+                if (to<from||to-from>300) throw Error('每次最多分析 301 帧');
+                const index=bones.findIndex(b=>b.name===a.bone);
+                if(index<0) throw Error('骨骼不存在');
+                const points=[];
+                for(let f=from;f<=to;f++) {
+                  if ((f-from)%4===0) await new Promise(resolve=>setTimeout(resolve,0));
+                  check();
+                  const p=sampleAt(r,f,engine.sampleFrame).positions;
+                  points.push({x:p[index*3],y:p[index*3+1],z:p[index*3+2]});
+                }
+                return ok({target,from,to,bone:a.bone,space:'engine-world',...analyzePoints(points,from,a.threshold as number,a.ground as number),points});
+              }
+              if(tool==='capture_pose_image') {
+                const frame=a.frame as number;
+                sourceFrame(r,frame);
+                let canvas, fallback;
+                if(a.view==='color') {
+                  try {canvas=captureColor(engine,r,frame,overlay,str(a.focus,''));}
+                  catch(err) {fallback=String(err);}
+                }
+                canvas??=drawSkeleton(snapshot(frame),view);
+                return ok({image_base64:canvasToBase64(canvas),note:JSON.stringify({target,frame,view:fallback?view:a.view,fallback})});
+              }
+              const page=sheetFrames(from,to,(a.count ?? 6) as number,a.step===0?undefined:a.step as number);
+              sourceFrame(r,to);
+              const snaps=[];
+              for(const f of page.frames) {
+                await new Promise(resolve=>setTimeout(resolve,0));
+                snaps.push(snapshot(f));
+              }
+              const canvas=drawMotionSheet(page.frames,snaps,view);
+              return ok({image_base64:canvasToBase64(canvas),note:JSON.stringify({target,...page,view})});
+            } finally {capture.current=null;setCapturing(false);}
           }
         }
 
@@ -522,8 +712,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
               easing: (opts.easing as "linear") ?? "linear",
             });
             // ★ 生成类默认进动作片段库，不打断当前编辑
-            const id = actions.importLibraryClip(name, clip);
-            return ok({ clipId: id, name, frames: clip.frameCount, 已入库: true });
+            return addGenerated(name,clip);
           }
 
           case "generate_walk_cycle": {
@@ -535,8 +724,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
               cycles: num(opts.cycles, 2),
               amplitude: num(opts.amplitude, 1),
             });
-            const id = actions.importLibraryClip(name, clip);
-            return ok({ clipId: id, name, frames: clip.frameCount, 已入库: true });
+            return addGenerated(name,clip);
           }
 
           case "generate_idle_breath": {
@@ -548,8 +736,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
               cycles: num(opts.cycles, 2),
               amplitude: num(opts.amplitude, 1),
             });
-            const id = actions.importLibraryClip(name, clip);
-            return ok({ clipId: id, name, frames: clip.frameCount, 已入库: true });
+            return addGenerated(name,clip);
           }
 
           // ============================================================ 情绪生成（仅 morph）
@@ -562,8 +749,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
           case "add_action_to_library": {
             const name = str(a.name, "AI 动作");
             const clip = normalizeClip(a.clip);
-            const id = actions.importLibraryClip(name, clip);
-            return ok({ clipId: id, name, frames: clip.frameCount, 已入库: true });
+            return addGenerated(name,clip);
           }
 
           // ============================================================ 精简 / 抖动分析
@@ -590,6 +776,10 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
           }
 
           case "simplify_clip": {
+            const id = str(a.clip_id, "") || st.activeClipId;
+            if (!id) throw Error("需要指定片段");
+            resolveMotion(st,{kind:"clip",id},true);
+            if (st.project.tracks.flatMap(t=>t.placements).filter(p=>p.clipId===id).length>1) throw Error("源片段被多次引用，请先复制片段");
             const t = resolveTargetClip(st, str(a.clip_id, ""), a.clip_in, a.clip_out);
             if (!t.ok) return { ok: false, error: t.error };
 
@@ -669,17 +859,17 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
 
           // ============================================================ 存储 / 导入导出
           case "save_vmd_to_storage": {
-            const name = str(a.name, st.clipName || "motion");
             const mode = modeOf(a.mode);
-            const buf = writeVmd(st.clip, { tracks: mode });
+            const { buffer, clip, target, name: original } = exportMotion(st, a.target as MotionTarget, mode, a.aliases as Record<string,string>, st.model?.name);
+            const name = str(a.name, original);
             const asset = await saveVmdApi({
               name,
-              bytes: buf,
-              frameCount: st.clip.frameCount,
-              boneCount: Object.keys(st.clip.boneTracks).length,
-              morphCount: Object.keys(st.clip.morphTracks).length,
+              bytes: buffer,
+              frameCount: clip.frameCount,
+              boneCount: Object.values(clip.boneTracks).filter(keys => keys.length).length,
+              morphCount: Object.values(clip.morphTracks).filter(keys => keys.length).length,
             });
-            return ok({ id: asset.id, name: asset.name, 已保存到系统存储: true });
+            return ok({ id: asset.id, name: asset.name, target, 已保存到系统存储: true });
           }
 
           case "import_vmd_from_storage": {
@@ -692,7 +882,9 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
             ) as ArrayBuffer;
             const parsed = parseVmd(raw);
             const id = actions.importLibraryClip(parsed.modelName || "导入动作", parsed.clip);
+            lastMotion.current = {kind:"clip",id,version:versionOf(parsed.clip)};
             return ok({
+              target:lastMotion.current,
               clipId: id,
               name: parsed.modelName,
               frames: parsed.clip.frameCount,
@@ -700,34 +892,10 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
             });
           }
 
-          case "import_vmd_bytes": {
-            // ★ 生成物只进动作库（L2）：后端把 AI/视频生成的 VMD **字节** base64
-            //   传过来，这里 parseVmd → importLibraryClip（不带 disk 关联 → 未存盘）。
-            //   不写 storage/vmd、不建 VmdAsset（因此不会出现在「导入 VMD」列表里）。
-            const name = str(a.name, "AI 动作");
-            const b64 = str(a.data_base64, "");
-            if (!b64) return { ok: false, error: "缺少 data_base64" };
-            const bytes = base64ToBytes(b64);
-            const raw = bytes.buffer.slice(
-              bytes.byteOffset,
-              bytes.byteOffset + bytes.byteLength,
-            ) as ArrayBuffer;
-            const parsed = parseVmd(raw);
-            const id = actions.importLibraryClip(name, parsed.clip);
-            return ok({
-              clipId: id,
-              name,
-              frames: parsed.clip.frameCount,
-              bone_tracks: Object.keys(parsed.clip.boneTracks).length,
-              morph_tracks: Object.keys(parsed.clip.morphTracks).length,
-              已入库: true,
-            });
-          }
-
+          case "import_vmd_bytes":
           case "import_emotion_vmd_bytes": {
-            // ★ 情绪 VMD（仅 morph 段）入库：按当前模型**真实存在**的 morph 名过滤，
-            //   缺失的如实回报 dropped，绝不把权重写到不存在的表情上。
-            const name = str(a.name, "AI 表情");
+            const emotionOnly = tool === 'import_emotion_vmd_bytes';
+            const name = str(a.name, emotionOnly ? 'AI 表情' : 'AI 动作');
             const b64 = str(a.data_base64, "");
             if (!b64) return { ok: false, error: "缺少 data_base64" };
             const bytes = base64ToBytes(b64);
@@ -736,20 +904,10 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
               bytes.byteOffset + bytes.byteLength,
             ) as ArrayBuffer;
             const parsed = parseVmd(raw);
-            const clip = parsed.clip;
-            const eng = deps.getEngine();
-            const have = new Set(eng?.getMorphNames() ?? []);
-            const dropped: string[] = [];
-            if (have.size > 0) {
-              for (const morph of Object.keys(clip.morphTracks)) {
-                if (!have.has(morph)) {
-                  dropped.push(morph);
-                  delete clip.morphTracks[morph];
-                }
-              }
-            }
-            const morphCount = Object.keys(clip.morphTracks).length;
-            if (morphCount === 0) {
+            const {clip, kept, dropped, morphCheck} = checkMorphs(parsed.clip,
+              engine?.getModelName() ? engine.getMorphNames() : null);
+            const morphCount = kept.length;
+            if (morphCount === 0 && (emotionOnly || !Object.keys(clip.boneTracks).length)) {
               return {
                 ok: false,
                 error:
@@ -759,21 +917,32 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
                   "请先用 list_morphs 查看模型实际有哪些表情。",
               };
             }
-            const id = actions.importLibraryClip(name, clip);
+            const videoId = str(a.video_asset_id, '').trim();
+            const parentId = str(a.parent_video_id, '').trim();
+            const imported: Clip = videoId ? {...clip,videoSource:{kind:'generated',id:videoId,...(parentId ? {parentId} : {})}} : clip;
+            const id = actions.importLibraryClip(name, imported);
+            lastMotion.current = {kind:"clip",id,version:versionOf(imported)};
             return ok({
+              target:lastMotion.current,
+              videoSource:imported.videoSource,
               clipId: id,
               name,
               frames: clip.frameCount,
+              bone_tracks: Object.keys(clip.boneTracks).length,
               morph_tracks: morphCount,
               已入库: true,
-              dropped,
+              kept, dropped, morphCheck,
             });
           }
 
           case "export_vmd": {
             const mode = modeOf(a.mode);
-            const buf = writeVmd(st.clip, { tracks: mode });
-            return ok({ mode, base64: bytesToBase64(buf), bytes: buf.byteLength });
+            const { buffer, target, name } = exportMotion(st, a.target as MotionTarget, mode, a.aliases as Record<string,string>,st.model?.name);
+            const link = document.createElement("a");
+            link.href = URL.createObjectURL(new Blob([buffer], {type:"application/octet-stream"}));
+            link.download = name.replace(/\.vmd$/i, "") + ".vmd";
+            try { link.click(); } finally { setTimeout(()=>URL.revokeObjectURL(link.href),30000); }
+            return ok({ mode, target, file:link.download, delivery:"download_requested", bytes: buffer.byteLength });
           }
         }
 
@@ -783,15 +952,11 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
         return { ok: false, error: `${tool} 执行异常：${msg}` };
       }
     },
-    [actions, frameRef, beginBatchIfNeeded],
+    [actions, frameRef, beginBatchIfNeeded, openPanel, readStudio],
   );
 
   return {
-    exec,
-    /** 由 ToolBridge 在每次渲染后把最新 studio 快照喂进来 */
-    setSnapshot: (s: StudioState) => {
-      stateRef.current = s;
-    },
+    exec, pending, capturing,
     /** 一轮结束：关闭批次（把整轮合并成一步撤销） */
     endBatch: () => {
       if (!batchOpenRef.current) return;
@@ -863,27 +1028,6 @@ function modeOf(v: unknown): VmdTrackSelection {
 }
 function round3(n: number): number {
   return Math.round(n * 1000) / 1000;
-}
-
-/** 把引擎 seek 到某帧（秒） */
-function seekEngine(engine: EngineHostHandle, frame: number): void {
-  const name = engine.getModelName();
-  if (!name) return;
-  engine.getEngine()?.getModel(name)?.seek(frameToSeconds(frame));
-}
-
-/** 渲染单帧骨架图（seek → 取快照 → 画 → 还原） */
-function renderSkeletonImage(
-  engine: EngineHostHandle,
-  view: ViewKind,
-  frame: number | null,
-  restore: number,
-): HTMLCanvasElement | null {
-  if (frame != null) seekEngine(engine, frame);
-  const snap = snapshotSkeleton(engine);
-  if (frame != null) seekEngine(engine, restore);
-  if (!snap) return null;
-  return drawSkeleton(snap, view);
 }
 
 /** IK 关键帧（步进语义，按帧排序去重） */
@@ -1017,15 +1161,9 @@ function normalizeClip(raw: unknown): Clip {
  * 必须能拿到 engineRef（骨架数据）与 studio 动作（写文档），
  * 所以放在 App 内部、EngineHost 挂载之后。
  */
-export function ToolBridge({ getEngine }: ToolBridgeDeps) {
-  const { exec, setSnapshot, endBatch } = useToolExecutor({ getEngine });
-  // ★ 订阅整个 studio 状态：任何文档变化都要刷新 stateRef，
-  //   否则 AI 连续多个工具调用会读到旧 clip（第二次基于第一次的结果）。
+export function ToolBridge(props: ToolBridgeDeps) {
+  const { exec, endBatch, pending, capturing } = useToolExecutor(props);
   const state = useStudioSelector((s) => s);
-
-  useEffect(() => {
-    setSnapshot(state);
-  }, [state, setSnapshot]);
 
   const execRef = useRef(exec);
   execRef.current = exec;
@@ -1034,9 +1172,14 @@ export function ToolBridge({ getEngine }: ToolBridgeDeps) {
     const handler = async (data: Record<string, unknown>) => {
       const requestId = String(data.request_id ?? "");
       if (!requestId) return;
+      const wireTool = String(data.tool ?? '');
+      if (!wireTool.startsWith(EDITOR_PREFIX)) {
+        aiChannel.send('tool:result', {request_id: requestId, ok: false, error: '编辑器工具协议不匹配，请同步更新前后端并刷新页面'});
+        return;
+      }
       const result = await execRef.current({
         request_id: requestId,
-        tool: String(data.tool ?? ""),
+        tool: wireTool.slice(EDITOR_PREFIX.length),
         args: (data.args as Record<string, unknown>) ?? {},
       });
       if (result.ok) {
@@ -1057,5 +1200,9 @@ export function ToolBridge({ getEngine }: ToolBridgeDeps) {
     return () => types.forEach((t) => aiChannel.off(t, finish));
   }, [endBatch]);
 
-  return null;
+  return props.panelOpen ? createElement(MotionPanel, {
+    state, pending, capturing, placementIds: props.placementIds,
+    close: () => props.setPanelOpen?.(false),
+    invoke: (tool, args) => exec({request_id: 'panel', tool, args}),
+  }) : null;
 }

@@ -22,7 +22,8 @@
  *   自动按骨架包围盒缩放居中。
  */
 
-import type { EngineHostHandle, SkeletonBoneInfo } from "../engine/EngineHost.ts";
+import type { EngineHostHandle, SkeletonBoneInfo } from "../engine/EngineHost.tsx";
+import { pickMainBones } from "../lib/bone-overlay.ts";
 
 export type ViewKind = "front" | "side" | "top";
 
@@ -40,7 +41,7 @@ function project(x: number, y: number, z: number, view: ViewKind): Pt {
   return { x, y }; // front
 }
 
-interface SkeletonSnapshot {
+export interface SkeletonSnapshot {
   bones: SkeletonBoneInfo[];
   /** 世界坐标扁平数组（每 3 个一骨） */
   positions: Float32Array;
@@ -52,7 +53,28 @@ export function snapshotSkeleton(handle: EngineHostHandle | null): SkeletonSnaps
   const bones = handle.getSkeleton();
   const positions = handle.getBoneWorldPositions();
   if (!bones.length || !positions) return null;
-  return { bones, positions };
+  return { bones, positions: positions.slice() };
+}
+
+export function mainSkeleton(s: SkeletonSnapshot): SkeletonSnapshot {
+  const names = new Set(pickMainBones(s.bones.map(b=>b.name)));
+  if (names.size < 3) return s;
+  const indices = s.bones.flatMap((b,i)=>names.has(b.name)?[i]:[]);
+  const bones = indices.map(i=>{
+    let parent = s.bones[i].parentIndex;
+    for (let j=0;j<s.bones.length && parent>=0 && !indices.includes(parent);j++) parent=s.bones[parent]?.parentIndex ?? -1;
+    return {...s.bones[i],parentIndex:indices.indexOf(parent),children:[]};
+  });
+  return {bones,positions:Float32Array.from(indices.flatMap(i=>Array.from(s.positions.subarray(i*3,i*3+3))))};
+}
+
+export function bounds(snaps: SkeletonSnapshot[], view:ViewKind) {
+  let left=Infinity,right=-Infinity,top=-Infinity,bottom=Infinity;
+  for (const {positions:p} of snaps) for(let i=0;i<p.length;i+=3) {
+    const {x,y}=project(p[i],p[i+1],p[i+2],view);
+    left=Math.min(x,left);right=Math.max(x,right);top=Math.max(y,top);bottom=Math.min(y,bottom);
+  }
+  return {left,right,top,bottom};
 }
 
 /**
@@ -67,6 +89,7 @@ export function drawSkeleton(
   view: ViewKind,
   width = 512,
   height = 512,
+  box = bounds([snap],view),
 ): HTMLCanvasElement {
   const canvas = document.createElement("canvas");
   canvas.width = width;
@@ -83,18 +106,11 @@ export function drawSkeleton(
 
   // ---------------------------------------------------------------- 投影 + 包围盒
   const pts: (Pt | null)[] = new Array(n).fill(null);
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
+  const {left:minX,right:maxX,top:maxY,bottom:minY}=box;
   for (let i = 0; i < n; i++) {
     if (i * 3 + 2 >= positions.length) continue;
     const p = project(positions[i * 3]!, positions[i * 3 + 1]!, positions[i * 3 + 2]!, view);
     pts[i] = p;
-    if (p.x < minX) minX = p.x;
-    if (p.y < minY) minY = p.y;
-    if (p.x > maxX) maxX = p.x;
-    if (p.y > maxY) maxY = p.y;
   }
   if (!Number.isFinite(minX) || !Number.isFinite(minY)) return canvas;
 
@@ -176,12 +192,13 @@ export function drawMotionSheet(
   ctx.fillStyle = "#ffffff";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
 
+  const box=bounds(snapshots.filter((s):s is SkeletonSnapshot=>!!s),view);
   frames.forEach((frame, idx) => {
     const cx = (idx % colsN) * cell;
     const cy = Math.floor(idx / colsN) * cell;
     const snap = snapshots[idx];
     if (snap) {
-      const tile = drawSkeleton(snap, view, cell, cell);
+      const tile = drawSkeleton(snap, view, cell, cell, box);
       ctx.drawImage(tile, cx, cy);
     }
     // 帧号角标

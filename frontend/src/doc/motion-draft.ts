@@ -1,0 +1,130 @@
+import { addClip, clipById, placementEnd, type Project } from './project.ts';
+import { resolveMotion, versionOf, type MotionState, type MotionTarget } from './motion-target.ts';
+import { editMotion, type Edit } from './motion-edit.ts';
+import type { Clip } from './types.ts';
+import { videoSourceOf } from './motion-source.ts';
+
+function changed(a:Record<string,unknown>,b:Record<string,unknown>) {
+  return [...new Set([...Object.keys(a),...Object.keys(b)])].filter(n=>a[n]!==b[n] && JSON.stringify(a[n])!==JSON.stringify(b[n]));
+}
+export function prepareMotion(st:MotionState,target:MotionTarget,operations:Edit[],requestId:string) {
+  if (!target?.version || !requestId || typeof requestId!=='string') throw Error('请提供目标版本与请求 ID');
+  if (!Array.isArray(operations)||!operations.length||operations.length>24) throw Error('每批需要 1 到 24 个操作');
+  const r=resolveMotion(st,target,true);
+  const source=r.entry!;
+  let clip=r.clip;
+  let hi=r.to;
+  operations=structuredClone(operations);
+  const steps=operations.map(raw=>{
+    const op={...raw};
+    for (const f of ['start','end','anchor','beat','reference'] as const) if (op[f]!==undefined) {
+      if (!Number.isSafeInteger(op[f])) throw Error('无效帧号');
+      op[f]!-=r.offset;
+    }
+    op.start??=r.from;
+    op.end??=hi-1;
+    if (op.start<r.from||op.end>=hi||(op.anchor??0)>=hi) {
+      throw Error(`操作越界，当前可用帧为 ${r.from+r.offset}–${hi-1+r.offset}（含两端）`);
+    }
+    if (op.op==='shift' && (op.start+Number(op.frames)<r.from||op.end+Number(op.frames)>=hi)) throw Error('错峰超出目标区间');
+    const res=editMotion(clip,op,op.sourceId?clipById(st.project,op.sourceId)?.clip:undefined);
+    hi+=res.delta;
+    clip=res.clip;
+    return {op:op.op,start:res.start+r.offset,end:res.end+r.offset,delta:res.delta};
+  });
+  const diff={bones:changed(r.clip.boneTracks,clip.boneTracks),morphs:changed(r.clip.morphTracks,clip.morphTracks),
+    ik:changed(r.clip.ikTracks,clip.ikTracks),visibility:JSON.stringify(clip.visibility)!==JSON.stringify(r.clip.visibility),
+    before:r.clip.frameCount,after:clip.frameCount};
+  const noop=!diff.bones.length&&!diff.morphs.length&&!diff.ik.length&&!diff.visibility&&diff.before===diff.after;
+  const videoSource = clip.videoSource ?? videoSourceOf(source);
+  const edited:Clip={...clip,...(videoSource ? {videoSource} : {}),
+    provenance:{sourceId:source.id,version:r.receipt.version,requestId,operations:structuredClone(operations)}};
+  const draft={kind:'draft' as const,id:requestId,version:versionOf(edited),from:r.receipt.from,to:hi+r.offset};
+  const receipt={requestId,target:r.receipt,draft,steps,diff,noop};
+  return {receipt,edited,base:st.project,operations,block:r.block,delta:hi-r.to,name:source.name};
+}
+export type MotionDraft=ReturnType<typeof prepareMotion>;
+export function applyMotion(st:MotionState,draft:MotionDraft) {
+  const {receipt,base,edited,block,delta,name}=draft;
+  if (st.project!==base) throw Error('工程已变动，请重新预览');
+  resolveMotion(st,receipt.target,true);
+  if (receipt.noop) return {project:base,target:receipt.target};
+  const {project,clipId}=addClip(base,`${name} · 精修`,edited);
+  let target:MotionTarget={kind:'clip',id:clipId,version:versionOf(edited)};
+  if (block) {
+    const old=block.placement;
+    const stop=(old.out??block.libraryClip.clip.frameCount+1)+delta;
+    const p={...old,clipId,out:old.out===null&&stop===edited.frameCount+1?null:stop};
+    const end=placementEnd(p,edited);
+    if (delta>0 && block.track.placements.some(other=>other.id!==p.id && other.start>=placementEnd(old,block.libraryClip.clip)&&other.start<end)) throw Error('延长后与后续编排块重叠，请指定补偿锚点');
+    project.tracks=project.tracks.map(t=>t===block.track?{...t,placements:t.placements.map(v=>v===old?p:v)}:t);
+    target={kind:'placement',id:p.id,version:versionOf(edited)+'/'+versionOf(p)};
+  }
+  return {project,target};
+}
+
+/** 每个编辑器自己的候选和短期回执。重试提交不再次写历史。 */
+export class DraftSession {
+  pending?: MotionDraft;
+  private applied=new Map<string,{target:MotionTarget; version:string}>();
+  read(st:MotionState,target?:MotionTarget | {kind:'draft';id:string;version:string}) {
+    if (target?.kind!=='draft') return resolveMotion(st,target);
+    const d=this.pending;
+    if (!d || d.base!==st.project || d.receipt.requestId!==target.id || d.receipt.draft.version!==target.version) throw Error('候选已失效');
+    const r=resolveMotion(st,d.receipt.target);
+    return {...r,clip:d.edited,to:r.to+d.delta,receipt:d.receipt.draft};
+  }
+  private lastAppend?: {signature:string; version:string};
+  preview(st:MotionState,target:MotionTarget | MotionDraft['receipt']['draft'],operations:Edit[],id:string) {
+    if (this.applied.has(id)||st.project.library.some(c=>c.clip.provenance?.requestId===id)) throw Error('请求已应用');
+    if (target?.kind==='draft') {
+      const previous=this.pending;
+      if (!previous || previous.receipt.requestId!==id || target.id!==id) throw Error('追加操作需要当前候选的请求 ID');
+      if (!Array.isArray(operations)||!operations.length) throw Error('请提供追加操作');
+      const signature=JSON.stringify([id,target.version,operations]);
+      if (this.lastAppend?.signature===signature && this.lastAppend.version===previous.receipt.draft.version) {
+        this.read(st,previous.receipt.draft);
+        return previous.receipt;
+      }
+      this.read(st,target);
+      // 从同一原件重算，失败时原候选仍可用。新增操作的帧号属于上次输出。
+      const next=prepareMotion(st,previous.receipt.target,[...previous.operations,...operations],id);
+      this.pending=next;
+      this.lastAppend={signature,version:next.receipt.draft.version};
+      return next.receipt;
+    }
+    if (this.pending?.receipt.requestId===id) {
+      if (JSON.stringify([this.pending.receipt.target,this.pending.operations])!==JSON.stringify([resolveMotion(st,target,true).receipt,operations])) throw Error('同一请求 ID 不可更换内容');
+      this.read(st,this.pending.receipt.draft);
+      return this.pending.receipt;
+    }
+    if (this.pending) throw Error('已有待确认的候选，请先应用或丢弃');
+    const draft=prepareMotion(st,target,operations,id);
+    this.pending=draft;
+    return draft.receipt;
+  }
+  run(st:MotionState,id:string,version:string,action:string,commit:(p:Project)=>void,index?:number) {
+    const applied=this.applied.get(id);
+    if (action==='apply' && applied && applied.version===version) return {target:applied.target,replayed:true};
+    const d=this.pending;
+    if (!d||d.receipt.requestId!==id) throw Error('候选已失效');
+    if (d.receipt.draft.version!==version) throw Error('候选版本已变更，请重新核对差异');
+    if (action==='discard') { this.pending=undefined; return {discarded:true}; }
+    if (st.project!==d.base) throw Error('工程已过期，请重新预览');
+    if (action==='remove') {
+      if (index===undefined||!Number.isInteger(index)||!d.operations[index]) throw Error('操作索引无效');
+      const changesTime = ['retime','hold','repeat','reverse','shift'].includes(d.operations[index].op);
+      if (changesTime && index<d.operations.length-1) throw Error('后续操作依赖时间映射，请重新选择范围');
+      if (d.operations.length===1) { this.pending=undefined; return {discarded:true}; }
+      this.pending=prepareMotion(st,d.receipt.target,d.operations.filter((_,i)=>index!==i),id);
+      return this.pending.receipt;
+    }
+    if (action!=='apply') throw Error('未知候选操作');
+    const {project,target}=applyMotion(st,d);
+    if (project!==st.project) commit(project);
+    this.pending=undefined;
+    this.applied.set(id,{target,version});
+    if (this.applied.size>100) this.applied.delete(this.applied.keys().next().value!);
+    return {target,noop:d.receipt.noop};
+  }
+}

@@ -149,11 +149,15 @@ docker compose -f docker-compose-online.yml ps      # 等待全部 healthy
 
 ## 四、配置（可选）
 
-所有配置在仓库根目录的 `.env`（模板 `.env.example`）。**不填任何 Key 也能正常使用**编辑器、导入导出、动作库等基础功能。
+Docker 部署使用仓库根目录的 `.env`，本地开发使用 `backend/.env`。各自的模板是同目录下的 `.env.example`。**不填任何 Key 也能正常使用**编辑器、导入导出、动作库等基础功能。
+
+侧边栏 AI 和骨骼映射共用 LiteLLM Proxy。启用时请填齐下表前三项。网关需支持 Anthropic Messages 接口 `/v1/messages`，所选模型需支持工具调用。本地开发修改后请重启后端。
 
 | 变量 | 必填 | 说明 |
 |---|---|---|
-| `EDITVMD_AI_API_KEY` | 否 | DeepSeek API Key；不填则侧边栏 AI 助手不可用 |
+| `EDITVMD_AI_BASE_URL` | 否 | LiteLLM 网关基础地址，本机示例 `http://localhost:4000`，无需附加 `/v1/messages`。Docker 请使用容器可访问的地址 |
+| `EDITVMD_AI_MODEL` | 否 | LiteLLM 中配置的模型别名 |
+| `EDITVMD_AI_API_KEY` | 否 | LiteLLM 网关密钥 |
 | `EDITVMD_METASO_API_KEY` | 否 | 文本 → 动作（MiniMax 图生视频） |
 | `EDITVMD_ANIMCHAR_API_KEY` | 否 | 在线版视频 → 动作（动捕） |
 | `POSTGRES_PASSWORD` | 否 | 数据库密码，默认 `editvmd` |

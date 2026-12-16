@@ -9,9 +9,9 @@
  *
  * 实现
  * ----
- *   直接复用 `writeVmd()` 序列化成 VMD 字节（与真正存盘时写出的字节完全一致），
- *   再算 SHA-256。这样「指纹相同」= 「存盘后文件内容相同」，不会出现
- *   「界面说一致、存下去却不一样」的错位。
+ *   `clipFingerprint` 对模型名为空的动作库 VMD 字节计算 SHA-256。
+ *   工程正文使用 `io/blobs.ts` 的 JSON 摘要，能区分声明末帧和原始轨道名。
+ *   手动导出可能补末键或使用别名，实际文件摘要由 `savedL3Hash` 记录。
  *
  * ★ 按 clip **引用**缓存
  *   `Clip` 在项目里是不可变的（所有编辑都产生新对象）。
@@ -23,8 +23,7 @@
  *   不能让「算不出指纹」把整份动作误判成未存盘。
  *
  * ★ **不写 modelName**（关键）
- *   这份指纹只描述「动作内容」，完整覆盖 L2 侧的一致性；
- *   而 L3 侧比对的是**文件字节**的 sha256 —— 由 `savedL3Hash` 单独承载。
+ *   这份指纹只描述 VMD 可表达的动作内容。
  *   若把 modelName 掺进来，同一份内容会随「模型加载 / 切换」产生不同指纹，
  *   于是刚导入、什么都没动就被判成「未存盘」。动作内容与 VMD 头里的模型名无关，
  *   这里固定写空串，从根上消除漂移。
@@ -42,6 +41,24 @@ function toHex(buffer: ArrayBuffer): string {
 }
 
 /**
+ * 任意字节的 SHA-256 十六进制（小写）。
+ *
+ * `crypto.subtle` 不可用（非安全上下文）或计算失败时返回空串，
+ * 调用方按「无法比对」降级 —— 与 `clipFingerprint` 的口径一致。
+ * `io/blobs.ts` 也用它计算上传正文的摘要并校验下载内容。
+ */
+export async function sha256Hex(bytes: ArrayBuffer): Promise<string> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) return "";
+  try {
+    const digest = await subtle.digest("SHA-256", bytes);
+    return toHex(digest);
+  } catch {
+    return "";
+  }
+}
+
+/**
  * 计算一份 clip 的**内容指纹**（SHA-256 十六进制）。
  *
  * @param clip 要计算的片段
@@ -52,13 +69,10 @@ export function clipFingerprint(clip: Clip): Promise<string> {
   if (cached) return cached;
 
   const promise = (async (): Promise<string> => {
-    const subtle = globalThis.crypto?.subtle;
-    if (!subtle) return "";
     try {
       // ★ 模型名固定空串：指纹只描述动作内容，不随模型加载/切换漂移
       const bytes = writeVmd(clip, { tracks: "all", modelName: "" });
-      const digest = await subtle.digest("SHA-256", bytes);
-      return toHex(digest);
+      return await sha256Hex(bytes);
     } catch {
       // 序列化失败（极少见）→ 退化为「无法比对」
       return "";

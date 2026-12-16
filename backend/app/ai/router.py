@@ -194,13 +194,8 @@ def availability() -> dict[str, Any]:
             "error": "未安装 claude-agent-sdk，请执行 scripts/setup-ai.sh",
             **diag,
         }
-    if not opt.credentials_present():
-        return {
-            "enabled": True,
-            "available": False,
-            "error": "未配置 EDITVMD_AI_API_KEY（DeepSeek API Key），请编辑 backend/.env",
-            **diag,
-        }
+    if error := opt.configuration_error():
+        return {"enabled": True, "available": False, "error": error, **diag}
     return {
         "enabled": True,
         "available": True,

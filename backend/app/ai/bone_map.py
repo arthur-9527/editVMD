@@ -421,7 +421,7 @@ def _llm_available() -> bool:
     try:
         from . import options as opt
 
-        return bool(settings.ai_enabled and opt.sdk_available() and opt.credentials_present())
+        return settings.ai_enabled and opt.sdk_available() and opt.configuration_error() is None
     except Exception:  # noqa: BLE001 - 任何异常都当作不可用
         return False
 
@@ -434,12 +434,8 @@ async def _llm_json(prompt: str, timeout: float = LLM_TIMEOUT_SECONDS) -> str | 
         log.warning("[bone_map] claude-agent-sdk 不可用：%s", exc)
         return None
 
-    # ★ 这条路径不走 options.build_options()，必须自己确保 ANTHROPIC_*
-    #   （写死的网关 / 模型 / 用户 Key）已写入进程环境，否则 CLI 子进程
-    #   可能拿到未配置的端点。_ensure_env() 是幂等的。
+    # 独立的无工具请求，与侧边栏共用 LiteLLM 配置。
     from . import options as opt
-
-    opt._ensure_env()
 
     cwd = Path(settings.ai_workdir) / "_bonemap"
     try:
@@ -454,6 +450,7 @@ async def _llm_json(prompt: str, timeout: float = LLM_TIMEOUT_SECONDS) -> str | 
         setting_sources=[],
         permission_mode="dontAsk",
         cwd=str(cwd),
+        env=opt.cli_env(),
         model=settings.ai_model,
         system_prompt="你是 MMD 骨骼映射助手，只输出符合要求的 JSON，不要任何多余文字。",
     )

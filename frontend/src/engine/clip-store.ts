@@ -123,7 +123,7 @@ export class EngineClipStore {
     if (prev.ikTracks !== next.ikTracks) {
       const ikTracks = new Map<string, { frame: number; enabled: boolean }[]>();
       for (const [name, keys] of Object.entries(next.ikTracks)) {
-        ikTracks.set(name, keys.map((k) => ({ frame: k.frame, enabled: k.enabled })));
+        ikTracks.set(this.resolve(name), keys.map((k) => ({ frame: k.frame, enabled: k.enabled })));
       }
       if (ikTracks.size > 0) this.clip.ikTracks = ikTracks;
       else delete this.clip.ikTracks;
@@ -203,7 +203,7 @@ export class EngineClipStore {
 
     const ikTracks = new Map<string, { frame: number; enabled: boolean }[]>();
     for (const [name, keys] of Object.entries(clip.ikTracks)) {
-      ikTracks.set(name, keys.map((k) => ({ frame: k.frame, enabled: k.enabled })));
+      ikTracks.set(this.resolve(name), keys.map((k) => ({ frame: k.frame, enabled: k.enabled })));
     }
     if (ikTracks.size > 0) this.clip.ikTracks = ikTracks;
 

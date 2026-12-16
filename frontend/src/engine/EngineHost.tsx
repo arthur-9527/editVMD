@@ -101,6 +101,13 @@ export interface EngineHostHandle {
   resetPhysics: () => void;
   /** 引擎侧骨骼名（PMX 骨架顺序） */
   getBoneNames: () => string[];
+  getRealBoneNames: () => string[];
+  sampleFrame: (clip: Clip, frame: number, color?: boolean) => {
+    positions: Float32Array;
+    evaluatedFrame: number;
+    image?: HTMLCanvasElement;
+    points?: ({x:number; y:number} | null)[];
+  };
   /**
    * 引擎侧骨架层级（PMX 骨架顺序）。
    *
@@ -471,6 +478,7 @@ export default function EngineHost({ onReady, onStatus, onRaycast, onGizmoDrag }
 
         // 骨名翻译（唯一收口）：文档/UI 用标准名，引擎用模型真实名
         const toModelBone = (name: string): string => boneResolverRef.current(name);
+        const samples = new WeakMap<Clip, {resolver: BoneResolver; store: EngineClipStore}>();
         const toStdBone = (name: string): string => boneReverseRef.current(name);
 
 
@@ -652,6 +660,63 @@ export default function EngineHost({ onReady, onStatus, onRaycast, onGizmoDrag }
             }
           },
 
+          getRealBoneNames: () => getModel()?.getSkeleton().bones.map(b => b.name) ?? [],
+          // 独立注册名，单帧同步借用模型，绝不跨 await 持有视口。
+          sampleFrame: (clip, frame, color) => {
+            const model = getModel();
+            if (!model || !Number.isSafeInteger(frame) || frame < 0 || frame > clip.frameCount) {
+              throw Error("没有模型或采样帧越界");
+            }
+            if (model.isClipApplySuspended()) throw Error("请先结束手动姿态预览，再采样");
+            const ikEnabled = engine.getIKEnabled();
+            const before = model.getAnimationProgress();
+            const key = "__ai_sample__";
+            const resolver = boneResolverRef.current;
+            let cached = samples.get(clip);
+            if (!cached || cached.resolver !== resolver) {
+              cached = {resolver, store: new EngineClipStore(clip, resolver)};
+              samples.set(clip, cached);
+            }
+            try {
+              model.loadClip(key, cached.store.getMap());
+              model.show(key);
+              model.seek(frame / 30);
+              model.update(0, ikEnabled);
+              if (color) engine.renderFrame(0);
+              const clock = model.getAnimationProgress();
+              const evaluatedFrame = Math.round(clock.current * 30);
+              if (clock.animationName !== key || evaluatedFrame !== frame) throw Error("引擎未到达请求帧");
+              const positions = Float32Array.from(boneMarkerPositions(model));
+              if (!positions.length || !positions.every(Number.isFinite)) throw Error("骨架坐标无效");
+              if (!color) return {positions, evaluatedFrame};
+              const image = document.createElement("canvas");
+              const scale = Math.min(1, 960 / Math.max(canvas.width, canvas.height));
+              image.width = Math.round(canvas.width * scale);
+              image.height = Math.round(canvas.height * scale);
+              const ctx = image.getContext("2d");
+              if (!ctx || !image.width || !image.height) throw Error("无法读取彩色画面");
+              ctx.drawImage(canvas, 0, 0, image.width, image.height);
+              const rect = canvas.getBoundingClientRect();
+              const points = model.getSkeleton().bones.map((_,i) => {
+                const p = engine.worldToScreen({x:positions[i*3], y:positions[i*3+1], z:positions[i*3+2]});
+                return p ? {x:p.x*image.width/rect.width,y:p.y*image.height/rect.height} : null;
+              });
+              return {positions,evaluatedFrame,image,points};
+            } finally {
+              if (before.animationName) {
+                model.show(before.animationName);
+                if (before.playing || before.paused) model.play(before.animationName, {loop: before.looping});
+                if (before.paused) model.pause();
+                model.seek(before.current);
+              } else {
+                model.clearAnimation();
+                model.resetAllBones();
+                model.resetAllMorphs();
+              }
+              model.update(0, ikEnabled);
+              if (color) engine.renderFrame(0);
+            }
+          },
           getBoneNames: () => {
             const model = getModel();
             // ★ 对外统一「标准骨名」（自定义骨原样透传）：左栏 / AI 工具 / 曲线编辑器

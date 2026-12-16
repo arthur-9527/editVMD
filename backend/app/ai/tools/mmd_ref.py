@@ -245,14 +245,8 @@ _CORE_BONES = """\
 
 _CORE_WORKFLOW = """\
 # 做动作流程（AI）
-1 先 list_bones / get_editor_state；2 摆姿势用 pose_body 或 apply_pose_preset；
-3 capture_pose_image 看图；4 不对用 set_bone_rotation 微调；5 apply_interpolation_preset 调节奏；
-6 成品 save_vmd_to_storage / export_vmd。
-生成动作：原地(挥手/鞠躬/转身圈)→generate_action；含位移或要精细→generate_action_from_text；
-调整刚生成的→generate_action_from_video。失败如实说，不要用 pose_body 偷偷拼凑。
-★ 只动脸（情绪/神情）→ generate_emotion（后端表情小模型，输入自然口语即可）。
-★ 要「带表情的完整 VMD」→ generate_vmd（内部：动作 VMD + 情绪 VMD → 合并；本地动作做不了会自动走视频兜底）。
-  动作工具（generate_action*）只出骨骼、不出表情。
+按系统工具路由处理查询、精修、生成和导出。先核实目标版本和当前模型的骨骼与表情。
+局部关键帧、世界坐标和视口画面是不同的证据。无法验证时说明限制。
 需要细节先调 get_mmd_knowledge(topic)：bones/vmd/pmx/rotation/morphs/expression/motion/retarget/xyz/app/tools。
 表情铁律：跨面板（眉/目/口）可叠加，同面板只能择一。panel 分组看 PMX panel，不靠名字猜。
 """
@@ -574,12 +568,13 @@ _TOOLS_TEXT = """\
 - generate_vmd: 文本 → 动作VMD + 情绪VMD → **合并**成最终 VMD（本地动作做不了会自动走视频兜底）。
 显式动作细分：
 - generate_action_from_text 慢(1~5min): 有明确位移(向前走/向前跳/后退/冲过去) 或 用户要精细/高精度/动捕。
-- generate_action_from_video 慢: 调整刚生成的(幅度/换手/慢一点)，reference 传上次 video_path。
+- generate_action_from_video 仅供用户确认重新生成，reference 传已核实的 video_path。
+- inspect_motion 读取文档，preview_motion 返回精修差异，finish_motion 管理候选。沿用应用回执。
 判定：看站立位置是否真正平移；转身/转圈脚不挪窝=原地。generate_action 内部会自动降级。
 失败：返回「无法生成：…」→ 如实告知，不要用 pose_body 偷偷拼凑。
 参数化(用户要自己摆时)：pose_body / apply_pose_preset / generate_motion / generate_walk_cycle /
 generate_idle_breath / mirror_pose / add_action_to_library。
-看图：capture_pose_image(单帧) / capture_motion_sheet(多帧网格)。摆完必看图。
+可选辅助图像有 capture_pose_image 和 capture_motion_sheet。识图不可用时使用数值检查。
 存储：save_vmd_to_storage / import_vmd_from_storage / export_vmd。
 本机 skill(非 MCP)：minimax-video(t2v/i2v/fl2v/ref2v/regen/context-ir, 人物动作 768P/4~5s/9:16)、
 image-gen(t2i/edit)、animchar-mocap(pose/motion/glb2vmd)；后端已封装到 media/，优先用 MCP。

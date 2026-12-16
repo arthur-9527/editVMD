@@ -133,6 +133,27 @@ export interface SelfShadowKeyframe {
 }
 
 /**
+ * 片段的来源信息（P0-07 / 计划 4.4.5）。
+ *
+ * ★ 挂在 `Clip` 上而不是库条目上：provenance 描述的是**这一版内容**怎么来的，
+ *   随 clip 正文一起走内嵌线格式、引用线格式（版本化 JSON blob）与历史快照，
+ *   内容一变（新版本）就带新的 version / requestId，旧版本仍可追溯。
+ *
+ * 可选字段：旧存档 / 手工编辑的片段没有它，读出来按 undefined 处理，
+ * 展示层应标为「未知来源」，不要据此判脏或拒绝加载。
+ */
+export interface ClipProvenance {
+  /** 来源片段 / 素材 id */
+  sourceId: string;
+  /** 产生这一版的 AI 请求 id（重试去重用） */
+  requestId: string;
+  /** 来源版本标识（如 baseRevision） */
+  version: string;
+  /** 有序操作摘要：原样透传，编辑器不解释其内容 */
+  operations: unknown[];
+}
+
+/**
  * 一个动作片段。
  *
  * 与引擎 `AnimationClip` 的区别：所有 track 用普通对象（Record）存放，
@@ -161,6 +182,10 @@ export interface Clip {
   selfShadow: SelfShadowKeyframe[];
   /** 最后一帧帧号（至少为 0） */
   frameCount: number;
+  /** 工程正文保留来源信息。旧存档和 VMD 文件可能缺少此字段。 */
+  provenance?: ClipProvenance;
+  /** 只读溯源。与库条目上负责联动删除的 sourceVideoId 分开。 */
+  videoSource?: { kind: 'capture' | 'generated'; id: string; parentId?: string };
 }
 
 export function emptyClip(): Clip {

@@ -14,8 +14,8 @@
  *   30 步就是 30 × 几 MB，刷新还要全量下载。
  *
  *   现在一步只有 `{ kind, seq, label, snapshot: { activeClipId, clipHash, project } }`：
- *     · 库条目的正文换成 `clipHash`（内容 SHA-256）；
- *     · 正文按 hash 落在后端 `storage/blobs/<sha256>.vmd`，多步共享一份；
+ *     · 库条目的正文换成 `clipHash`（blob 正文自身的 SHA-256）；
+ *     · 正文（带版本标识的 clip JSON）按 hash 落在后端 `storage/blobs/`，多步共享一份；
  *     · 前端内存按 hash 缓存**已解析**的 Clip（见 `io/blobs.ts`）。
  *
  *   于是「30 步」里同一版本被反复引用时只占一份空间，
@@ -46,6 +46,7 @@ import type { Clip, ModelRef, Selection } from "../doc/types.ts";
 import type { Project } from "../doc/project.ts";
 import {
   decodeClip,
+  encodeClip,
   decodeProject,
   encodeProjectRefs,
   decodeProjectRefs,
@@ -54,7 +55,7 @@ import {
   type WireProject,
   type WireProjectRefs,
 } from "./serialize.ts";
-import { ensureMany, pushMissing, remember } from "./blobs.ts";
+import { ensureMany, pushMissing, remember, resetBlobs, retainReferencedBlobs } from "./blobs.ts";
 
 /** 一步历史的「引用版」快照：正文不在线上，只有 hash */
 export interface WireHistorySnapshotRef {
@@ -62,6 +63,8 @@ export interface WireHistorySnapshotRef {
   activeClipId: string | null;
   /** 当前编辑那份 clip 的内容指纹 */
   clipHash: string;
+  /** 无摘要且编辑片段不在库中时，保留该步的独立正文。 */
+  inlineClip?: WireClip;
   /** 工程（库条目只带 clipHash；无指纹时退回内嵌 clip） */
   project: WireProjectRefs;
   /** 兼容旧存档：模型引用已挂在 project 上，这里只在极旧存档出现 */
@@ -143,14 +146,8 @@ export async function loadWorkspace(): Promise<LoadedWorkspace | null> {
 
   const steps = raw.history ?? [];
 
-  // ① 收集所有待补 hash（历史步 + 当前工程）
-  const hashes = new Set<string>();
-  for (const step of steps) {
-    if (!isRefStep(step)) continue;
-    if (step.snapshot.clipHash) hashes.add(step.snapshot.clipHash);
-    for (const hash of collectRefs(step.snapshot.project)) hashes.add(hash);
-  }
-  if (isRefProject(raw.data)) for (const hash of collectRefs(raw.data)) hashes.add(hash);
+  const hashes = workspaceRefs(raw);
+  retainReferencedBlobs(hashes);
 
   // ② 批量增量补拉正文
   let resolved = new Map<string, Clip>();
@@ -160,7 +157,10 @@ export async function loadWorkspace(): Promise<LoadedWorkspace | null> {
     console.warn("[editVMD] 历史正文补拉失败（部分版本将不可撤销）：", err);
   }
 
-  // ③ 还原当前工程
+  // 当前工程不能带着占位空片段进入编辑器，否则自动保存会覆盖原引用。
+  if (isRefProject(raw.data) && hasMissingBody(raw.data, resolved)) {
+    throw new WorkspaceBodyError("当前工程的片段正文缺失或损坏，已暂停远端自动保存，请检查服务后刷新重试");
+  }
   const project = isRefProject(raw.data)
     ? resolveProjectClips(decodeProjectRefs(raw.data).project, resolved)
     : decodeProject(raw.data as WireProject);
@@ -172,13 +172,17 @@ export async function loadWorkspace(): Promise<LoadedWorkspace | null> {
       .sort((a, b) => a.seq - b.seq)
       .flatMap((h) => {
         if (isRefStep(h)) {
+          // 即使活动片段可读，其他库条目缺失时也不能恢复这一步。
+          if (hasMissingBody(h.snapshot.project, resolved)) return [];
           const stepProject = resolveProjectClips(
             decodeProjectRefs(h.snapshot.project).project,
             resolved,
           );
-          const clip =
-            resolved.get(h.snapshot.clipHash) ??
-            stepProject.library.find((c) => c.id === h.snapshot.activeClipId)?.clip;
+          const clip = h.snapshot.clipHash
+            ? resolved.get(h.snapshot.clipHash)
+            : h.snapshot.inlineClip
+              ? decodeClip(h.snapshot.inlineClip)
+              : stepProject.library.find((c) => c.id === h.snapshot.activeClipId)?.clip;
           if (!clip) return [];
           return [{ clip, project: stepProject, label: h.label }];
         }
@@ -205,6 +209,23 @@ export async function loadWorkspace(): Promise<LoadedWorkspace | null> {
     past: decodeSteps("past"),
     future: decodeSteps("future"),
   };
+}
+
+export class WorkspaceBodyError extends Error {}
+
+function hasMissingBody(project: WireProjectRefs, resolved: Map<string, Clip>): boolean {
+  return project.library.some(entry => !entry.clip && (!entry.clipHash || !resolved.has(entry.clipHash)));
+}
+
+/** GET 和 PUT 都返回完整的历史栈，包含本次增量未发送的步骤。 */
+function workspaceRefs(raw: WireWorkspace): Set<string> {
+  const hashes = new Set(isRefProject(raw.data) ? collectRefs(raw.data) : []);
+  for (const step of raw.history ?? []) {
+    if (!isRefStep(step)) continue;
+    if (step.snapshot.clipHash) hashes.add(step.snapshot.clipHash);
+    for (const hash of collectRefs(step.snapshot.project)) hashes.add(hash);
+  }
+  return hashes;
 }
 
 function collectRefs(project: WireProjectRefs | undefined): string[] {
@@ -273,24 +294,33 @@ async function buildSteps(
       );
       const clipHash = await remember(step.clip);
       if (clipHash) pendingPush.push({ hash: clipHash, clip: step.clip });
+      const activeClipId = step.project.library.find((c) => c.clip === step.clip)?.id ?? null;
       return {
         kind,
         seq,
         label: step.label,
         snapshot: {
-          activeClipId: step.project.library.find((c) => c.clip === step.clip)?.id ?? null,
+          activeClipId,
           clipHash,
-          project: encodeProjectRefs(step.project, (id) => ownHashes.get(id)),
+          ...(!clipHash && activeClipId === null ? { inlineClip: encodeClip(step.clip) } : {}),
+          // ★ 算不出指纹时给空串（而不是 undefined）：encodeProjectRefs 会退回
+          //   内嵌正文，不会拿条目上的旧 clipHash 当引用发出去（无 crypto 降级路径）
+          project: encodeProjectRefs(step.project, (id) => ownHashes.get(id) ?? ""),
         } satisfies WireHistorySnapshotRef,
       };
     }),
   );
 }
 
-/**
- * 覆盖保存工作区（含撤销栈），**只发增量**。
- */
-export async function saveWorkspace(payload: {
+// 串行执行正文上传、历史差分和提交，避免另一轮保存回收尚未提交的正文。
+let pendingWrite = Promise.resolve();
+function enqueueWrite<T>(write: () => Promise<T>): Promise<T> {
+  const result = pendingWrite.then(write);
+  pendingWrite = result.then(() => {}, () => {});
+  return result;
+}
+
+interface WorkspaceInput {
   project: Project;
   activeClipId: string | null;
   currentFrame: number;
@@ -299,7 +329,13 @@ export async function saveWorkspace(payload: {
   timelineMode: "keys" | "arrange";
   past: readonly StepInput[];
   future: readonly StepInput[];
-}): Promise<WireWorkspace> {
+}
+
+export function saveWorkspace(payload: WorkspaceInput): Promise<WireWorkspace> {
+  return enqueueWrite(() => writeWorkspace(payload));
+}
+
+async function writeWorkspace(payload: WorkspaceInput): Promise<WireWorkspace> {
   const project = payload.project;
 
   // ① 工程库条目指纹
@@ -324,8 +360,10 @@ export async function saveWorkspace(payload: {
   // ③ 算增量
   const { steps: delta, replace_from } = diffSteps([...pastSteps, ...futureSteps]);
 
-  const data = encodeProjectRefs(project, (id) => projectHashes.get(id));
+  // ★ 同上：缺指纹的条目给空串 → encodeProjectRefs 内嵌正文（无 crypto 降级）
+  const data = encodeProjectRefs(project, (id) => projectHashes.get(id) ?? "");
 
+  const revision = nextRevision();
   const result = await putJson<WireWorkspace>("/workspace", {
     data,
     active_clip_id: payload.activeClipId,
@@ -333,26 +371,25 @@ export async function saveWorkspace(payload: {
     selection: payload.selection as unknown as Record<string, unknown>,
     camera_selected: payload.cameraSelected,
     timeline_mode: payload.timelineMode,
-    revision: nextRevision(),
+    revision,
     history: delta,
     replace_from,
   });
 
+  retainReferencedBlobs(workspaceRefs(result));
+  if (result.revision !== revision) {
+    throw new Error("远端工作区版本已变化，本次保存未生效，请刷新后重试");
+  }
   commitDelta(delta, replace_from);
   return result;
 }
 
 /** 增量追加历史（不重发工程本体）。没有变化时不发请求。 */
-export async function appendHistory(payload: {
-  project: Project;
-  past: readonly StepInput[];
-  future: readonly StepInput[];
-}): Promise<{ trimmed: unknown[]; count?: number } | null> {
-  const projectHashes = new Map<string, string>();
-  for (const entry of payload.project.library) {
-    const hash = await remember(entry.clip);
-    if (hash) projectHashes.set(entry.id, hash);
-  }
+export function appendHistory(payload: Pick<WorkspaceInput, "project" | "past" | "future">) {
+  return enqueueWrite(() => writeHistory(payload));
+}
+
+async function writeHistory(payload: Pick<WorkspaceInput, "project" | "past" | "future">) {
   const pendingPush: { hash: string; clip: Clip }[] = [];
   const pastSteps = await buildSteps("past", payload.past, pendingPush);
   const futureSteps = await buildSteps("future", payload.future, pendingPush);
@@ -366,6 +403,8 @@ export async function appendHistory(payload: {
     replace_from,
   });
   commitDelta(steps, replace_from);
+  // 独立历史接口不返回工作区。仅保留本次历史仍引用的正文，其余下次可幂等补传。
+  retainReferencedBlobs(new Set(pendingPush.map(item => item.hash)));
   return res;
 }
 
@@ -443,6 +482,10 @@ function diffSteps(steps: WireHistoryStepRef[]): {
 
 /** 清除后端工作区与撤销栈。 */
 export async function clearWorkspace(): Promise<{ ok: boolean }> {
-  resetHistoryDelta();
-  return del("/workspace");
+  return enqueueWrite(async () => {
+    const result = await del<{ ok: boolean }>("/workspace");
+    resetHistoryDelta();
+    resetBlobs();
+    return result;
+  });
 }

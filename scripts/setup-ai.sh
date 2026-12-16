@@ -10,7 +10,7 @@
 #   - 0.2.93 自带 bundled CLI（_bundled/claude = 2.1.167），无需本机 claude；
 #     且该 CLI 尚未引入官方模型白名单。
 #   - 0.2.187+ 的 CLI 会对「疑似官方端点」做模型名校验，
-#     deepseek-* 等非 claude 模型会报 claude-code:unrecognized_model。
+#     自定义模型别名可能触发 claude-code:unrecognized_model。
 #
 # 用法：
 #   bash scripts/setup-ai.sh
@@ -83,7 +83,7 @@ fi
 if [[ ! -f "$ROOT/backend/.env" ]]; then
   info "生成 backend/.env（从 .env.example 复制）"
   cp "$ROOT/backend/.env.example" "$ROOT/backend/.env"
-  info "记得编辑 backend/.env 填入 EDITVMD_AI_API_KEY（DeepSeek 官方 API Key）"
+  info "请在 backend/.env 填入 LiteLLM 的 EDITVMD_AI_BASE_URL、EDITVMD_AI_MODEL 和 EDITVMD_AI_API_KEY"
 fi
 
 info "完成。启动：bash scripts/dev.sh"

@@ -336,9 +336,8 @@ export function fetchVmdBytes(id: string): Promise<Uint8Array> {
 //   PUT    /library/{id}              整份替换该动作（id 不变）
 //   DELETE /library/{id}              删除
 //
-// ★ blob 不需要前端单独上传：每次 PUT / POST 写库文件时，服务端顺手把同一份
-//   字节按 sha256 存进 storage/blobs/（同内容只存一份）。历史快照里只记
-//   `{clipId: sha256}` 引用，撤销时用这里的 fetchBlobBytes 取回旧版本。
+//   POST   /library/blob              按正文 SHA-256 上传工程及历史的 Clip JSON
+//   库文件的 VMD 字节和工程 JSON 分别计算摘要。读取时仍支持旧 VMD 引用。
 
 export type LibraryOrigin = "imported" | "ai" | "mocap";
 
@@ -431,9 +430,8 @@ export function deleteLibrary(id: string): Promise<{ ok: boolean }> {
 /**
  * 把一份历史版本正文按内容指纹存进后端 blob 区（幂等）。
  *
- * ★ 绝大多数版本的正文是 `PUT /library/{id}` 的副产品，不需要单独调；
- *   只有「撤销后会成为库版本、但不经过 PUT」的中间版本才要补一次
- *   （见 `io/blobs.ts` 的 `pushMissing`）。
+ * `io/blobs.ts` 的 `pushMissing` 在提交工作区引用前补齐缺失的 JSON 正文。
+ * 服务端校验解码后的字节摘要，同一份正文只存一次。
  */
 export function putBlob(sha256: string, bytes: Uint8Array | ArrayBuffer): Promise<{
   ok: boolean;

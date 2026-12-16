@@ -45,6 +45,8 @@ BroadcastFn = Callable[[str, dict[str, Any]], Awaitable[None]]
 
 # 工具调用超时（秒）。太短会误杀大生成，太长会让模型一直干等。
 DEFAULT_TIMEOUT = 30.0
+# 版本放在工具名中。旧页面会拒绝未知工具，避免忽略 target 后操作当前片段。
+EDITOR_PREFIX = 'editor_v2/'
 
 
 class ToolBridge:
@@ -90,7 +92,7 @@ class ToolBridge:
                 {
                     "request_id": request_id,
                     "session_id": session_id,
-                    "tool": tool,
+                    "tool": EDITOR_PREFIX + tool,
                     "args": args,
                 },
             )
@@ -100,7 +102,10 @@ class ToolBridge:
             return {"ok": False, "error": f"编辑器通道不可用：{exc}"}
 
         try:
-            return await asyncio.wait_for(fut, timeout=self._timeout)
+            result = await asyncio.wait_for(fut, timeout=self._timeout)
+            if not result['ok'] and EDITOR_PREFIX in result['error']:
+                return {'ok': False, 'error': '编辑器工具协议不匹配，请更新前端并刷新页面'}
+            return result
         except asyncio.TimeoutError:
             self._pending.pop(request_id, None)
             log.warning("[tool.bridge] 超时 %s (session=%s)", tool, session_id)

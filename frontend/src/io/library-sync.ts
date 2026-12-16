@@ -9,8 +9,7 @@
  * ----
  *   · 前端是**唯一编辑者**，所以「库的最新版」永远是前端手里的那份；
  *   · 一旦某条动作的内容变了（内容指纹变），就把它的**整份字节** `PUT /library/{id}`；
- *   · 服务端覆盖库文件 + 顺手把同一份字节按 sha256 写进 `storage/blobs/` ——
- *     于是该版本的历史正文「顺带就有了」，撤销时按 hash 取即可。
+ *   · 服务端保存 VMD 文件。工程和撤销历史由工作区独立上传完整 JSON 正文。
  *   · 内容没变的条目**不发请求**（用指纹比对），所以自动保存不会每次都推全库。
  *
  * ★ 为什么用 PUT 而不是「先 POST 新建、再 PUT 覆盖」
@@ -23,15 +22,17 @@
  *   指纹比对天然幂等：改了又改回原样时不会多推一次。
  *
  * ★ 与 `io/blobs.ts` 的分工
- *   本文件负责「库里的当前版本」落盘（写文件 + 写 blob）；
- *   `blobs.ts` 负责「历史中间版本」的补推与补拉（只碰 blob 区）。
- *   两者最终都落在 `storage/blobs/<sha256>.vmd`，所以 hash 一定对得上。
+ *   本文件负责「库里的当前版本」落盘（写文件 + 顺手写 VMD 字节 blob）；
+ *   `blobs.ts` 负责工程和历史的补推与补拉（clip JSON 正文，只碰 blob 区）。
+ *   两者键空间不同（VMD 指纹 vs JSON 正文摘要），各自按「键 = 正文实算摘要」
+ *   的口径落盘，互不冒充；历史引用恢复时 `blobs.ts` 按格式区分两种正文。
  */
 
 import type { Project } from "../doc/project.ts";
-import { markPushed, remember } from "./blobs.ts";
+import { checkVmdNames, VmdNameError } from "./export-vmd.ts";
 import { deleteLibrary, putLibrary, renameLibrary } from "./assets.ts";
 import { writeVmd } from "./vmd.ts";
+import { clipFingerprint } from "../lib/clip-hash.ts";
 
 /** entryId → 上次成功同步到后端的**内容指纹** */
 const synced = new Map<string, string>();
@@ -39,12 +40,6 @@ const synced = new Map<string, string>();
 /** 清空全部同步状态（清空工作区 / 换工程时调用）。 */
 export function resetLibrarySync(): void {
   synced.clear();
-}
-
-/** 登记「这条动作当前内容已在后端」（恢复存档后调用，避免立刻重推一遍）。 */
-export function markLibrarySynced(entryId: string, hash: string): void {
-  if (!entryId || !hash) return;
-  synced.set(entryId, hash);
 }
 
 type LibraryEntry = Project["library"][number];
@@ -56,18 +51,29 @@ type LibraryEntry = Project["library"][number];
  */
 export async function syncLibraryEntries(entries: Iterable<LibraryEntry>): Promise<number> {
   let changed = 0;
+  const conflicts: string[] = [];
   for (const entry of entries) {
-    const hash = await remember(entry.clip);
+    // 不同原名可能生成相同的 VMD 字节，必须先检查再比对指纹。
+    try {
+      checkVmdNames(entry.clip);
+    } catch (err) {
+      if (!(err instanceof VmdNameError)) throw err;
+      conflicts.push(`「${entry.name}」${err.message}`);
+      continue;
+    }
+    // ★ 库文件比对用**独立的 VMD 指纹**（与 PUT 落盘字节同口径），不用 blobs.remember ——
+    //   后者是 blob 正文（clip JSON）的 sha256，键空间不同，拿来比对永远不相等。
+    const hash = await clipFingerprint(entry.clip);
     // 指纹不可用（非安全上下文）→ 无法判断，保守每次同步（保证不丢内容）
     if (hash && synced.get(entry.id) === hash) continue;
 
     const bytes = writeVmd(entry.clip, { tracks: "all", modelName: "" });
     // PUT 是 UPSERT：id 不存在则新建（见后端 upsert_library）。
-    const asset = await putLibrary(entry.id, { bytes, name: entry.name });
-    if (asset.sha256) markPushed(asset.sha256);
+    await putLibrary(entry.id, { bytes, name: entry.name });
     if (hash) synced.set(entry.id, hash);
     changed += 1;
   }
+  if (conflicts.length) throw new VmdNameError(`以下片段未写入动作库 VMD。${conflicts.join("。")}`);
   return changed;
 }
 

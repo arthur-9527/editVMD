@@ -5,7 +5,7 @@
     - 0.2.187+ 自带/依赖的 CLI 增加了模型名白名单。当 CLI 认为端点是
       「官方 Anthropic」（例如 ANTHROPIC_BASE_URL 为空或指向 api.anthropic.com）时，
       只接受 `claude-*` 与内置 catalog 里的模型名，否则报：
-          [claude-code:unrecognized_model] {"model":"deepseek-pro","query_source":"..."}
+          [claude-code:unrecognized_model] {"model":"proxy-alias","query_source":"..."}
       典型触发点是「生成会话标题」这类内部小请求（SDK 内部的 small/fast 模型）。
     - 0.2.93 自带 bundled CLI（_bundled/claude = 2.1.167），没有这段校验，
       且无需本机再装 claude；SDK 会优先使用 bundled（见 subprocess_cli._find_cli）。
@@ -17,17 +17,8 @@
     setting_sources=["project"]  →  extra_args={"setting-sources": ""}
     effort="medium"              →  （暂不使用，走 CLI 默认）
 
-★ 仅支持 DeepSeek 官方 Anthropic 兼容端点（网关 / 模型写死）：
-
-    ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic
-    ANTHROPIC_MODEL=deepseek-flash
-    ANTHROPIC_SMALL_FAST_MODEL=deepseek-flash
-
-用户只需要在 backend/.env 里填一个 Key：
-
-    EDITVMD_AI_API_KEY=sk-...
-
-`_ensure_env()` 会把它映射成 `ANTHROPIC_AUTH_TOKEN` 交给 CLI 子进程。
+侧边栏和骨骼映射通过 LiteLLM Proxy 的 /v1/messages 接口调用模型。
+网关地址、模型别名与认证信息只传给 CLI 子进程。
 """
 
 from __future__ import annotations
@@ -36,11 +27,6 @@ import logging
 import os
 from pathlib import Path
 from typing import Any
-
-try:  # python-dotenv 是新增依赖；缺失时退化为「只读环境变量」
-    from dotenv import load_dotenv
-except Exception:  # pragma: no cover - 依赖未安装时不应崩
-    load_dotenv = None  # type: ignore[assignment]
 
 from ..config import _REPO_ROOT, settings
 
@@ -52,54 +38,37 @@ except Exception:  # pragma: no cover
     HookMatcher = None  # type: ignore[assignment]
 
 
-_ENV_FILE = _REPO_ROOT / "backend" / ".env"
 _CLAUDE_DIR = _REPO_ROOT / "backend" / ".claude"
 
 _log = logging.getLogger("editvmd.ai.options")
 
-# 已加载过就不重复解析
-_dotenv_loaded = False
+
+def configuration_error() -> str | None:
+    """仅返回缺失的配置项名称，供状态接口和 CLI 启动前校验共用。"""
+    required = {
+        "EDITVMD_AI_BASE_URL": settings.ai_base_url,
+        "EDITVMD_AI_MODEL": settings.ai_model,
+        "EDITVMD_AI_API_KEY": settings.ai_api_key,
+    }
+    missing = [name for name, value in required.items() if not value]
+    if missing:
+        return f"LiteLLM 未配置 {'、'.join(missing)}，请编辑 backend/.env（Docker 使用根目录 .env）"
+    return None
 
 
-def _api_key() -> str:
-    """用户配置的 DeepSeek API Key（**唯一**认证来源：EDITVMD_AI_API_KEY）。"""
-    return settings.ai_api_key.strip()
-
-
-def _ensure_env() -> None:
-    """加载 backend/.env，并把 CLI 子进程要读的 ANTHROPIC_* 固定成 DeepSeek 官方。
-
-    ★ 网关与模型**写死**（见 config.AI_BASE_URL / AI_MODEL）：
-      这里用强制赋值而不是 setdefault，确保 shell / 旧 .env 里遗留的
-      ANTHROPIC_BASE_URL、ANTHROPIC_MODEL 不会把请求带到别处。
-    ★ 认证只认 EDITVMD_AI_API_KEY，并统一成 ANTHROPIC_AUTH_TOKEN
-      （DeepSeek 官方兼容端点用它收 Key）：
-      未配置时把 ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY 清掉，
-      避免 shell / 旧 .env 里遗留的 key 让 CLI 带着打向 DeepSeek 端点。
-    """
-    global _dotenv_loaded
-    if not _dotenv_loaded:
-        if load_dotenv is not None and _ENV_FILE.exists():
-            load_dotenv(_ENV_FILE, override=False)
-        _dotenv_loaded = True
-
-    # 与参考项目一致：把 CLI 的配置目录钉在 backend/.claude，
-    # 避免读入用户的全局 CLAUDE.md / 其他 MCP 配置。
+def cli_env() -> dict[str, str]:
+    """覆盖 CLI 继承的认证和模型设置，避免使用其他服务的密钥。"""
+    if error := configuration_error():
+        raise RuntimeError(error)
     _CLAUDE_DIR.mkdir(parents=True, exist_ok=True)
-    os.environ.setdefault("CLAUDE_CONFIG_DIR", str(_CLAUDE_DIR))
-
-    # ★ 写死网关 / 模型（含 CLI 内部小请求用的 small/fast 模型）
-    os.environ["ANTHROPIC_BASE_URL"] = settings.ai_base_url
-    os.environ["ANTHROPIC_MODEL"] = settings.ai_model
-    os.environ["ANTHROPIC_SMALL_FAST_MODEL"] = settings.ai_model
-
-    # ★ 认证收敛到 ANTHROPIC_AUTH_TOKEN（唯一来源：EDITVMD_AI_API_KEY）
-    key = _api_key()
-    if key:
-        os.environ["ANTHROPIC_AUTH_TOKEN"] = key
-    else:
-        os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
-    os.environ.pop("ANTHROPIC_API_KEY", None)
+    return {
+        "CLAUDE_CONFIG_DIR": os.environ.get("CLAUDE_CONFIG_DIR", str(_CLAUDE_DIR)),
+        "ANTHROPIC_BASE_URL": settings.ai_base_url,
+        "ANTHROPIC_MODEL": settings.ai_model,
+        "ANTHROPIC_SMALL_FAST_MODEL": settings.ai_model,
+        "ANTHROPIC_AUTH_TOKEN": settings.ai_api_key,
+        "ANTHROPIC_API_KEY": "",
+    }
 
 
 def sdk_available() -> bool:
@@ -107,17 +76,11 @@ def sdk_available() -> bool:
     return ClaudeAgentOptions is not None
 
 
-def credentials_present() -> bool:
-    """是否配置了 DeepSeek API Key（EDITVMD_AI_API_KEY）。"""
-    _ensure_env()
-    return bool(_api_key())
-
-
 def build_system_append(workdir: Path | None = None) -> str:
     """系统提示追加段（**纯静态**）。
 
     ★ 关键设计：返回值必须对所有会话**逐字节相同**，否则供应商的前缀缓存
-      （DeepSeek / Anthropic 的 prompt caching）跨会话就完全失效。
+      （prompt caching）跨会话就完全失效。
       所以这里**不再拼接 workdir / 时间 / 会话 id** —— 那些动态状态一律
       走 user message 的 `[编辑器上下文]`（见 session.py::send）。
     ★ workdir 参数仅为兼容旧调用点保留，**刻意不参与拼接**。
@@ -311,11 +274,7 @@ def build_options(
         mcp_servers: 编辑器工具 server（由 session 按会话构造，见 tools/server.py）。
         extra_allowed_tools: 额外放行的工具名（如 `mcp__editvmd__*`）。
         cwd: 本会话专属工作目录（沙箱根）。为空时回落到全局 ai_workdir。
-
-    ★ 模型写死（settings.ai_model = DeepSeek 官方），不接受调用方覆盖，
-      也不读 .env 的 EDITVMD_AI_MODEL。
     """
-    _ensure_env()
 
     if ClaudeAgentOptions is None:  # pragma: no cover
         raise RuntimeError("claude-agent-sdk 未安装")
@@ -325,6 +284,8 @@ def build_options(
         allowed.extend(t for t in extra_allowed_tools if t not in allowed)
 
     kwargs: dict[str, Any] = {
+        "env": cli_env(),
+        "model": settings.ai_model,
         "max_turns": settings.ai_max_turns,
         "permission_mode": settings.ai_permission_mode,
         # ★ 基础工具白名单：刻意不含 Task/Agent，从源头掐掉子 agent
@@ -368,9 +329,6 @@ def build_options(
             pre_hooks.append(make_sandbox_hook(cwd))
         if pre_hooks:
             kwargs["hooks"] = {"PreToolUse": [HookMatcher(matcher=None, hooks=pre_hooks)]}
-
-    # ★ 模型写死（不读 .env、不允许调用方覆盖）：始终是 DeepSeek 官方模型
-    kwargs["model"] = settings.ai_model
 
     if session_id:
         kwargs["session_id"] = session_id

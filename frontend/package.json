@@ -17,7 +17,7 @@
     "test:project": "node --experimental-strip-types --test tests/project-bake.test.mts",
     "test:draft": "node --experimental-strip-types --test tests/draft.test.mts",
     "test:name": "node --experimental-strip-types --test tests/vmd-name.test.mts",
-    "test:ai": "node --experimental-strip-types --test tests/ai-markdown.test.mts"
+    "test:ai": "node --experimental-strip-types --test tests/ai-*.test.mts tests/motion-*.test.mts"
   },
   "dependencies": {
     "class-variance-authority": "^0.7.1",

@@ -112,6 +112,52 @@ function decodeFixedName(bytes: Uint8Array): string {
   return shiftJISDecoder.decode(bytes.subarray(0, end));
 }
 
+/** 名称编码检查结果（P0-07 导出预检用，与 `encodeFixedName` 同口径） */
+export interface NameEncodingReport {
+  /** 原始名 */
+  name: string;
+  /** 目标名称格的字节上限（骨/表情 15、IK 20、模型名 20） */
+  size: number;
+  /** 完整编码（不截断）所需的字节数 */
+  fullBytes: number;
+  /** 超过上限、写出时会被截断 */
+  truncated: boolean;
+  /** 含 Shift-JIS 无法编码、会被替换为 '?' 的字符 */
+  lossy: boolean;
+  /** 实际写出的字节解码回来的名字（截断 + 替换后的结果） */
+  encoded: string;
+}
+
+/**
+ * 预检一个名字写进 VMD 后是什么样：截断？不可编码字符？回读成什么？
+ *
+ * ★ 与 `encodeFixedName` 的写出规则完全一致（含「装不下就停、不写半个字符」），
+ *   导出预检据此在**写盘前**发现静默丢数据的名字，而不是写完后靠回读猜。
+ */
+export function inspectName(name: string, size: number): NameEncodingReport {
+  const table = getEncodeTable();
+  const out: number[] = [];
+  let fullBytes = 0;
+  let lossy = false;
+  let stopped = false;
+  for (const ch of name) {
+    const bytes = table.get(ch);
+    if (!bytes) lossy = true;
+    const next = bytes ?? [0x3f];
+    fullBytes += next.length;
+    // 已决定停写后仍继续统计 fullBytes / lossy（诊断信息要完整）
+    if (stopped) continue;
+    if (out.length + next.length > size) {
+      stopped = true;
+      continue;
+    }
+    out.push(...next);
+  }
+  const buf = new Uint8Array(size);
+  buf.set(out);
+  return { name, size, fullBytes, truncated: fullBytes > size, lossy, encoded: decodeFixedName(buf) };
+}
+
 // ---------------------------------------------------------------- 插值编解码
 
 /**

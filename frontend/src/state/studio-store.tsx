@@ -949,6 +949,11 @@ export function useStudioSelector<T>(selector: (state: StudioState) => T): T {
   return useSyncExternalStore(store.subscribe, getSnapshot, getSnapshot);
 }
 
+/** 事件处理器可同步读取最新文档，无需等待 React 渲染或 effect。 */
+export function useStudioSnapshotReader(): () => StudioState {
+  return useStudioStore().getState;
+}
+
 /** 稳定动作包 —— 永不触发重渲染 */
 export function useStudioActions(): StudioActions {
   return useStudioStore().actions;

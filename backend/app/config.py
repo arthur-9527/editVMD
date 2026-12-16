@@ -14,19 +14,13 @@ import logging
 import shutil
 from pathlib import Path
 
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _log = logging.getLogger("editvmd.config")
 
 # backend/app/config.py -> backend/app -> backend -> <repo>
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-
-# ★ AI 网关与模型写死：本项目仅支持 DeepSeek 官方 Anthropic 兼容端点。
-#   刻意不通过环境变量暴露，避免用户配错；用户只需要填 EDITVMD_AI_API_KEY。
-#   （由 ai/options.py::_ensure_env 强制写入 CLI 子进程的环境变量）
-AI_BASE_URL = "https://api.deepseek.com/anthropic"
-AI_MODEL = "deepseek-flash"
 
 
 class Settings(BaseSettings):
@@ -60,13 +54,11 @@ class Settings(BaseSettings):
 
     # ------------------------------------------------------------ AI 侧边栏
     # 内核：claude-agent-sdk（底层调用本机 claude CLI）。
-    # ★ 仅支持 DeepSeek 官方 Anthropic 兼容端点：网关与模型写死（见模块常量），
-    #   用户只需在 .env 里填 EDITVMD_AI_API_KEY（DeepSeek API Key）。
-    #   前端不提供模型选择。
+    # 侧边栏与骨骼映射共用 LiteLLM Proxy 的 Anthropic Messages 接口。
     ai_enabled: bool = True
-    # 唯一的 AI 认证配置项：DeepSeek 官方 API Key（sk- 开头）。
-    # 会在 ai/options.py::_ensure_env 里映射成 ANTHROPIC_AUTH_TOKEN 交给 CLI。
-    ai_api_key: str = ""
+    ai_base_url: str = ""
+    ai_model: str = ""
+    ai_api_key: str = Field(default="", repr=False)
     ai_max_turns: int = 20
     # 不做审批回调：bypassPermissions 直接放行
     ai_permission_mode: str = "bypassPermissions"
@@ -233,15 +225,15 @@ class Settings(BaseSettings):
         """
         return self.storage_root / "blobs"
 
-    @property
-    def ai_base_url(self) -> str:
-        """DeepSeek 官方 Anthropic 兼容端点（写死，不读环境变量）。"""
-        return AI_BASE_URL
+    @field_validator("ai_base_url")
+    @classmethod
+    def normalize_ai_base_url(cls, value: str) -> str:
+        return value.strip().rstrip("/")
 
-    @property
-    def ai_model(self) -> str:
-        """固定模型名（写死，不读 EDITVMD_AI_MODEL）。"""
-        return AI_MODEL
+    @field_validator("ai_model", "ai_api_key")
+    @classmethod
+    def strip_ai_value(cls, value: str) -> str:
+        return value.strip()
 
     @property
     def ai_allowed_tools_list(self) -> list[str]:

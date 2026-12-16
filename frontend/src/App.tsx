@@ -55,20 +55,17 @@ import {
   moveBoneKeys,
   moveMorphKeys,
   poseAtFrame,
-  sampleBoneTrack,
   setBoneInterp,
   setBoneInterpAll,
   sliceClipWithBounds,
 } from "./doc/clip-ops.ts";
-import { linearInterpolation } from "./doc/types.ts";
 import {
   interpKeyForChannel,
-  sampleMorphWeight as sampleMorphTrackValue,
   type BoneHierarchyEntry,
 } from "./lib/animation.ts";
 import type { MorphMeta } from "./lib/morph-meta.ts";
 import { boneActivity, pickMainBones, pickOverlayBones } from "./lib/bone-overlay.ts";
-import { clipRetainedForModel, loadDraft, saveDraft } from "./lib/draft.ts";
+import { loadDraft, saveDraft } from "./lib/draft.ts";
 import {
   fetchModelAsFiles,
   fetchVmdBytes,
@@ -82,18 +79,19 @@ import {
   uploadVmd,
 } from "./io/assets.ts";
 import { clipFingerprint } from "./lib/clip-hash.ts";
+import { legacyCapture } from './doc/motion-source.ts';
 import { oneShotEndFrame } from "./lib/video-playback.ts";
 import { bytesToBase64 } from "./io/api.ts";
-import { loadWorkspace, saveWorkspace, seedRevision } from "./io/workspace.ts";
+import { loadWorkspace, saveWorkspace, seedRevision, WorkspaceBodyError, type LoadedWorkspace } from "./io/workspace.ts";
 import {
-  markLibrarySynced,
   removeLibraryFromBackend,
   renameLibraryInBackend,
   resetLibrarySync,
   syncProjectLibrary,
 } from "./io/library-sync.ts";
 
-import { remember as rememberClipBlob } from "./io/blobs.ts";
+import { exportVmd, VmdNameError, withConfirmedAliases } from "./io/export-vmd.ts";
+import { bakeComposition, compositionEnd, exportMotion, type MotionTarget } from "./doc/motion-target.ts";
 
 
 import { AssetPicker } from "./ui/left/AssetPicker.tsx";
@@ -137,7 +135,6 @@ import type { DopeRow } from "./ui/timeline/dope-draw.ts";
 import { ArrangeView } from "./ui/timeline/ArrangeView.tsx";
 import { ClipLibrary } from "./ui/left/ClipLibrary.tsx";
 import type { PoseDraft } from "./ui/right/PropsTab.tsx";
-import { blendAt, clipKeyOf } from "./doc/blend.ts";
 import {
   addPlacement,
   addTrack,
@@ -153,7 +150,6 @@ import {
   outOf,
   placementEnd,
   placementsUsing,
-  projectContentEnd,
   removePlacements,
   removeTrack,
   setTrackLocked,
@@ -216,7 +212,7 @@ function StudioShell() {
    *   播放时钟、播放按钮可用性、播放头钳制都用它。
    *   长度 = 编排内容的最大帧号；空编排就是 0帧（不做任何兜底）。
    */
-  const arrangementEnd = useMemo(() => projectContentEnd(project), [project]);
+  const arrangementEnd = useMemo(() => Math.max(0, compositionEnd(project, false) - 1), [project]);
   /** 编排区是否为空（没有任何块） */
   const arrangementEmpty = useMemo(
     () => project.tracks.every((t) => t.placements.length === 0) && project.camera.length === 0,
@@ -421,6 +417,8 @@ function StudioShell() {
    *   刷新页面后会把同一视频的动作重复导入一遍。
    */
   const importedVideoRef = useRef<Set<string>>(new Set());
+  const captureState = useRef({library: project.library, videos});
+  captureState.current = {library: project.library, videos};
   /** 视频 id → 动作库条目 id（当前会话的快速索引；可从 library.sourceVideoId 重建） */
   const videoLibraryRef = useRef<Map<string, string>>(new Map());
 
@@ -497,14 +495,8 @@ function StudioShell() {
     Object.keys(clip.boneTracks).length === 0 &&
     Object.keys(clip.morphTracks).length === 0 &&
     clip.camera.length === 0;
-  /**
-   * 关键帧视图的**内容末帧** = 当前片段里所有轨道（骨骼 / 表情 / 相机）
-   * 上的**最大帧号**；一个关键帧都没有就是 0。
-   *
-   * ★ 用 `maxFrameOf` 而不是 `clip.frameCount`：后者只增不减（删掉末尾的键也不会缩短），
-   *   与「长度 = 最大帧号」的语义不符。用实测最大帧号能保证两者一致。
-   */
-  const totalFrames = useMemo(() => maxFrameOf(clip), [clip]);
+  // 声明末帧可以晚于最后一个键，末尾保持段也需要参与播放。
+  const totalFrames = useMemo(() => Math.max(clip.frameCount, maxFrameOf(clip)), [clip]);
   /**
    * 播放/时间轴的**真实可播**总长（0 = 没有内容，不允许播放）。
    *
@@ -590,9 +582,9 @@ function StudioShell() {
             setPlaying(false);
             return;
           }
-        } else if (acc >= total) {
-          // 到末尾循环回 0（MMD 动作默认循环）
-          acc = acc % total;
+        } else if (acc >= total + 1) {
+          // total 是可播放的最后一帧。
+          acc = acc % (total + 1);
         }
 
         currentFrameRef.current = acc;
@@ -613,7 +605,7 @@ function StudioShell() {
   }, [playing, timelineTotal, playRange, getEngineModel, currentFrameRef, setDisplayFrame, setPlaying]);
 
   // ---------------------------------------------------------------- 编辑 → 引擎热更新
-  const hasClip = clip.frameCount > 0 || Object.keys(clip.boneTracks).length > 0;
+  const hasClip = clip.frameCount > 0 || maxFrameOf(clip) >= 0 && activeClipId != null;
   const syncedClipRef = useRef<Clip | null>(null);
 
   useEffect(() => {
@@ -624,7 +616,7 @@ function StudioShell() {
     if (syncedClipRef.current === clip) return;
     syncedClipRef.current = clip;
     engineHandleRef.current?.syncClip(clip, currentFrameRef.current);
-  }, [clip, hasClip, currentFrameRef, timelineMode]);
+  }, [clip, hasClip, currentFrameRef, timelineMode, modelSkeleton]);
 
   // ---------------------------------------------------------------- 上传 / 导入模型
   /**
@@ -969,7 +961,6 @@ function StudioShell() {
       }
       // 名字与前缀里不能留 .vmd
       const name = (entry.name || "动作").replace(/\.vmd$/i, "");
-      const buffer = writeVmd(entry.clip, { tracks: "all", modelName: model?.name });
       const counts = {
         frame_count: entry.clip.frameCount,
         bone_count: Object.keys(entry.clip.boneTracks).length,
@@ -977,6 +968,11 @@ function StudioShell() {
       };
       setBusy(true);
       try {
+        const buffer = withConfirmedAliases(
+          aliases => exportVmd(entry.clip, aliases, model?.name).buffer,
+          askVmdAlias,
+        );
+        if (!buffer) return;
         // ★ 两把尺子分别记录（口径分离，见 isLibraryClipUnsaved 的注释）：
         //   savedHash   = 这次写盘内容的 **L2 内容指纹**（当前 clip 重编码后的哈希）；
         //   savedL3Hash = 硬盘上那份**文件字节**的 sha256（服务端返回）。
@@ -1009,7 +1005,7 @@ function StudioShell() {
         // ★ 索引表跟着更新（后续「未存盘」判定要读它）
         void refreshVmdIndex();
       } catch (err) {
-        setSystemAvailable(false);
+        if (!(err instanceof VmdNameError)) setSystemAvailable(false);
         setStatus("error", `存盘失败：${err instanceof Error ? err.message : String(err)}`);
       } finally {
         setBusy(false);
@@ -1077,20 +1073,42 @@ function StudioShell() {
     [handleUploadVmd],
   );
 
+  const [selectedPlacements, setSelectedPlacements] = useState<PlacementId[]>([]);
+  const [motionPanelOpen, setMotionPanelOpen] = useState(false);
   // ---------------------------------------------------------------- 导出 VMD
   const handleExport = useCallback(
     (tracks: VmdTrackSelection) => {
       try {
-        const buffer = writeVmd(clip, { tracks, modelName: model?.name });
+        let target: MotionTarget | undefined;
+        if (timelineMode === "arrange" || !arrangementEmpty || project.library.length > 1) {
+          const options: {label:string;target:MotionTarget}[] = [];
+          if (!arrangementEmpty) options.push({label:"完整编排",target:{kind:"composition"}});
+          for (const track of project.tracks) for (const p of track.placements) {
+            if (selectedPlacements.includes(p.id)) options.push({label:`选中块 ${track.name} @${p.start}`,target:{kind:"placement",id:p.id}});
+          }
+          for (const c of project.library) options.push({label:`源片段 ${c.name}${c.id===activeClipId?"（当前）":""}`,target:{kind:"clip",id:c.id}});
+          const preferred = timelineMode === "arrange" ? 0 : options.findIndex(o=>o.target.id===activeClipId);
+          const input = window.prompt("选择导出目标编号\n"+options.map((o,i)=>`${i+1}  ${o.label}`).join("\n"),String(Math.max(0,preferred)+1));
+          if (input===null) return;
+          target = options[Number(input)-1]?.target;
+          if (!target) throw Error("无效的导出编号");
+        }
+        let title = clipName;
+        const buffer = withConfirmedAliases(aliases => {
+          const result = exportMotion({ project, activeClipId, clip }, target, tracks, aliases, model?.name);
+          title = result.name;
+          return result.buffer;
+        }, askVmdAlias);
+        if (!buffer) return;
         const suffix = tracks === "all" ? "" : tracks === "motion" ? "-motion" : "-morph";
-        const base = (clipName || "motion").replace(/\.vmd$/i, "");
+        const base = (title || "motion").replace(/\.vmd$/i, "");
         downloadBlob(new Blob([buffer], { type: "application/octet-stream" }), `${base}${suffix}.vmd`);
         setStatus("ready", `已导出 ${base}${suffix}.vmd`);
       } catch (err) {
         setStatus("error", err instanceof Error ? err.message : String(err));
       }
     },
-    [clip, clipName, model, setStatus],
+    [project, activeClipId, clip, clipName, model, setStatus, selectedPlacements, timelineMode, arrangementEmpty],
   );
 
   const handleExportCamera = useCallback(() => {
@@ -1115,7 +1133,6 @@ function StudioShell() {
    *   而它被三处 handler 共用。React 的 useState 不能提升，只能把声明提前 ——
    *   否则 `setSelectedPlacements` 会在声明前被引用（TDZ 报错）。
    */
-  const [selectedPlacements, setSelectedPlacements] = useState<PlacementId[]>([]);
   /** 选中的轨道（与块选择互斥）—— 供「删除」在无选中块时删轨 */
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
 
@@ -1389,7 +1406,7 @@ function StudioShell() {
       }
       if (mod && !e.shiftKey && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        if (hasClip) handleExport("all");
+        if (hasClip || project.library.length) handleExport("all");
         return;
       }
       // ⌘⇧S：把编排区的块提进动作库（与「下载到本地」区分开）
@@ -1493,29 +1510,25 @@ function StudioShell() {
    */
   const frameClipboardRef = useRef<FrameClipboard | null>(null);
 
-  /** 引擎在编排模式下的混合求解 + 施加 */
-  const applyBlendAtFrame = useCallback(
-    (frame: number) => {
-      const handle = engineHandleRef.current;
-      if (!handle) return;
-      // 先确保每份库片段都已注册（幂等：没变时只做一次引用比较）
-      for (const entry of project.library) {
-        handle.syncLibraryClip(clipKeyOf(entry.id), entry.clip);
+  // 单片段通路会按帧应用 IK 和显示轨。只在工程变化时重建动画。
+  const arrangedRef = useRef<{clip: Clip; handle: EngineHostHandle; skeleton: typeof modelSkeleton} | null>(null);
+  const applyBlendAtFrame = useCallback((frame: number) => {
+    const handle = engineHandleRef.current;
+    if (!handle) return;
+    try {
+      const dense = bakeComposition(project);
+      if (arrangedRef.current?.clip !== dense || arrangedRef.current.handle !== handle || arrangedRef.current.skeleton !== modelSkeleton) {
+        handle.attachClip(dense);
+        arrangedRef.current = {clip:dense,handle,skeleton:modelSkeleton};
       }
-      const slices = blendAt(project, Math.round(frame));
-      handle.setBlend(slices.map((s) => ({ clipKey: s.clipKey, time: s.time, weight: s.weight })));
-    },
-    [project],
-  );
+      getEngineModel()?.seek(frameToSeconds(Math.round(frame)));
+    } catch (err) {
+      handle.detachClip();
+      arrangedRef.current = null;
+      setStatus("error",String(err));
+    }
+  }, [project, getEngineModel, setStatus, modelSkeleton]);
 
-  /**
-   * 编排预览：**引擎原生加权混合**（`setBlendPose`），不再把多段烘焙压平。
-   *
-   * 这样两段动作重叠时是加权平均姿态（旋转加权和 + 位移 lerp），
-   * 而不是逐帧硬切 —— 从根上消除「千手观音」。
-   *
-   * 触发时机：进入编排视图、工程变化、以及每次播放头移动。
-   */
   /**
    * 编排视图曾经有内容、现在空了 → 需要「一次性收尾」。
    *
@@ -1531,6 +1544,7 @@ function StudioShell() {
     const justEntered = prevTimelineModeRef.current !== timelineMode;
     prevTimelineModeRef.current = timelineMode;
     if (timelineMode !== "arrange") return;
+    if (justEntered || arrangementEmpty) arrangedRef.current = null;
     if (project.library.length === 0 || arrangementEmpty) {
       // 库为空 / 编排没有任何块：退出混合。
       // ★ 只 clearBlend 不够 —— 引擎的 update() 会落到「当前 clip」分支，
@@ -1557,85 +1571,15 @@ function StudioShell() {
   useEffect(() => {
     if (timelineMode !== "keys") return;
     engineHandleRef.current?.clearBlend();
-    if (!hasClip) return;
+    arrangedRef.current = null;
+    if (!hasClip) {
+      engineHandleRef.current?.detachClip();
+      return;
+    }
     engineHandleRef.current?.syncClip(clip, currentFrameRef.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [timelineMode]);
 
-  /** 导出当前编排：按 30fps 稠密采样混合结果，压平成单份 VMD */
-  const handleExportArrangement = useCallback(() => {
-    try {
-      const end = Math.max(arrangementEnd, 1);
-      // 逐帧跑 blendAt → 采样每份活跃 clip 的骨骼/表情，累加权重写进一份新 clip
-      let dense: Clip = { ...emptyClipRef(), frameCount: end };
-      const boneAcc: Record<string, Map<number, { rot: Quat4; tra: Vec3Like }>> = {};
-      const morphAcc: Record<string, Map<number, number>> = {};
-      for (let f = 0; f <= end; f++) {
-        const slices = blendAt(project, f);
-        for (const s of slices) {
-          const lib = project.library.find((e) => clipKeyOf(e.id) === s.clipKey);
-          if (!lib) continue;
-          const local = Math.round(s.time * FPS);
-          for (const [bone, track] of Object.entries(lib.clip.boneTracks)) {
-            const k = sampleBoneTrack(track, local);
-            if (!k) continue;
-            const m = boneAcc[bone] ?? (boneAcc[bone] = new Map());
-            const prev = m.get(f);
-            // 简易加权和（位移 lerp / 旋转按权重混合后归一化在写盘时处理）
-            if (!prev) m.set(f, { rot: k.rotation, tra: k.translation });
-            else {
-              m.set(f, {
-                rot: {
-                  x: prev.rot.x + (k.rotation.x - prev.rot.x) * s.weight,
-                  y: prev.rot.y + (k.rotation.y - prev.rot.y) * s.weight,
-                  z: prev.rot.z + (k.rotation.z - prev.rot.z) * s.weight,
-                  w: prev.rot.w + (k.rotation.w - prev.rot.w) * s.weight,
-                },
-                tra: {
-                  x: prev.tra.x + (k.translation.x - prev.tra.x) * s.weight,
-                  y: prev.tra.y + (k.translation.y - prev.tra.y) * s.weight,
-                  z: prev.tra.z + (k.translation.z - prev.tra.z) * s.weight,
-                },
-              });
-            }
-          }
-          for (const [morph, track] of Object.entries(lib.clip.morphTracks)) {
-            const w = sampleMorphTrackValue(track, local);
-            const m = morphAcc[morph] ?? (morphAcc[morph] = new Map());
-            m.set(f, Math.min(1, (m.get(f) ?? 0) + w * s.weight));
-          }
-        }
-      }
-      const boneTracks: Clip["boneTracks"] = {};
-      for (const [bone, byFrame] of Object.entries(boneAcc)) {
-        boneTracks[bone] = [...byFrame.entries()]
-          .sort((a, b) => a[0] - b[0])
-          .map(([frame, v]) => ({
-            boneName: bone,
-            frame,
-            rotation: v.rot,
-            translation: v.tra,
-            interpolation: linearInterpolation(),
-          }));
-      }
-      const morphTracks: Clip["morphTracks"] = {};
-      for (const [morph, byFrame] of Object.entries(morphAcc)) {
-        morphTracks[morph] = [...byFrame.entries()]
-          .sort((a, b) => a[0] - b[0])
-          .map(([frame, weight]) => ({ morphName: morph, frame, weight }));
-      }
-      dense = { ...dense, boneTracks, morphTracks };
-      const buffer = writeVmd(dense, { tracks: "all", modelName: model?.name });
-      const base = (project.name || clipName || "arrange").replace(/\.vmd$/i, "");
-      downloadBlob(new Blob([buffer], { type: "application/octet-stream" }), `${base}-编排.vmd`);
-      setStatus("ready", `已导出编排：${end + 1} 帧（${Object.keys(boneTracks).length} 骨骼 / ${Object.keys(morphTracks).length} 表情）`);
-    } catch (err) {
-      setStatus("error", err instanceof Error ? err.message : String(err));
-    }
-  }, [project, arrangementEnd, model, clipName, setStatus]);
-
-  // 时间轴工具栏的「导出编排」按钮已移除；函数保留，后续从菜单栏接入时直接复用。
-  void handleExportArrangement;
 
   /** 编排操作统一入口：都走 commitProject（可撤销） */
   const applyProject = useCallback(
@@ -2164,20 +2108,6 @@ function StudioShell() {
         continue;
       }
 
-      // ★ 升级回填：旧版本导入的视频动作没有 sourceVideoId。
-      //   名字**唯一**命中一条非派生动作时认作它的来源，避免重复导入一份。
-      //   有歧义（同名不止一条）就不猜，走正常导入。
-      if (v.name) {
-        const candidates = project.library.filter(
-          (c) => c.origin !== "derived" && !c.sourceVideoId && c.name === v.name,
-        );
-        if (candidates.length === 1) {
-          setLibraryClipSource(candidates[0].id, v.id);
-          videoLibraryRef.current.set(v.id, candidates[0].id);
-          continue;
-        }
-      }
-
       if (importedVideoRef.current.has(v.id)) continue;
       importedVideoRef.current.add(v.id);
       void (async () => {
@@ -2185,9 +2115,22 @@ function StudioShell() {
           const res = await fetch(videoVmdUrl(v.id));
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const buffer = await res.arrayBuffer();
+          const {library, videos: latest} = captureState.current;
+          if (!importedVideoRef.current.has(v.id) || !latest.some(item => item.id === v.id && item.status === 'ready') ||
+              library.some(entry => entry.sourceVideoId === v.id)) {
+            importedVideoRef.current.delete(v.id);
+            return;
+          }
           const parsed = parseVmd(buffer);
           const name = v.name?.trim() || "视频动作";
-          const clipId = importLibraryClip(name, parsed.clip, undefined, { videoId: v.id });
+          const legacy = latest.filter(item => item.name === v.name).length === 1 && v.name
+            ? legacyCapture(library, name, parsed.clip) : undefined;
+          if (legacy) {
+            setLibraryClipSource(legacy.id, v.id);
+            videoLibraryRef.current.set(v.id, legacy.id);
+            return;
+          }
+          const clipId = importLibraryClip(name, {...parsed.clip, videoSource:{kind:'capture', id:v.id}}, undefined, { videoId: v.id });
           videoLibraryRef.current.set(v.id, clipId);
           setStatus("ready", `已加入动作库：${name}（${parsed.clip.frameCount} 帧，未存盘）`);
         } catch (err) {
@@ -2438,13 +2381,15 @@ function StudioShell() {
     return () => window.clearTimeout(timer);
   }, [bootPhase, setStatus]);
 
-  const restoredRef = useRef(false);
+  const restoreStartedRef = useRef(false);
+  const [saveMode, setSaveMode] = useState<"pending" | "local" | "normal">("pending");
   useEffect(() => {
-    if (restoredRef.current) return;
+    if (restoreStartedRef.current) return;
     if (!engineReady) return; // 等引擎就绪再开始恢复，保证 attachClip 有 Model 可挂
-    restoredRef.current = true;
+    restoreStartedRef.current = true;
     void (async () => {
       const handle = engineHandleRef.current;
+      let bodyError: WorkspaceBodyError | undefined;
 
       setBootPhase("restore");
 
@@ -2470,7 +2415,8 @@ function StudioShell() {
           handle?.attachClip(active.clip);
           handle?.attachCamera(project.camera);
         }
-        setCurrentFrame(Math.max(0, Math.min(frame, active?.clip.frameCount ?? 0)));
+        const lastFrame = mode === 'arrange' ? compositionEnd(project, false) - 1 : active?.clip.frameCount ?? 0;
+        setCurrentFrame(Math.max(0, Math.min(frame, lastFrame)));
         setSelectedFrames(new Set());
         setSelection(sel);
         // ★ 存档里记着「离开时在关键帧页还是编排页」，必须读回来：
@@ -2554,6 +2500,7 @@ function StudioShell() {
           sel: Selection;
           source: string;
           mode: "keys" | "arrange";
+          history?: Pick<LoadedWorkspace, "past" | "future">;
         } | null
       > => {
         // ① 后端工作区（权威）
@@ -2566,13 +2513,10 @@ function StudioShell() {
             //   不回灌的话，刷新后的保存全部「看起来成功、实际被丢弃」，
             //   用户的改动会在下一次刷新时凭空消失。
             seedRevision(ws.revision);
-            // ★ 撤销 / 重做栈也一起回来：断点继续不只是「回到画面」，还要能继续撤销
-            restoreHistory(ws.past, ws.future);
+            const project = await backfillDiskLinks(normalizeLibraryNames(ws.project));
             return {
-              // ★ 旧存档可能带着「未命名」的库条目名（历史 bug 留下的脏数据），
-              //   这里自愈一次，刷新即修好，不必让用户手动重命名。
-              // ★ 再回填「动作 ⇄ 硬盘文件」的关联（老存档没有这个字段）。
-              project: await backfillDiskLinks(normalizeLibraryNames(ws.project)),
+              project,
+              history: { past: ws.past, future: ws.future },
               activeId: ws.activeClipId,
               frame: ws.currentFrame,
               sel: ws.selection,
@@ -2580,7 +2524,8 @@ function StudioShell() {
               source: `已从系统恢复（${new Date(ws.updatedAt).toLocaleString()}）`,
             };
           }
-        } catch {
+        } catch (err) {
+          if (err instanceof WorkspaceBodyError) bodyError = err;
           // 后端不可用：标记并退回本地草稿
           setSystemAvailable(false);
           systemAvailableRef.current = false;
@@ -2589,19 +2534,9 @@ function StudioShell() {
         // ② 本地 IndexedDB 草稿（兜底）
         const draft = await loadDraft();
         if (!draft) return null;
-        // 换过模型时宽松过滤掉不存在的骨名
-        const boneNames = new Set(handle?.getBoneNames() ?? []);
-        const morphNames = new Set(handle?.getMorphNames() ?? []);
+        // 当前模型可能与草稿使用的模型不同。保留原始轨道供换回模型后继续编辑。
         return {
-          project: await backfillDiskLinks(
-            normalizeLibraryNames({
-              ...draft.project,
-              library: draft.project.library.map((entry) => ({
-                ...entry,
-                clip: clipRetainedForModel(entry.clip, boneNames, morphNames),
-              })),
-            }),
-          ),
+          project: await backfillDiskLinks(normalizeLibraryNames(draft.project)),
           activeId: draft.activeClipId,
           frame: draft.currentFrame,
           sel: draft.selection as Selection,
@@ -2611,19 +2546,17 @@ function StudioShell() {
       };
 
       const ws = await pickWorkspace();
-      if (ws) applyWorkspace(ws.project, ws.activeId, ws.frame, ws.sel, ws.source, ws.mode);
-      // ★ 恢复后立刻登记「后端已是最新」，否则自动保存会把整库再推一遍。
-      //   指纹按 clip 内容算（与 PUT 落盘口径一致），推送差集因此为空。
       if (ws) {
+        applyWorkspace(ws.project, ws.activeId, ws.frame, ws.sel, ws.source, ws.mode);
+        // restoreProject 会重置两栈。只有成功加载的远端工程才有配套历史。
         resetLibrarySync();
-        for (const entry of ws.project.library) {
-          void rememberClipBlob(entry.clip).then((hash) => {
-            if (hash) markLibrarySynced(entry.id, hash);
-          });
+        if (ws.history) {
+          restoreHistory(ws.history.past, ws.history.future);
+          syncedLibraryProjectRef.current = ws.project;
         }
       }
-
-
+      // 先装载完整快照，再放行保存。恢复期间的空工程不能覆盖本地草稿。
+      setSaveMode(bodyError ? "local" : "normal");
 
       // ---------------------------------------------------------------- 自动重载模型
       //
@@ -2656,7 +2589,11 @@ function StudioShell() {
       }
 
       setBootPhase("ready");
-    })();
+      if (bodyError) setStatus("error", bodyError.message);
+    })().catch((err) => {
+      setBootPhase("ready");
+      setStatus("error", `恢复失败，自动保存已暂停。${err instanceof Error ? err.message : String(err)}`);
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engineReady]);
 
@@ -2672,7 +2609,7 @@ function StudioShell() {
    */
   const saveTimerRef = useRef<number | null>(null);
   useEffect(() => {
-    if (!restoredRef.current) return;
+    if (saveMode === "pending") return;
     // ★ 刻意**不**跳过空工程：用户「清空编排」后的空状态也必须落库，
     //   否则刷新后旧内容会回来。保存空工程本身无害（只是一个空 library + 一条空轨）。
     if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
@@ -2686,6 +2623,7 @@ function StudioShell() {
         },
       );
       // ② 后端工作区 + 撤销栈
+      if (saveMode === "local") return;
       void saveWorkspace({
         project,
         activeClipId,
@@ -2704,7 +2642,7 @@ function StudioShell() {
     };
     // 刻意不依赖 currentFrame：播放时它每帧都变，会把防抖计时器一直重置
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [project, activeClipId, selection, cameraSelected, timelineMode, pastSteps, futureSteps]);
+  }, [saveMode, project, activeClipId, selection, cameraSelected, timelineMode, pastSteps, futureSteps]);
 
   /**
    * 动作库（L2）写回后端。
@@ -2716,16 +2654,18 @@ function StudioShell() {
    */
   const syncedLibraryProjectRef = useRef<Project | null>(null);
   useEffect(() => {
-    if (!restoredRef.current) return;
+    if (saveMode !== "normal") return;
     const prev = syncedLibraryProjectRef.current;
     syncedLibraryProjectRef.current = project;
     void syncProjectLibrary(project, prev)
       .then((n) => {
         if (n > 0) setSystemAvailable(true);
       })
-      .catch(() => setSystemAvailable(false));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [project]);
+      .catch((err) => {
+        if (err instanceof VmdNameError) setStatus("error", err.message);
+        else setSystemAvailable(false);
+      });
+  }, [saveMode, project, setStatus]);
 
 
   // ---------------------------------------------------------------- 派生
@@ -2952,11 +2892,21 @@ function StudioShell() {
   return (
     <div className="flex h-full min-h-0 flex-col bg-ground text-fg">
       {/* AI 工具桥：监听 tool:call 并执行（读写 studio / engine），工具结果按会话回传 */}
-      <ToolBridge getEngine={() => engineHandleRef.current} />
+      <ToolBridge
+        getEngine={() => engineHandleRef.current}
+        placementIds={timelineMode === 'arrange' ? selectedPlacements : undefined}
+        panelOpen={motionPanelOpen}
+        setPanelOpen={setMotionPanelOpen}
+      />
       <WindowChrome
         title="editVMD"
         subtitle={clipName ? `${clipName}${model ? ` — ${model.name}` : ""}` : "未命名.vmd"}
         actions={
+          <div className="flex items-center gap-2">
+          <Button size="xs" variant={motionPanelOpen ? 'primary' : 'secondary'}
+            onClick={() => setMotionPanelOpen(open => !open)} title="精修当前片段或选中的编排块">
+            动作精修
+          </Button>
           <Button
             size="xs"
             variant={aiOpen ? "primary" : "secondary"}
@@ -2965,6 +2915,7 @@ function StudioShell() {
           >
             ✦ AI
           </Button>
+          </div>
         }
       />
 
@@ -3041,7 +2992,7 @@ function StudioShell() {
           onReset={handleReset}
           busy={busy}
           hasModel={!!model}
-          hasClip={hasClip}
+          hasClip={hasClip || project.library.length > 0}
           cameraCount={clip.camera.length}
           canUndo={canUndo}
           canRedo={canRedo}
@@ -3474,6 +3425,10 @@ function emptyClipRef(): Clip {
     selfShadow: [],
     frameCount: 0,
   };
+}
+
+function askVmdAlias(reason: string, name: string): string | null {
+  return window.prompt(`${reason}\n\n请为「${name}」输入目标模型使用的名称。仅用于本次 VMD，工程保留原名。取消将停止写入。`);
 }
 
 function downloadBlob(blob: Blob, fileName: string) {
