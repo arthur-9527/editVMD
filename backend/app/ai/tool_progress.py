@@ -59,31 +59,39 @@ def tool_label(name: str, args: Any) -> str:
 
 
 class ToolProgress:
-    """同一轮并行调用共用一行，优先展示生成、编辑和导出。"""
+    """每轮独立计时。保留并行调用和最近回执，SDK 调用 ID 仅在本地匹配。"""
 
     def __init__(self) -> None:
-        self._active: dict[str, tuple[bool, str]] = {}
-        self._label = ""
+        self._active: dict[str, dict[str, Any]] = {}
+        self._finished: list[dict[str, Any]] = []
+        self._sequence = 0
+        self._dirty = False
         self._since = time.monotonic()
 
     def start(self, call_id: str, name: str, args: Any) -> None:
-        name = name.removeprefix("mcp__editvmd__")
-        priority = name in ("preview_motion", "export_vmd") or name.startswith("generate_")
-        self._active[call_id] = (priority, tool_label(name, args))
+        if call_id in self._active:
+            return
+        self._sequence += 1
+        label = tool_label(name, args).removeprefix("正在").removesuffix("…")
+        if name.removeprefix("mcp__editvmd__") == "preview_motion":
+            label += "（预览）"
+        self._active[call_id] = {"id": self._sequence, "label": label, "state": "running"}
+        self._dirty = True
 
-    def finish(self, call_id: str) -> None:
-        self._active.pop(call_id, None)
+    def finish(self, call_id: str, failed: bool = False) -> None:
+        step = self._active.pop(call_id, None)
+        if step is None:
+            return
+        self._finished.append({**step, "state": "failed" if failed else "done"})
+        self._finished = self._finished[-4:]
+        self._dirty = True
 
     def update(self) -> bool:
-        # 一条 SDK 消息可能同时开始或结束多项调用，统一选一次即可。
-        _, label = max(self._active.values(), key=lambda item: item[0], default=(False, ""))
-        if label == self._label:
-            return False
-        self._label = label
-        self._since = time.monotonic()
-        return True
+        # 一条 SDK 消息中的多项变化只广播一次。
+        changed = self._dirty
+        self._dirty = False
+        return changed
 
-    def snapshot(self) -> dict[str, Any] | None:
-        if not self._label:
-            return None
-        return {"label": self._label, "elapsed_ms": int((time.monotonic() - self._since) * 1000)}
+    def snapshot(self) -> dict[str, Any]:
+        steps = [*self._finished, *self._active.values()]
+        return {"steps": steps[-5:], "elapsed_ms": int((time.monotonic() - self._since) * 1000)}

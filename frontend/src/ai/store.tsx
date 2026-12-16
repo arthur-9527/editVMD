@@ -262,7 +262,10 @@ function reducer(state: State, action: Action): State {
       // 同批次的 switch/adopt 可能还没有渲染，在 reducer 内核对会话。
       if (action.sessionId !== state.currentSessionId) return state;
       const progress = action.progress;
-      if (progress && state.progress?.label === progress.label) return state;
+      // 首次连接模型也计入本轮。恢复会话时采用后端累计时间。
+      if (progress && state.progress) {
+        return { ...state, progress: { ...progress, startedAt: Math.min(state.progress.startedAt, progress.startedAt) } };
+      }
       return { ...state, isExecuting: !!progress, progress };
     }
 
@@ -731,7 +734,7 @@ export function AIProvider({ children }: { children: ReactNode }) {
         editorContext: editorContext || undefined,
       },
     });
-    dispatch({ type: "executing", sessionId: sid, progress: readProgress(null) });
+    dispatch({ type: "executing", sessionId: sid, progress: { startedAt: Date.now(), steps: [], sending: true } });
     aiChannel.send("message:send", { prompt, editor_context: editorContext, session_id: sid });
   }, []);
 

@@ -15,7 +15,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { elapsedHint, type AIProgress } from "../../ai/progress.ts";
+import { Check, CircleAlert, LoaderCircle } from "lucide-react";
+import type { AIProgress, ProgressStep } from "../../ai/progress.ts";
 import { useAI } from "../../ai/store.tsx";
 import type { AIMessage as AIMessageType, MentionCandidate } from "../../ai/types.ts";
 import { Card } from "../primitives/Card.tsx";
@@ -28,20 +29,36 @@ import { moveBindings, referenceContext, type Binding } from '../../ai/mentions.
 
 const STORAGE_KEY = "editvmd.ai.sidebar.open";
 
-function ProgressLine({ label, startedAt }: AIProgress) {
+function ProcessZone({ steps, startedAt, sending }: AIProgress) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
 
+  const rows: ProgressStep[] = steps.some(step => step.state === "running") ? steps : [
+    ...steps.slice(-4),
+    { id: 0, state: "running", label: sending ? "正在发送…" : "等待模型响应…" },
+  ];
+  const seconds = Math.max(0, Math.floor((now - startedAt) / 1000));
   return (
-    <div className="flex items-center gap-1.5 px-1 py-1 text-[11.5px] text-dim">
-      <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-accent" />
-      <span role="status">{label}</span>
-      <span aria-hidden="true" className="shrink-0 tabular-nums text-faint">
-        {elapsedHint(startedAt, now)}
-      </span>
+    <div role="status" aria-label="AI 执行过程" className="shrink-0 space-y-1 border-t border-line bg-accent/5 px-3 py-2 text-[11.5px] leading-4">
+      {rows.map(({ id, state, label }, index) => {
+        const running = state === "running";
+        const failed = state === "failed";
+        const Icon = running ? LoaderCircle : failed ? CircleAlert : Check;
+        return (
+          <div key={id} className={cn("flex items-center gap-1.5", running ? "font-medium text-fg" : failed ? "text-danger" : "text-dim")}>
+            <Icon aria-hidden="true" className={cn("size-3 shrink-0", running && "motion-safe:animate-spin text-accent")} />
+            <span className="min-w-0 flex-1 truncate">
+              {running ? (id ? `正在${label}…` : label) : failed ? `${label}失败` : `已${label}`}
+            </span>
+            {index === rows.length - 1 && (
+              <span aria-hidden="true" className="shrink-0 tabular-nums text-dim">已用 {seconds} 秒</span>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -386,7 +403,6 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
                   disabled={executing}
                 />
               ))}
-              {state.progress && <ProgressLine {...state.progress} />}
             </div>
           )}
         </div>
@@ -401,6 +417,8 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
           </button>
         </div>
       )}
+
+      {!showHistory && state.progress && <ProcessZone {...state.progress} />}
 
       {/* 输入区：单层边框（.ai-composer 在 ai.css 里把内部 textarea 的 outline 归零）；
           打开历史面板时不显示（让位给列表）。 */}

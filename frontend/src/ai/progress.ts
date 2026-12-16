@@ -1,20 +1,21 @@
-export interface AIProgress {
+export interface ProgressStep {
+  id: number;
   label: string;
+  state: "running" | "done" | "failed";
+}
+
+export interface AIProgress {
   startedAt: number;
+  steps: ProgressStep[];
+  sending?: boolean;
 }
 
-/** 后端只传已用时间，避免依赖服务器与浏览器时钟同步。 */
+/** 用服务器已用时间恢复会话，避免依赖两端时钟同步。 */
 export function readProgress(raw: unknown, now = Date.now()): AIProgress {
-  const data = raw as { label?: unknown; elapsed_ms?: unknown } | null;
-  if (typeof data?.label !== "string" || !data.label) {
-    return { label: "正在思考…", startedAt: now };
-  }
-  const elapsed = typeof data.elapsed_ms === "number" && Number.isFinite(data.elapsed_ms)
-    ? Math.max(0, data.elapsed_ms) : 0;
-  return { label: data.label, startedAt: now - elapsed };
-}
-
-export function elapsedHint(startedAt: number, now: number): string {
-  const seconds = Math.floor((now - startedAt) / 1000);
-  return seconds >= 10 ? ` · 已用 ${seconds} 秒` : "";
+  const data = raw as { steps?: ProgressStep[]; elapsed_ms?: number } | null;
+  const elapsed = data?.elapsed_ms ?? 0;
+  return {
+    startedAt: now - (Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0),
+    steps: Array.isArray(data?.steps) ? data.steps.slice(-5) : [],
+  };
 }

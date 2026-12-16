@@ -34,7 +34,7 @@ class ProgressLabels(unittest.TestCase):
         for ops in ([], [None], [{"op": []}], [{"op": "unknown"}], [{"op": "smooth"}, {"op": "morph"}]):
             self.assertEqual(tool_label("preview_motion", {"operations": ops}), "正在编辑动作…")
 
-    def test_parallel_priority_and_timer(self):
+    def test_parallel_results_and_turn_timer(self):
         with patch("app.ai.tool_progress.time") as clock:
             clock.monotonic.return_value = 100
             progress = ToolProgress()
@@ -44,14 +44,28 @@ class ProgressLabels(unittest.TestCase):
             clock.monotonic.return_value = 138
             progress.start("c", "generate_action", {})
             progress.finish("b")
-            self.assertFalse(progress.update())
-            self.assertEqual(progress.snapshot(), {"label": "正在生成动作…", "elapsed_ms": 38000})
-            progress.finish("c")
             self.assertTrue(progress.update())
-            self.assertEqual(progress.snapshot(), {"label": "正在查看模型骨骼…", "elapsed_ms": 0})
+            self.assertEqual(progress.snapshot(), {"elapsed_ms": 38000, "steps": [
+                {"id": 2, "label": "生成动作", "state": "done"},
+                {"id": 1, "label": "查看模型骨骼", "state": "running"},
+                {"id": 3, "label": "生成动作", "state": "running"},
+            ]})
+            progress.finish("b")
+            self.assertFalse(progress.update())
+            progress.finish("c")
             progress.finish("a")
             self.assertTrue(progress.update())
-            self.assertIsNone(progress.snapshot())
+            self.assertEqual(progress.snapshot()["elapsed_ms"], 38000)
+            self.assertTrue(all(step["state"] == "done" for step in progress.snapshot()["steps"]))
+
+    def test_short_calls_leave_room_for_current_step(self):
+        progress = ToolProgress()
+        for index in range(7):
+            progress.start(str(index), "preview_motion", {})
+            progress.finish(str(index))
+        steps = progress.snapshot()["steps"]
+        self.assertEqual([step["id"] for step in steps], [4, 5, 6, 7])
+        self.assertEqual(steps[-1]["label"], "编辑动作（预览）")
 
 
 @unittest.skipIf(AssistantMessage is None, "optional Claude SDK not installed")
@@ -76,9 +90,9 @@ class SessionProgress(unittest.IsolatedAsyncioTestCase):
         event, status = self.broadcast.await_args.args
         self.assertEqual(event, "session:status")
         self.assertTrue(status["is_streaming"])
-        self.assertEqual(status["tool_progress"]["label"], "正在生成动作…")
+        self.assertEqual(status["tool_progress"]["steps"], [{"id": 1, "label": "生成动作", "state": "running"}])
         await self.session._dispatch(UserMessage([ToolResultBlock("private-id", "private-result", is_error=True)]))
-        self.assertIsNone(self.broadcast.await_args.args[1]["tool_progress"])
+        self.assertEqual(self.broadcast.await_args.args[1]["tool_progress"]["steps"][0]["state"], "failed")
         self.assertNotIn("private-", str(self.broadcast.await_args_list))
         self.assertNotIn("generate_action", str(self.broadcast.await_args_list))
         self.store.append_message.assert_not_called()
@@ -94,12 +108,12 @@ class SessionProgress(unittest.IsolatedAsyncioTestCase):
             ServerToolUseBlock("private-search", "web_search", {"query": "private-query"}),
         ], model="test"))
         status = self.broadcast.await_args.args[1]
-        self.assertEqual(status["tool_progress"]["label"], tool_label("WebSearch", {}))
+        self.assertEqual(status["tool_progress"]["steps"][0]["label"], "联网查找资料")
         await self.session._dispatch(AssistantMessage([
             ServerToolResultBlock("private-search", {"content": "private-result"}),
             TextBlock("资料已查到。"),
         ], model="test"))
-        self.assertIsNone(self.broadcast.await_args.args[1]["tool_progress"])
+        self.assertEqual(self.broadcast.await_args.args[1]["tool_progress"]["steps"][0]["state"], "done")
         await self.session._handle_result(SimpleNamespace())
         self.assertNotIn("private-", str(self.broadcast.await_args_list))
         self.store.append_message.assert_called_once_with(

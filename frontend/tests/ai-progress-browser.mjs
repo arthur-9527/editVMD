@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { createServer } from 'vite';
+import tailwindcss from '@tailwindcss/vite';
 
 const browser = await chromium.launch();
 let server;
@@ -11,11 +12,12 @@ try {
     root: fileURLToPath(new URL('../', import.meta.url)), configFile: false,
     esbuild: { jsx: 'automatic' }, server: { host: '127.0.0.1', port: 0, hmr: false },
     optimizeDeps: { include: ['react', 'react/jsx-dev-runtime', 'react-dom/client', 'clsx', 'tailwind-merge'] },
-    plugins: [{
+    plugins: [tailwindcss(), {
       name: 'progress-test',
       resolveId(id) { if (id === '/progress.jsx') return id; },
       load(id) {
         if (id === '/progress.jsx') return `
+          import '/src/styles/index.css';
           import { createRoot } from 'react-dom/client';
           import { AIProvider } from '/src/ai/store.tsx';
           import { AISidebar } from '/src/ui/sidebar/AISidebar.tsx';
@@ -35,10 +37,10 @@ try {
   const page = await browser.newPage();
   page.setDefaultTimeout(5000);
   const session_id = 'private-session';
-  const generating = { session_id, is_streaming: true, tool_progress: { label: '正在生成动作…', elapsed_ms: 0 } };
+  const generating = { session_id, is_streaming: true, tool_progress: { steps: [{id: 1, label: '生成动作', state: 'running'}], elapsed_ms: 0 } };
   await page.route('**/*', route => {
     const path = route.request().url();
-    if (path === url) return route.fulfill({contentType: 'text/html', body: '<div id="root"></div><script type="module" src="/progress.jsx"></script>'});
+    if (path === url) return route.fulfill({contentType: 'text/html', body: '<div id="root" style="display:flex;height:540px"></div><script type="module" src="/progress.jsx"></script>'});
     if (path.startsWith(`${url}api/ai/sessions/${session_id}/messages`)) return route.fulfill({json: {
       ...generating, messages: [{type: 'user', content: '生成动作'}],
       tool_progress: {...generating.tool_progress, elapsed_ms: 38000},
@@ -46,6 +48,8 @@ try {
     if (path.startsWith(`${url}api/`)) return route.fulfill({json: {session_id, sessions: []}});
     return path.startsWith(url) ? route.continue() : route.abort();
   });
+  await page.clock.install({time: new Date('2026-01-01T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-01-01T00:00:02Z'));
   await page.goto(url);
   await page.waitForFunction(() => !!window.emit);
   const emit = (type, data) => page.evaluate(([type, data]) => window.emit(type, data), [type, data]);
@@ -54,16 +58,54 @@ try {
   await emit('system:status', {available: true, sessions: []});
   await page.locator('textarea').fill('生成动作');
   await page.locator('textarea').press('Enter');
-  assert.equal(await status.innerText(), '正在思考…');
+  await status.getByText('正在发送…').waitFor();
   await emit('session:switch', {session_id});
-  await emit('session:status', generating);
-  await status.getByText('正在生成动作…').or(page.getByText('正在生成动作…', {exact:true})).first().waitFor();
+  await emit('message:start', {session_id});
+  await status.getByText('等待模型响应…').waitFor();
   await emit('message:complete', {session_id: 'other', content: 'private-other'});
-  assert.equal(await status.innerText(), '正在生成动作…');
-  assert.doesNotMatch(await text(), /private-|已用/);
-  await emit('session:status', {...generating, tool_progress: null});
-  await page.getByText('正在思考…', {exact:true}).waitFor();
+  assert.doesNotMatch(await text(), /private-/);
   assert.equal(await page.locator('textarea').isDisabled(), true);
+
+  // Replay observed start offsets and tool durations using a virtual clock.
+  const calls = [
+    [4447, 39, '检查所选动作'], [10331, 22, '检查识图能力状态'],
+    [13689, 28, '查看指定帧的姿势'], [17650, 256, '分析运动轨迹'],
+    [21460, 16, '读取更多分析结果'], [28730, 140, '编辑动作（预览）'],
+    [35144, 21, '分析运动轨迹', true],
+  ];
+  let elapsed = 0;
+  const advance = async ms => { await page.clock.runFor(ms); elapsed += ms; };
+  const finished = [];
+  const snapshot = steps => emit('session:status', {session_id, is_streaming: true,
+    tool_progress: {steps, elapsed_ms: elapsed}});
+  for (const [i, [start, duration, label, failed]] of calls.entries()) {
+    await advance(start - elapsed);
+    const step = {id: i + 1, label, state: 'running'};
+    await snapshot([...finished, step]);
+    await status.getByText(`正在${label}…`).waitFor();
+    await advance(duration);
+    finished.push({...step, state: failed ? 'failed' : 'done'});
+    if (finished.length > 4) finished.shift();
+    await snapshot(finished);
+    await status.getByText(failed ? `${label}失败` : `已${label}`).waitFor();
+    await status.getByText('等待模型响应…').waitFor();
+  }
+  await advance(40043 - elapsed);
+  await status.getByText('已用 40 秒').waitFor();
+  assert.equal(await status.locator(':scope > div').count(), 5);
+  assert.match(await status.innerText(), /已读取更多分析结果/);
+  const scroll = page.locator('.overflow-y-auto').first();
+  await scroll.evaluate(el => {
+    el.firstElementChild.style.minHeight = '1800px';
+    el.scrollTop = el.scrollHeight;
+  });
+  const before = await status.boundingBox();
+  assert.ok(await scroll.evaluate(el => el.scrollTop > 120));
+  await scroll.evaluate(el => { el.scrollTop = 0; });
+  assert.deepEqual(await status.boundingBox(), before);
+  assert.ok(before.y > 0 && before.y + before.height <= (await page.locator('textarea').boundingBox()).y);
+  await emit('message:complete', {session_id, cancelled: true, success: false});
+  await status.waitFor({state: 'hidden'});
   await emit('system:status', {available: true, sessions: [{session_id}], active_sessions: [generating]});
   await page.getByText(/已用 3[89] 秒/).waitFor();
   assert.equal(await status.count(), 1);

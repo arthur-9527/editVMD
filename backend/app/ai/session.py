@@ -137,7 +137,7 @@ class AISession:
         return {
             "session_id": self.session_id,
             "is_streaming": self.is_streaming,
-            "tool_progress": self._progress.snapshot() if self.is_streaming else None,
+            "tool_progress": self._progress.snapshot() if self.is_streaming and not self._interrupted else None,
             "sdk_session_id": self.sdk_session_id or "",
             # ★ 前台工具之外的「后台任务」清单（正常为空）；前端据此显示可停止卡片
             "active_tasks": [
@@ -388,7 +388,7 @@ class AISession:
             pass
 
     async def _handle_user(self, msg: Any) -> None:
-        """只用回执 ID 匹配结束的调用，忽略回执正文。"""
+        """只读取回执 ID 和失败标记，忽略回执正文。"""
         from claude_agent_sdk.types import ToolResultBlock
 
         content = getattr(msg, "content", None)
@@ -397,7 +397,7 @@ class AISession:
 
         for block in content:
             if isinstance(block, ToolResultBlock):
-                self._progress.finish(block.tool_use_id)
+                self._progress.finish(block.tool_use_id, failed=bool(block.is_error))
         if self._progress.update():
             await self._notify_status()
 
@@ -494,7 +494,8 @@ class AISession:
             elif isinstance(block, ServerToolResultBlock):
                 # 服务端搜索的回执和最终答复可能在同一条消息中。
                 pending.discard(block.tool_use_id)
-                self._progress.finish(block.tool_use_id)
+                failed = isinstance(block.content, dict) and block.content.get("type") == "web_search_tool_result_error"
+                self._progress.finish(block.tool_use_id, failed=failed)
             elif isinstance(block, TextBlock) and not pending:
                 self._current_text.append(block.text)
         if self._progress.update():
