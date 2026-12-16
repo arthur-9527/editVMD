@@ -245,7 +245,7 @@ _CORE_BONES = """\
 
 _CORE_WORKFLOW = """\
 # 做动作流程（AI）
-按系统工具路由处理查询、精修、生成和导出。先核实目标版本和当前模型的骨骼与表情。
+新建动作按系统提示直接调用生成工具。修改已有动作时先核实目标版本和所需骨骼与表情。
 局部关键帧、世界坐标和视口画面是不同的证据。无法验证时说明限制。
 需要细节先调 get_mmd_knowledge(topic)：bones/vmd/pmx/rotation/morphs/expression/motion/retarget/xyz/app/tools。
 表情铁律：跨面板（眉/目/口）可叠加，同面板只能择一。panel 分组看 PMX panel，不靠名字猜。
@@ -518,7 +518,7 @@ _EXPRESSION_TEXT = """\
 ## 7. 用法
 - AI 工具：`generate_emotion(text, frames?, duration?, blink?, seed?, name?)`
   → 仅 morph 的表情片段（进动作片段库，可在编排里与骨骼动作**叠加合并**）
-- AI 工具：`generate_vmd(text, expression?, name?, duration?, frames?, blink?, seed?)`
+- AI 工具：`generate_vmd(text, expression?, video?, name?, duration?, frames?, blink?, seed?)`
   → 动作 VMD + 情绪 VMD **合并**后的最终 VMD（骨骼 + 表情同文件）
 - 单帧手写：`set_morph_weight(morph, frame, weight)`（0..1）
 - 分组用 PMX `panel`（1眉/2目/3口/4その他），**不要按名字猜**（实测偏差 45%~60%）
@@ -546,7 +546,7 @@ _RETARGET_TEXT = """\
 掌面 roll：腕-中指根-小指根叉乘定标。
 scale auto = 0.98×MMD腿长/源髋踝距离；ref_frame=0 保持首帧自然站姿。
 脚打滑/脚位偏 = 视频动捕固有误差。
-精密路线：固定首帧 pose.png、768P/4s/9:16、有位移或要精细才用。
+视频动捕使用固定首帧 pose.png，适用于真实位移、高精度或动捕需求、动作库无法覆盖或返回 needs_video 的情况。
 """
 
 _APP_TEXT = """\
@@ -562,13 +562,10 @@ _APP_TEXT = """\
 
 _TOOLS_TEXT = """\
 # 本机工具（完整见 docs/mmd/11-local-tools.md）
-生成三件套：
-- generate_action 快(本地)+自动视频兜底: 动作（**仅骨骼**）。
-- generate_emotion: 情绪/神情 → 仅 morph 的表情片段（后端表情小模型，自然口语输入）。
-- generate_vmd: 文本 → 动作VMD + 情绪VMD → **合并**成最终 VMD（本地动作做不了会自动走视频兜底）。
-显式动作细分：
-- generate_action_from_text 慢(1~5min): 有明确位移(向前走/向前跳/后退/冲过去) 或 用户要精细/高精度/动捕。
-- 有位移且需要表情时用 generate_vmd(video=true)，动捕后合并表情，只交付一份 VMD。
+- 生成身体动作优先 generate_action，给 text2motion 一句简短中文动作口令，原地踏步、转圈也适用。
+- 走动等真实位移、明确高精度或动捕、明显超出动作库能力，或收到 needs_video 时，按原需求写连续动作描述给 generate_action_from_text。
+- 新建带表情的动作统一用 generate_vmd，text 只写身体，expression 写表情。需要视频时设 video=true，只交付一份合并的 VMD。
+- 纯表情用 generate_emotion，只生成 morph 轨道。
 - 参数化生成：generate_motion / generate_walk_cycle / generate_idle_breath。
 生成成功即入动作库，不再检查或精修。失败时如实告知。
 仅用户要求改动已有动作时，用 inspect_motion 读取 @ 引用或明确的续改目标，

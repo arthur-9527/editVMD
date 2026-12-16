@@ -82,10 +82,10 @@ def _fetch_output(job_id: str, file_path: str) -> bytes:
     `/app/output/<job_id>/motion.vmd`；只取 basename 再拼 URL。
     """
     if not job_id:
-        raise GenError("响应缺少 job_id，无法定位产物文件")
+        raise GenError("响应缺少 job_id，无法定位产物文件", operation="no_output")
     name = (file_path or "").rsplit("/", 1)[-1]
     if not name:
-        raise GenError(f"响应缺少产物文件名：{file_path!r}")
+        raise GenError(f"响应缺少产物文件名：{file_path!r}", operation="no_output")
     url = f"{_base()}/outputs/{job_id}/{name}"
     try:
         res = requests.get(url, timeout=_timeout())
@@ -93,7 +93,7 @@ def _fetch_output(job_id: str, file_path: str) -> bytes:
     except requests.RequestException as exc:
         raise GenError(f"取回产物失败（{name}）：{exc}") from None
     if not res.content:
-        raise GenError(f"取回的产物为空：{name}")
+        raise GenError(f"取回的产物为空：{name}", operation="no_output")
     return res.content
 
 
@@ -104,6 +104,8 @@ def _post(path: str, payload: dict) -> dict:
         raise GenUnavailable(f"text2motion 请求失败：{exc}") from None
     if res.status_code >= 400:
         raise GenError(f"text2motion 返回 HTTP {res.status_code}: {res.text[:200]}")
+    if not res.content.strip():
+        raise GenError("text2motion 响应为空", operation="no_output")
     try:
         return res.json()
     except ValueError:
@@ -136,11 +138,16 @@ def generate_motion_vmd(
         payload["model_name"] = model_name
 
     data = _post("/api/generate_vmd", payload)
+    if not data:
+        raise GenError("动作生成结果为空", operation="no_output")
     if not data.get("ok"):
+        operation = data.get("operation")
+        if not operation and data.get("actions") == []:
+            operation = "no_output"
         raise GenError(
             str(data.get("message") or "远端无法生成该动作").strip()
             or "远端无法生成该动作",
-            operation=data.get("operation"),
+            operation=operation,
         )
 
     job_id = data.get("job_id") or ""

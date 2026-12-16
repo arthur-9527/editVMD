@@ -229,22 +229,17 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
     ),
     (
         "generate_action",
-        "【动作生成 · 仅骨骼】把一句中文动作描述变成一整段动作，放进左侧『动作片段库』（默认工具 · 快）。"
-        "内部三级：①本地动作模型(毫秒级)；②本地识别不出时【自动】改走『文本→视频→动捕』(慢，1~5分钟)；"
-        "③都失败才返回『无法生成：原因』(chat/release/空文本不降级)。"
-        "适用【原地动作】：挥手/鞠躬/点头/鼓掌/比心/叉腰/耸肩/伸懒腰/原地转圈/原地走跳蹲。"
-        "★ 本工具**只生成骨骼、不生成任何表情**。纯面部表情改用 generate_emotion；"
-        "要「动作 + 表情」的最终 VMD 改用 generate_vmd。"
-        "★ 本地库没有位移：动作含真实位移(向前走两步/后退/冲过去/转身后向前走)，或用户要『精细/高精度/要动捕』，"
-        "**直接改用** generate_action_from_text，不要先试它。判据=站立位置是否真的平移(只转圈、脚不挪窝仍算原地)。"
-        "做不了会返回『无法生成：原因』——如实转告用户，不要用 generate_motion/pose_body 偷偷拼凑。",
+        "【默认 · 仅骨骼】优先用 text2motion 生成原地动作并入库。text 用简短中文口令，如右手轻轻挥手、"
+        "左手慢慢挥手两下、先挥手再点头、一边挥手一边点头、原地踏步。时长用 duration（秒）。"
+        "不写视频描述或站好、不动、停下等停止词。带表情用 generate_vmd。"
+        "走动等真实位移、高精度、动捕、明显库外动作或返回 needs_video 时，按原需求写视频动作描述给 generate_action_from_text。",
         {"text": str, "name": str, "duration": float},
     ),
     (
         "generate_motion_model",
         "【仅本地动作模型 · 仅骨骼】把一句中文变成整段动作（进动作片段库），不做视频兜底。"
-        "★ 普通场景优先用 generate_action（它会自动兜底走视频管线）；本工具仅供显式调用。"
-        "示例：挥挥手/鞠个躬/点点头/叉腰/伸懒腰/转个圈/先挥挥手再鞠个躬/一边招手一边鞠躬。"
+        "★ 普通场景优先用 generate_action，本工具仅供显式调用。"
+        "示例：右手轻轻挥手/鞠躬/点头两次/先挥手再点头/一边挥手一边点头。"
         "★ 只生成骨骼、不生成表情；纯表情用 generate_emotion，动作+表情用 generate_vmd。"
         "做不了返回『无法生成：原因』，如实告知，不要用其它工具拼凑。",
         {"text": str, "name": str, "duration": float},
@@ -272,13 +267,9 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
     ),
     (
         "generate_action_from_text",
-        "【精细 / 位移专用】文本→动作视频→动捕→MMD 动作（进动作片段库）。"
-        "★ 两种情形**直接用它**（不必先试 generate_action）："
-        "①含明确位移（站立位置真正平移：向前走/后退/冲过去/转身后向前走；单纯转身/转圈不算）；"
-        "②用户要精细/高精度/要动捕。"
-        "以固定首帧 pose.png（站立全身照）为起点，首帧不可换、不指定结束帧；耗时约 1~5 分钟，"
-        "调用后请告知用户稍候，不要重复调用。失败返回『无法生成：原因』，如实转告，不要改用其它工具拼凑。"
-        "★ 本工具**只生成骨骼**；纯面部表情改用 generate_emotion，动作+表情的最终 VMD 用 generate_vmd。",
+        "【视频动捕 · 仅骨骼】仅用于真实位移、明确高精度或动捕、明显超出动作库能力，或 generate_action 返回 needs_video。"
+        "text 按用户原意写从站姿出发的连续身体动作，交代方向、步数、重心、速度和收尾，不照搬小模型口令，不加镜头或场景。"
+        "带表情改用 generate_vmd(video=true)。约需 1~5 分钟，成功即入库，失败如实告知，禁止重复调用。",
         {
             "text": str,
             "name": str,
@@ -332,14 +323,10 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         "generate_vmd",
         "【最终 VMD · 动作 + 表情合并】把一句描述变成**一份完整的 VMD（骨骼 + 表情同文件）**放进动作片段库。"
         "仅用于新建带表情的动作。导出现有动作或编排请用 export_vmd，局部修改用 preview_motion。"
-        "\n▍内部两级路由："
-        "① 【正常】本地动作模型生成动作 VMD + 表情小模型生成情绪 VMD → 合并；"
-        "② 本地动作模型做不了（有位移 / 精细 / 识别不出）时【自动】改走『文本→视频→动捕』得到动作 VMD，再与情绪 VMD 合并。"
-        "\n▍参数：text（身体动作；若同时给了 expression，则 text 只写身体动作）；"
-        "expression（情绪/神情，可省略——省略时会自动从 text 里识别情绪）；video=true 直接走视频动捕再合并表情；"
-        "name；duration（动作时长秒）；frames（表情帧数，默认 = 动作帧数）；blink（默认 true）；seed。"
-        "\n▍耗时：正常毫秒级~秒级；走视频兜底时约 1~5 分钟，调用后请先跟用户说一句稍候。"
-        "\n做不了才返回『无法生成：原因』，如实转告，不要改用其它工具拼凑。",
+        "默认用 text2motion，text 只写简短中文身体动作口令如「右手轻轻挥手」，expression 单独写表情如「微笑」。"
+        "真实位移、明确高精度或动捕、明显库外动作或收到 needs_video 时用 video=true，"
+        "根据用户原意将 text 改写为连续的身体动作描述，保留表情设置。"
+        "duration 为动作秒数，frames 为表情帧数（默认跟随动作），blink 默认 true。",
         {
             "text": str,
             "expression": str,
@@ -504,11 +491,8 @@ _BACKEND_TOOLS = {
     "get_mmd_knowledge",
 }
 
-# 远端动作模型「没有结果」时，哪些 operation 值得再用视频管线试一次：
-#   unsupported  有动作意图但远端做不了（跳舞 / 后空翻…）
-#   unavailable  远端服务不可达 / 被禁用
-# chat（闲聊）/ release（停下）/ 参数错误 一律不降级，避免白白等待 1~5 分钟。
-_FALLBACK_OPERATIONS = {"unsupported", "unavailable"}
+# command 也可能因动作列表为空或库中无可用片段而失败。闲聊、停止、参数错误不转视频。
+_FALLBACK_OPERATIONS = {"unsupported", "unavailable", "command", "no_output", "unknown"}
 
 # 能力1（文本→动作）内部链路最长约 5 分钟，工具桥默认 30s 超时不够，
 # 这里直接在后端进程内跑，不受 ToolBridge 超时约束。
@@ -727,9 +711,9 @@ async def _run_action_from_video(args: dict[str, Any], bridge: ToolBridge) -> di
 
 
 async def _gen_local(args: dict[str, Any]) -> dict[str, Any]:
-    """跑本地动作模型（后端进程内 CPU 推理），返回 motion_model 结果。
+    """调用 text2motion，返回 motion_model 结果。
 
-    成功：{ok: True, asset_id, name, frames, ...}
+    成功：{ok: True, vmd_bytes, name, frames, ...}
     失败：{ok: False, reason, operation, ...}
     """
     text = str(args.get("text") or "").strip()
@@ -753,7 +737,7 @@ async def _gen_local(args: dict[str, Any]) -> dict[str, Any]:
             duration=duration_f,
         )
 
-    # 阻塞式 CPU 计算，放线程池避免卡事件循环
+    # 同步 HTTP 调用放在线程池，避免阻塞事件循环。
     return await asyncio.to_thread(_work)
 
 
@@ -809,53 +793,51 @@ def _human_reason(result: dict[str, Any]) -> str:
     return reason
 
 
-async def _resolve_action(args: dict[str, Any], bridge: ToolBridge) -> dict[str, Any]:
-    """统一编排：本地动作模型 → （可降级时）文本→视频→动作。
+async def _resolve_action(args: dict[str, Any]) -> dict[str, Any]:
+    """只试小模型。原始需求在助手上下文里，不能拿压缩后的口令直接生成视频。"""
+    from ...config import settings
 
-    成功：{ok: True, source, name, frames, bone_count, morph_count,
-           vmd_bytes, actions?, video_asset_id?, video_path?}
-    失败：{ok: False, reason}
-    """
-    # ① 本地动作模型
     try:
-        local = await _gen_local(args)
-    except Exception as exc:  # noqa: BLE001 - 本地异常也尝试走视频管线
+        local = await _gen_local(args) or {"operation": "no_output"}
+    except Exception as exc:  # noqa: BLE001
         log.exception("[tool.resolve_action] 本地模型异常")
         local = {"ok": False, "reason": str(exc), "operation": "unavailable"}
 
     if local.get("ok"):
-        return {"ok": True, "source": "本地模型", **local}
+        if local.get("vmd_bytes") and local.get("bone_count", 0) > 0:
+            return {"source": "本地模型", **local}
+        local = {"operation": "no_output", "reason": "未生成可用的骨骼动作"}
 
-    # ② 本地无结果 → 判断是否值得降级到视频管线
-    operation = local.get("operation")
-    if operation in _FALLBACK_OPERATIONS:
-        from ...config import settings
-
+    reason = _human_reason(local)
+    if local.get("operation") in _FALLBACK_OPERATIONS:
         if settings.media_enabled:
-            log.info(
-                "[tool.resolve_action] 本地无结果(operation=%s)，降级到视频管线",
-                operation,
-            )
-            try:
-                video = await _video_action_bytes(args, bridge)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("[tool.resolve_action] 视频管线失败: %s", exc)
-                return {"ok": False, "reason": str(exc) or "视频生成失败"}
-            return {"ok": True, "source": "视频管线", **video}
-        return {
-            "ok": False,
-            "reason": f"{_human_reason(local)}（媒体管线未启用，无法改用视频生成）",
-        }
+            return {"ok": False, "needs_video": True}
+        reason += "（媒体管线未启用，无法改用视频生成）"
+    return {"ok": False, "reason": reason}
 
-    # ③ chat / release / 空文本：不降级，如实告知
-    return {"ok": False, "reason": _human_reason(local)}
+
+def _action_unresolved(tool: str, args: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    """未入库的中间状态只返回下一步所需参数，text 留给助手重写。"""
+    if not result.get("needs_video"):
+        return _err(f"无法生成：{result.get('reason')}")
+    combined = tool == "generate_vmd"
+    keys = ("name", "duration", "expression", "frames", "blink", "seed") if combined else ("name", "duration")
+    keep = {key: args[key] for key in keys if args.get(key) is not None}
+    if combined:
+        keep["video"] = True
+    return _to_content(tool, {
+        "status": "needs_video",
+        "next_tool": "generate_vmd" if combined else "generate_action_from_text",
+        "args": keep,
+        "note": "未生成动作，未入库。除非用户禁止视频，否则本轮按用户原始需求重写连续身体动作描述作为 text，补齐参数后调用一次 next_tool。",
+    })
 
 
 async def _run_generate_action(args: dict[str, Any], bridge: ToolBridge) -> dict[str, Any]:
-    """★ 动作生成（仅骨骼）：本地动作模型 → 文本→视频→动作 → 仍失败才如实告知。"""
-    r = await _resolve_action(args, bridge)
+    """仅骨骼，小模型生成成功才入库。"""
+    r = await _resolve_action(args)
     if not r.get("ok"):
-        return _err(f"无法生成：{r.get('reason')}")
+        return _action_unresolved("generate_action", args, r)
     return await _finish_local(
         r, bridge, tool="generate_action", source=str(r.get("source") or ""),
     )
@@ -915,10 +897,7 @@ async def _run_generate_emotion(args: dict[str, Any], bridge: ToolBridge) -> dic
 async def _run_generate_vmd(args: dict[str, Any], bridge: ToolBridge) -> dict[str, Any]:
     """★ 最终 VMD：文本 →（动作 VMD + 情绪 VMD）→ 合并成一份 VMD → 动作库。
 
-    两级路由：
-      ① 本地动作模型成功 → 动作 VMD；表情小模型 → 情绪 VMD；合并；
-      ② 本地动作模型做不了（unsupported/unavailable）且媒体可用 →
-         文本→视频→动捕得到动作 VMD，再与情绪 VMD 合并。
+    默认用小模型口令，只有 video=true 时才把 text 当作视频动作描述。
     表情不可用时自动降级为纯动作 VMD。
     """
     from . import expression_model
@@ -958,7 +937,7 @@ async def _run_generate_vmd(args: dict[str, Any], bridge: ToolBridge) -> dict[st
         except Exception:  # noqa: BLE001 - 拆分失败就用原文
             pass
 
-    # ① 动作（本地模型优先，必要时自动走视频管线）
+    # ① 先取得身体动作，再生成表情。需要重写提示词时尚未入库。
     if args.get('video') is True:
         try:
             video = await _video_action_bytes(action_args, bridge)
@@ -967,9 +946,9 @@ async def _run_generate_vmd(args: dict[str, Any], bridge: ToolBridge) -> dict[st
             return _err('视频动捕生成失败，未保存动作')
         r = {'ok': True, 'source': '视频管线', **video}
     else:
-        r = await _resolve_action(action_args, bridge)
-    if not r.get("ok"):
-        return _err(f"无法生成：{r.get('reason')}")
+        r = await _resolve_action(action_args)
+        if not r.get("ok"):
+            return _action_unresolved("generate_vmd", args, r)
 
     action_bytes: bytes = r["vmd_bytes"]
     action_frames = int(r.get("frames") or 0)
@@ -1038,7 +1017,7 @@ async def _run_backend_tool(
     if tool == "get_mmd_knowledge":
         name = str(args.get("topic") or "").strip() or "bones"
         return _to_content(tool, {"topic": name, "content": mmd_ref.topic(name), "topics": mmd_ref.topic_names()})
-    # ★ 统一编排：本地模型 → 视频管线 → 失败告知
+    # ★ 小模型优先，无结果时通知助手重写视频提示词
     if tool == "generate_action":
         return await _run_generate_action(args, bridge)
     # ★ 能力1（显式调用）：直接走文本 → 动作视频 → 动捕 → VMD
