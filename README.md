@@ -151,7 +151,9 @@ docker compose -f docker-compose-online.yml ps      # 等待全部 healthy
 
 Docker 部署使用仓库根目录的 `.env`，本地开发使用 `backend/.env`。各自的模板是同目录下的 `.env.example`。**不填任何 Key 也能正常使用**编辑器、导入导出、动作库等基础功能。
 
-侧边栏 AI 和骨骼映射共用 LiteLLM Proxy。启用时请填齐下表前三项。网关需支持 Anthropic Messages 接口 `/v1/messages`，所选模型需支持工具调用。本地开发修改后请重启后端。
+侧边栏 AI 和骨骼映射共用 LiteLLM Proxy。启用时请填齐下表前三项。本地开发修改后请重启后端。
+
+**网关必须支持 Claude 的 Anthropic Messages API（`/v1/messages`），所选模型必须支持工具调用。** 仅提供 OpenAI Chat Completions（`/v1/chat/completions`）的网关无法直接使用。
 
 | 变量 | 必填 | 说明 |
 |---|---|---|
