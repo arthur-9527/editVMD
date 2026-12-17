@@ -55,7 +55,7 @@ docker run --rm --gpus all ubuntu:22.04 nvidia-smi
 
 | 镜像 | 用途 | 大小 |
 |---|---|---|
-| `ghcr.io/arthur-9527/editvmd:latest` | Web + API（含前端） | 656MB |
+| `ghcr.io/arthur-9527/editvmd:latest` | Web + API（含前端和本地面部关键点检测） | 约 2.27 GB（本地磁盘占用） |
 | `ghcr.io/arthur-9527/text2motion:latest` | 动作 / 表情生成（纯 CPU） | 1.89GB |
 | `ghcr.io/arthur-9527/motioncap:latest` | 视频动捕（CUDA 11.8） | 35GB |
 | `postgres:16-alpine` | 数据库 | 420MB |
