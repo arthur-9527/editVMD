@@ -1,6 +1,7 @@
 import type { AdvancedWrite, Patch } from './pose-tracks.ts';
 import type { MotionTarget } from './motion-target.ts';
 import { refineHand, type RigBone } from './hand-refine.ts';
+import type { HandPreset, HandWeightKey } from './hand-weights.ts';
 import { makeBoneKeyframe, sampleBoneTrack, sampleMorphTrack, maxFrameOf } from './clip-ops.ts';
 import { stateAt } from './motion-target.ts';
 import { linearInterpolation, type BoneKeyframe, type Clip, type Quat4, type Vec3Like } from './types.ts';
@@ -13,7 +14,7 @@ export interface Edit {
     |'move_effector'|'orient_palm'|'adjust_joint_pose'|'set_hand_shape'|AdvancedWrite;
   // 仅精修会话内部使用，不接受来自 RPC 的 patch。
   patch?:Patch; sourceReceipt?:MotionTarget; sourceEnd?:number; report?:Record<string,unknown>;
-  preset?: 'open'|'fist'|'victory'|'thumbs_up';
+  preset?: HandPreset; handKeys?: HandWeightKey[];
   side?: '左'|'右'|'双'; height?: number; joints?:Record<string,Quat4>;
   rotationDeg?: number; positionError?: number;
   start?: number; end?: number; bones?: string[]; morphs?: string[];

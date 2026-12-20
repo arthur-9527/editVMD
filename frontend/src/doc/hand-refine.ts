@@ -1,6 +1,7 @@
 import { makeBoneKeyframe, sampleBoneTrack, slerp } from './clip-ops.ts';
 import type { Clip, Quat4 as Q, Vec3Like as V } from './types.ts';
 import type { Edit } from './motion-edit.ts';
+import { checkHandKeys, checkHandWeights, handPresets, sampleHandWeights, type HandWeights } from './hand-weights.ts';
 
 export type RigBone = {name:string; parentIndex:number; bindTranslation:[number,number,number]; tail?:[number,number,number]};
 const zero = {x:0,y:0,z:0};
@@ -57,66 +58,73 @@ export function rigPose(rig:RigBone[],clip?:Clip,frame=0) {
 }
 
 type PoseReader=ReturnType<typeof rigPose>;
-function thumbsUp(rest:PoseReader,side:string) {
-  const h=side==='左'?1:-1;
-  const d=unit(sub(rest(side+'中指１').p,rest(side+'手首').p));
-  const normal=scale(unit(cross(sub(rest(side+'人指１').p,rest(side+'小指１').p),d)),h);
-  const result:Record<string,Q>={};
-  // 标准模型试摆所得的拇指局部旋转，右手按矢状面镜像。
-  [[.20842,.06751,.00018,.97571],[.18146,.15766,-.03213,.97015],[.01271,.00229,.00912,.99988]].forEach(([x,y,z,w],i)=>{
-    result[side+'親指'+'０１２'[i]]=normalized({x,y:y*h,z:z*h,w});
-  });
-  [70,66,74,77].forEach((bend,index)=>{
-    const prefix=side+'人中薬小'[index]+'指';
-    let relative=identity;
-    [bend,bend+89,bend+150].forEach((angle,i)=>{
-      const name=prefix+'１２３'[i],joint=rest(name);
-      const axis=i<2?sub(rest(prefix+'２３'[i]).p,joint.p):joint.bone.tail&&length(vec(joint.bone.tail))>1e-6?vec(joint.bone.tail):vec(joint.bone.bindTranslation);
-      const radians=angle*Math.PI/180;
-      const goal=add(scale(d,Math.cos(radians)),scale(normal,Math.sin(radians)));
-      result[name]=align(axis,turn(inv(relative),goal));
-      relative=mul(relative,result[name]);
+const rad=Math.PI/180;
+function arc(from:V,toward:V,degrees:number) {
+  return add(scale(from,Math.cos(degrees*rad)),scale(toward,Math.sin(degrees*rad)));
+}
+
+/** 只在静止骨架上标定一次；所有目标方向均在腕部坐标系中计算。 */
+function handSolver(rest:PoseReader,side:string) {
+  if(side!=='左'&&side!=='右') throw Error('请指定单侧手掌');
+  const forward=unit(sub(rest(side+'中指１').p,rest(side+'手首').p));
+  const span=sub(rest(side+'人指１').p,rest(side+'小指１').p);
+  const across=unit(sub(span,scale(forward,dot(span,forward))));
+  const inward=scale(cross(across,forward),side==='左'?1:-1);
+  const spread=(angle:number)=>arc(forward,across,angle);
+  const chains=[...'親人中薬小'].map(finger=>{
+    const names=[...(finger==='親'?'０１２':'１２３')].map(k=>side+finger+'指'+k);
+    return names.map((name,i)=>{
+      const {p,bone}=rest(name);
+      const tail=bone.tail&&vec(bone.tail);
+      const axis=i<2?sub(rest(names[i+1]).p,p):tail&&length(tail)>1e-6?tail:vec(bone.bindTranslation);
+      return {name,axis:unit(axis)};
     });
   });
-  return result;
+  return (weights:HandWeights)=>{
+    const result:Record<string,Q>={};
+    function solveChain(index:number,goals:V[]) {
+      let parent=identity;
+      chains[index].forEach(({name,axis},i)=>{
+        // 先扣除父节已完成的旋转，避免把累计弯曲量重复写到子节。
+        result[name]=align(axis,turn(inv(parent),goals[i]));
+        parent=mul(parent,result[name]);
+      });
+    }
+    // 指缝给定的是朝向差。固定食指和小指的角平分线，消除整体偏摆自由度。
+    const [web,im,mr,rl]=weights.gaps;
+    const a=24*im,b=12*mr,c=18*rl;
+    const edge=(a+b+c)/2;
+    const yaw=[edge,edge-a,edge-a-b,-edge];
+    const fingers=['index','middle','ring','little'] as const;
+    fingers.forEach((finger,i)=>{
+      const [root,second]=weights[finger];
+      const base=[70,66,74,77][i]*root;
+      const straight=spread(yaw[i]);
+      solveChain(i+1,[base,base+89*second,base+150*second].map(angle=>arc(straight,inward,angle)));
+    });
+    // 拇指０张开虎口并向掌内压，１对掌。随对掌程度把末节屈曲方向从掌内转向小指侧。
+    const [opposition,tip]=weights.thumb;
+    const thumbYaw=edge+50*web;
+    const heading=thumbYaw-45*opposition;
+    const pitch=42*opposition;
+    const proximal=arc(spread(heading),inward,pitch);
+    const tangent=arc(spread(heading),inward,pitch+90);
+    const curl=arc(tangent,spread(heading-90),90*opposition);
+    solveChain(0,[arc(spread(thumbYaw),inward,27*opposition),proximal,arc(proximal,curl,42*tip)]);
+    return result;
+  };
+}
+
+/** 14 个虚拟权重 → 15 根标准 MMD 指骨的局部绝对旋转。 */
+export function solveHandWeights(rig:RigBone[],side:'左'|'右',weights:HandWeights) {
+  checkHandWeights(weights);
+  return handSolver(rigPose(rig),side)(weights);
 }
 
 function axisRotation(axis:Edit['axis'],degrees:number):Q {
   if(axis!=='x'&&axis!=='y'&&axis!=='z') throw Error('旋转轴应为 x/y/z');
   const half=degrees*Math.PI/360;
   return {...zero,[axis]:Math.sin(half),w:Math.cos(half)};
-}
-
-/** MMD 标准手型，沿用点赞的弯指平面。拇指内收，V 手势只舒展、分开食指和中指。 */
-function handShape(rest:PoseReader,side:string,preset:Edit['preset']) {
-  if(!preset||!['fist','victory','open','thumbs_up'].includes(preset)) throw Error('未知手型');
-  const h=side==='左'?1:-1;
-  const joints:Record<string,Q>={};
-  if(preset==='open') {
-    for(const finger of '親人中薬小') for(const k of finger==='親'?'０１２':'１２３') joints[side+finger+'指'+k]=identity;
-    return joints;
-  }
-  Object.assign(joints,thumbsUp(rest,side));
-  if(preset==='thumbs_up') return joints;
-  const wrist=rest(side+'手首').p;
-  const across=unit(sub(rest(side+'人指１').p,rest(side+'小指１').p));
-  const forward=unit(sub(rest(side+'中指１').p,wrist));
-  const inward=scale(unit(cross(across,forward)),h);
-  let parent=identity;
-  for(const [i,k] of [...'０１２'].entries()) {
-    const name=side+'親指'+k,bone=rest(name);
-    const axis=i<2?sub(rest(side+'親指'+'１２'[i]).p,bone.p):vec(bone.bone.bindTranslation);
-    const goal=add(scale(forward,[.85,.55,.2][i]),add(scale(inward,[.45,.7,.35][i]),scale(across,[.15,-.55,-.95][i])));
-    joints[name]=align(axis,turn(inv(parent),goal));
-    parent=mul(parent,joints[name]);
-  }
-  if(preset==='victory') for(const finger of '人中') {
-    const prefix=side+finger+'指';
-    const axis=sub(rest(prefix+'２').p,rest(prefix+'１').p);
-    joints[prefix+'１']=align(axis,add(forward,scale(across,finger==='人'?.22:-.22)));
-    joints[prefix+'２']=joints[prefix+'３']=identity;
-  }
-  return joints;
 }
 
 export function armChain(rig:RigBone[],side:string) {
@@ -159,6 +167,7 @@ export function refineHand(clip:Clip,e:Edit,start:number,end:number,rig:RigBone[
   const sides=side==='双'?['左','右']:side?[side]:[];
   const rest=rigPose(rig);
   const fixed:Record<string,Q>={};
+  let handAt:((frame:number)=>Record<string,Q>)|undefined;
   const moving=e.op==='lift_wrist'||e.op==='move_effector';
   const offset=e.op==='move_effector'?e.vector:{...zero,y:height};
   const degrees=e.rotationDeg??0;
@@ -168,10 +177,19 @@ export function refineHand(clip:Clip,e:Edit,start:number,end:number,rig:RigBone[
   } else if(joint||e.op==='orient_palm') {
     if(!Number.isFinite(degrees)||!degrees||Math.abs(degrees)>(joint?45:30)) throw Error('旋转角度无效或超限');
     if(joint&&(!e.bones||e.bones.length!==1||!upperJoint.test(e.bones[0]))) throw Error('请选择一根上半身控制骨');
-  } else if(e.op==='set_hand_shape') {
-    for(const s of sides) Object.assign(fixed,handShape(rest,s,e.preset));
-  } else if(e.op==='thumbs_up') {
-    for(const s of sides) Object.assign(fixed,thumbsUp(rest,s));
+  } else if(e.op==='set_hand_shape'||e.op==='thumbs_up') {
+    const preset=e.op==='thumbs_up'?'thumbs_up':e.preset;
+    const solvers=sides.map(s=>handSolver(rest,s));
+    const solve=(weights:HandWeights):Record<string,Q>=>Object.assign({},...solvers.map(fn=>fn(weights)));
+    if(preset==='custom') {
+      const keys=e.handKeys;
+      checkHandKeys(keys,start,end);
+      Object.assign(fixed,solve(keys[0].weights));
+      if(keys.length>1) handAt=frame=>solve(sampleHandWeights(keys,frame));
+    } else {
+      if(!preset||!Object.hasOwn(handPresets,preset)||e.handKeys!==undefined) throw Error('未知手型或权重与预设冲突');
+      Object.assign(fixed,solve(handPresets[preset]));
+    }
   } else {
     for(const [name,q] of Object.entries(e.joints??{})) {
       if(!sides.includes(name[0])||!/^.(親指[０１２]|[人中薬小]指[１２３])$/.test(name)) throw Error(`非目标指骨 ${name}`);
@@ -195,7 +213,7 @@ export function refineHand(clip:Clip,e:Edit,start:number,end:number,rig:RigBone[
   }
   for(let f=start;f<=end;f++) {
     const t=Math.min(1,(f-start)/fade,(end-f)/fade),weight=t*t*(3-2*t);
-    const goals={...fixed};
+    const goals=handAt?handAt(f):{...fixed};
     if(moving&&weight) {
       const read=rigPose(rig,clip,f);
       for(const s of sides) Object.assign(goals,lift(read,s,scale(offset!,weight),f,e.op==='move_effector'));

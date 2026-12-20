@@ -1,5 +1,6 @@
 import { advancedWrites } from './pose-tracks.ts';
 import { armChain, upperJoint, type RigBone } from './hand-refine.ts';
+import { checkHandKeys } from './hand-weights.ts';
 import { boneStatus, distance, type Point } from './motion-checks.ts';
 import { wristExcursions } from './motion-events.ts';
 import type { Edit } from './motion-edit.ts';
@@ -61,11 +62,17 @@ export function poseEdit(tool:string,args:Record<string,unknown>,model:PoseRig,c
   if(side!=='左'&&side!=='右'&&side!=='双') throw Error('请选择左、右或双手');
   const selected=model.arms.filter(arm=>side==='双'||arm.side===side);
   if(tool==='set_hand_shape') {
-    if(preset!=='thumbs_up'&&preset!=='victory'&&preset!=='open'&&preset!=='fist') throw Error('手型不支持');
+    if(preset!=='custom'&&preset!=='thumbs_up'&&preset!=='victory'&&preset!=='open'&&preset!=='fist') throw Error('手型不支持');
     for(const arm of selected) if(arm.missingFingers.length||model.index(arm.side+'手首')<0) throw Error(`请检查${arm.side}腕及指骨 ${arm.missingFingers.join('、')}`);
     const conflict=previous.some(e=>['set_hand_shape','thumbs_up','finger_pose'].includes(e.op)&&
       (e.side===side||e.side==='双'||side==='双')&&start<e.end!&&end>e.start!);
     if(conflict) throw Error('与候选中已有手型重叠，请撤掉原步骤或调整区间');
+    if(preset==='custom') {
+      const {handKeys}=args;
+      checkHandKeys(handKeys,start,end);
+      return {...range,op:tool,side,preset,handKeys};
+    }
+    if(args.handKeys!==undefined) throw Error('自定义权重请使用 custom 手型');
     return {...range,op:tool,side,preset};
   }
   for(const arm of selected) if(arm.chainError) throw Error(arm.chainError);

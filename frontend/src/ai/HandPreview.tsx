@@ -19,7 +19,10 @@ function stepDescription(edit:Edit) {
     case 'repair_motion_artifacts': return `去抖修复 · ${edit.bones?.join('、')}`;
     case 'move_effector': return `${side}移腕`;
     case 'orient_palm': return `${side}转掌`;
-    case 'set_hand_shape': return `${side}${edit.preset==='victory'?'比耶':edit.preset==='fist'?'握拳':edit.preset==='open'?'张开':'点赞手型'}`;
+    case 'set_hand_shape': {
+      if(edit.preset==='custom') return `${side}自定义手型（${edit.handKeys?.length} 个权重关键帧）`;
+      return `${side}${edit.preset==='victory'?'比耶':edit.preset==='fist'?'握拳':edit.preset==='open'?'张开':'点赞手型'}`;
+    }
     case 'adjust_joint_pose': return `关节旋转 · ${(edit.bones??[]).join('、')}`;
     case 'retime': return `${side||'目标'}部位局部变速`;
     default: return `${side}${edit.op} 精修`;

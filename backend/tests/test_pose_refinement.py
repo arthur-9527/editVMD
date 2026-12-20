@@ -95,6 +95,15 @@ class PoseRefinementRegistration(unittest.TestCase):
         self.assertNotIn('threshold', schema('find_motion_events')['required'])
         for axis in ('x', 'y', 'z'):
             self.assertNotIn(axis, schema('move_effector')['required'])
+        hand_shape = schema('set_hand_shape')
+        self.assertEqual(hand_shape['properties']['preset']['enum'],
+                         ['open', 'fist', 'victory', 'thumbs_up', 'custom'])
+        self.assertNotIn('handKeys', hand_shape['required'])
+        keys = hand_shape['properties']['handKeys']
+        self.assertEqual((keys['minItems'], keys['maxItems']), (1, 601))
+        weights = keys['items']['properties']['weights']
+        self.assertEqual(weights['required'], ['thumb', 'index', 'middle', 'ring', 'little', 'gaps'])
+        self.assertEqual((weights['properties']['gaps']['minItems'], weights['properties']['gaps']['maxItems']), (4, 4))
         # 变速没有 fade 字段。
         self.assertNotIn('fade', schema('retime_body_part')['properties'])
         # 其余写工具都有 fade 字段（可选）。

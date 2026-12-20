@@ -22,6 +22,9 @@ export function prepareMotion(st:MotionState,target:MotionTarget,operations:Edit
       if (!Number.isSafeInteger(op[f])) throw Error('无效帧号');
       op[f]!-=r.offset;
     }
+    if(op.op==='set_hand_shape'&&op.handKeys) {
+      op.handKeys=op.handKeys.map(key=>({...key,frame:key.frame-r.offset}));
+    }
     op.start??=r.from;
     op.end??=hi-1;
     if (op.start<r.from||op.end>=hi||(op.anchor??0)>=hi) {

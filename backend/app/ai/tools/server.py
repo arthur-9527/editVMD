@@ -206,10 +206,13 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
     ),
     (
         "set_hand_shape",
-        "试改（不入库，等用户确认）。设置 side（左/右/双）的手型，preset 取 fist/victory/thumbs_up/open。"
-        "start/end 含首尾、区间3至601帧，fade 可选（默认自动，最多8）。首次不传 pendingVersion，之后须传。",
+        "试改（不入库，等用户确认）。设置 side（左/右/双）的完整手型，preset 取 fist/victory/thumbs_up/open 或 custom。"
+        "仅 custom 必传 handKeys=[{frame,weights}]，帧号在区间内严格递增，单帧保持，多帧逐权重线性插值。"
+        "weights 中 thumb/index/middle/ring/little 各为[指根,第二关节]，0伸直、1全屈；"
+        "gaps 为[拇食,食中,中无名,无名小指]，0并拢、1张开。每帧给全14个0–1值，覆盖整手。"
+        "start/end 含首尾、区间3至601帧，fade 可选（默认自动，最多8），关键姿势放在两端过渡之外。首次不传 pendingVersion，之后须传。",
         {"target": dict, "pendingVersion": str, "start": int, "end": int, "fade": int,
-         "side": str, "preset": str},
+         "side": str, "preset": str, "handKeys": list},
     ),
     (
         "retime_body_part",
@@ -1362,6 +1365,21 @@ _REQUIRED = {
 def _tool_schema(name: str, fields: dict[str, type]) -> dict[str, Any]:
     types = {str: 'string', int: 'integer', float: 'number', bool: 'boolean', dict: 'object', list: 'array'}
     properties = {key: {'type': types[t]} for key, t in fields.items()}
+    if name == 'set_hand_shape':
+        properties['preset']['enum'] = ['open', 'fist', 'victory', 'thumbs_up', 'custom']
+        weights = {
+            key: {'type': 'array', 'minItems': size, 'maxItems': size,
+                  'items': {'type': 'number', 'minimum': 0, 'maximum': 1}}
+            for key, size in [('thumb', 2), ('index', 2), ('middle', 2), ('ring', 2), ('little', 2), ('gaps', 4)]
+        }
+        properties['handKeys'].update(minItems=1, maxItems=601, items={
+            'type': 'object', 'required': ['frame', 'weights'], 'additionalProperties': False,
+            'properties': {
+                'frame': {'type': 'integer', 'minimum': 0},
+                'weights': {'type': 'object', 'required': list(weights), 'properties': weights,
+                            'additionalProperties': False},
+            },
+        })
     if 'peaks' in properties:
         properties['peaks']['additionalProperties'] = {'type': 'number', 'minimum': 0, 'maximum': 1}
     if 'operations' in properties:
