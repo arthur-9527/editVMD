@@ -343,6 +343,32 @@ class PoseRefinementForwarding(unittest.IsolatedAsyncioTestCase):
         holder['bridge'] = bridge
         return bridge, captured
 
+    async def test_resampling_after_preview_closes_starts_a_new_candidate(self):
+        receipt = {'target': _TARGET, 'pendingVersion': 'pv-new'}
+        bridge, captured = await self._bridge_capturing(receipt)
+        scope = bridge.scope
+        sample = {'target': _TARGET, 'samples': [1, 2]}
+        scope.begin(json.dumps([_TARGET]), '精修')
+        scope.record('inspect_motion', {'ok': True, 'data': sample})
+        scope.record('adjust_joint_pose', {'ok': True, 'data': {**receipt, 'pendingVersion': 'pv-old'}})
+
+        scope.begin('', '再调整一下')
+        stale = {**_args('adjust_joint_pose'), 'pendingVersion': 'pv-old'}
+        self.assertFalse((await bridge.call('adjust_joint_pose', stale))['ok'])
+        scope.record('inspect_motion', {'ok': True, 'data': sample})
+        self.assertTrue((await bridge.call('adjust_joint_pose', stale))['ok'])
+        self.assertNotIn('pendingVersion', captured['args'])
+        self.assertEqual(captured['args']['target'], _TARGET)
+
+        # 新候选生成后，继续交由前端校验追加版本，不能再当作首次试改。
+        append = {**_args('set_hand_shape'), 'pendingVersion': 'pv-new'}
+        await bridge.call('set_hand_shape', append)
+        self.assertEqual(captured['args']['pendingVersion'], 'pv-new')
+        scope.begin('', '继续精修')
+        scope.record('inspect_motion', {'ok': True, 'data': {**sample, **receipt}})
+        await bridge.call('adjust_joint_pose', stale)
+        self.assertEqual(captured['args']['pendingVersion'], 'pv-old')
+
     async def test_write_tool_forwards_original_name_and_edit_params(self):
         bridge, captured = await self._bridge_capturing({'pendingVersion': 'pv1', 'target': _TARGET})
         bridge.scope.begin(json.dumps([_TARGET]), '精修')

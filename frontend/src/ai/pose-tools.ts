@@ -17,9 +17,15 @@ export function sourceOf(st:MotionState,args:Args,write=false) {
 
 export function pendingOf(session:DraftSession,source:ReturnType<typeof sourceOf>,version:unknown) {
   const current=session.pending;
-  if(current?.receipt.draft.version!==version||
-     (current&&JSON.stringify(current.receipt.target)!==JSON.stringify(source.receipt))) {
-    throw Error('请重新检查原件及候选版本，或先丢弃其他试改');
+  if(!current) {
+    if(version!==undefined) throw Error('当前没有待确认的试改，旧候选版本已失效。下次试改先用 inspect_motion 重新采样原件，无 pendingVersion 时请省略该参数');
+    return undefined;
+  }
+  if(JSON.stringify(current.receipt.target)!==JSON.stringify(source.receipt)) {
+    throw Error('已有其他目标或范围的试改，请等用户在预览中确认入库或丢弃');
+  }
+  if(current.receipt.draft.version!==version) {
+    throw Error('候选版本不匹配，请用 inspect_motion 重新采样原件，核对当前试改后使用返回的 pendingVersion');
   }
   return current;
 }

@@ -52,6 +52,7 @@ class MotionScope:
         self.saved: dict[tuple[str, str], dict] = {}
         self.checked: dict[tuple[str, str], dict] = {}
         self.sampled = set()
+        self.without_candidate: set[tuple[str, str]] = set()
         self.download = False
 
     def begin(self, context: str, prompt: str) -> str:
@@ -78,6 +79,7 @@ class MotionScope:
         self.saved.clear()
         self.checked.clear()
         self.sampled.clear()
+        self.without_candidate.clear()
         self.download = bool(re.search(r'下载|导出|download|export', prompt, re.I))
         if not self.refs and not self.videos:
             return '无可用动作引用。修改已有动作时请用户用 @ 选择。'
@@ -121,6 +123,10 @@ class MotionScope:
             args['target'] = checked.copy()
             if tool == 'transfer_body_part':
                 self._authorize_source(args, key)
+            # 本轮采样已确认该原件没有候选，不能沿用聊天记录里已关闭的版本。
+            # 有候选时不代填或替换版本，仍由编辑器校验追加请求。
+            if tool in _CANDIDATE_TOOLS and key in self.without_candidate:
+                args.pop('pendingVersion', None)
         else:
             args['target'] = {**ref, **target}
 
@@ -160,10 +166,15 @@ class MotionScope:
         key = _key(target)
         if tool == 'inspect_motion' and key in self.refs:
             self.checked[key] = target
+            self.without_candidate.discard(key)
             if data.get('samples'):
                 self.sampled.add(key)
+                if 'pendingVersion' not in data:
+                    self.without_candidate.add(key)
             else:
                 self.sampled.discard(key)
+        elif tool in _CANDIDATE_TOOLS:
+            self.without_candidate.discard(key)
         elif tool in SAVE_TOOLS and data.get('saved') and key[0] == 'clip':
             self.saved[key] = target
             # 允许在同一轮检查并精修刚生成的基础动作。只信任入库回执，

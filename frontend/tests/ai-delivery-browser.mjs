@@ -46,11 +46,11 @@ try {
     const {newProjectWith} = await import('/src/doc/project.ts');
     const {writeVmd} = await import('/src/io/vmd.ts');
     const {makeBoneKeyframe} = await import('/src/doc/clip-ops.ts');
-    let actions, read;
+    let actions, read, engine = null;
     function Harness() {
       actions = useStudioActions();
       read = useStudioSnapshotReader();
-      return h(ToolBridge, {getEngine: () => null, importCapture: async videoId =>
+      return h(ToolBridge, {getEngine: () => engine, importCapture: async videoId =>
         read().project.library.find(item => item.sourceVideoId === videoId)?.id ??
         actions.importLibraryClip('动捕', clip, undefined, {videoId})});
     }
@@ -105,6 +105,22 @@ try {
       return [first.target.id === again.target.id, face.target.id !== target.id, face.updated,
         read().project.library.length - state.project.library.length];
     };
+    window.testPose = async degrees => {
+      // 只模拟角色与画面，试改、弹窗及按钮均使用实际编辑器代码。
+      engine ??= {
+        getModelName: () => 'test', getMorphNames: () => ['あ'],
+        getSkeleton: () => [{name:'上半身',parentIndex:-1,bindTranslation:[0,0,0]}],
+        getRealBoneNames: () => ['上半身'], getBoneMap: () => ({mapping:{}}),
+        sampleFrame: () => ({image:document.createElement('canvas')}),
+      };
+      const source = await call('inspect_motion', {target:saved.target, frames:[10]});
+      if (source.pendingVersion) throw Error('Previous preview is still pending');
+      const draft = await call('adjust_joint_pose', {
+        target:source.target, start:5, end:15, bone:'上半身', axis:'y', degrees,
+      });
+      aiChannel.dispatch('message:complete', {});
+      return {version:draft.pendingVersion, steps:draft.steps.length};
+    };
     return {failed, replayed:replay.replayed, rejected, active:state.activeClipId === active,
       unchanged:JSON.stringify(project.tracks) === JSON.stringify(state.project.tracks),
       names:state.project.library.map(item => item.name), downloads};
@@ -133,6 +149,20 @@ try {
   }, files.slice(3));
   assert.deepEqual(face, [true, 1, [[0,0],[60,.75],[120,0]]]);
   console.log('Passed: delivery, VMD round trips, capture reuse and independent face transfer');
+
+  const panel = page.getByRole('region', {name:'动作精修预览'});
+  const versions = new Set();
+  for (const action of ['丢弃', '撤掉最后一步', '确认入库', '丢弃']) {
+    const draft = await page.evaluate(degrees => window.testPose(degrees), 10 + versions.size);
+    assert.ok(draft.version && !versions.has(draft.version));
+    assert.equal(draft.steps, 1);
+    versions.add(draft.version);
+    await panel.waitFor({state:'visible', timeout:5000});
+    await panel.getByRole('button', {name:action}).click({timeout:5000});
+    await panel.waitFor({state:'detached', timeout:5000});
+  }
+  assert.equal(files.length, 6);
+  console.log('Passed: pose preview reopens after discard, last-step removal and save');
 } finally {
   await server?.close();
   await browser.close();
