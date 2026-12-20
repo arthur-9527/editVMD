@@ -1,12 +1,18 @@
 import { addClip, clipById, type Project } from './project.ts';
 import { resolveMotion, versionOf, type MotionState, type MotionTarget } from './motion-target.ts';
 import { editMotion, type Edit } from './motion-edit.ts';
+import type { InitialPreset } from './initial-pose.ts';
 import type { Clip } from './types.ts';
 import { advancedWrites, applyPatch } from './pose-tracks.ts';
 import { videoSourceOf } from './motion-source.ts';
 
 function changed(a:Record<string,unknown>,b:Record<string,unknown>) {
   return [...new Set([...Object.keys(a),...Object.keys(b)])].filter(n=>a[n]!==b[n] && JSON.stringify(a[n])!==JSON.stringify(b[n]));
+}
+/** 回执步骤。初始姿势额外给出保留帧（原时间线绝对帧）、实际过渡帧数与预设。 */
+export interface DraftStep {
+  op:Edit['op'];start:number;end:number;delta:number;
+  preserveFrom?:number;transitionFrames?:number;preset?:InitialPreset;
 }
 export function prepareMotion(st:MotionState,target:MotionTarget,operations:Edit[],requestId:string) {
   if (!target?.version || !requestId || typeof requestId!=='string') throw Error('请提供目标版本与请求 ID');
@@ -16,7 +22,7 @@ export function prepareMotion(st:MotionState,target:MotionTarget,operations:Edit
   let clip=r.clip;
   let hi=r.to;
   operations=structuredClone(operations);
-  const steps=operations.map(raw=>{
+  const steps:DraftStep[]=operations.map(raw=>{
     const op={...raw};
     for (const f of ['start','end','anchor','beat','reference'] as const) if (op[f]!==undefined) {
       if (!Number.isSafeInteger(op[f])) throw Error('无效帧号');
@@ -46,7 +52,10 @@ export function prepareMotion(st:MotionState,target:MotionTarget,operations:Edit
     const res=editMotion(clip,op,op.sourceId?clipById(st.project,op.sourceId)?.clip:undefined,st.rig);
     hi+=res.delta;
     clip=res.clip;
-    return {op:op.op,start:res.start+r.offset,end:res.end+r.offset,delta:res.delta};
+    return op.op==='set_initial_pose'
+      ? {op:op.op,start:res.start+r.offset,end:res.end+r.offset,delta:res.delta,
+         preserveFrom:res.end+r.offset-res.delta,transitionFrames:res.end-res.start,preset:op.initialPreset}
+      : {op:op.op,start:res.start+r.offset,end:res.end+r.offset,delta:res.delta};
   });
   const diff={bones:changed(r.clip.boneTracks,clip.boneTracks),morphs:changed(r.clip.morphTracks,clip.morphTracks),
     ik:changed(r.clip.ikTracks,clip.ikTracks),visibility:JSON.stringify(clip.visibility)!==JSON.stringify(r.clip.visibility),
@@ -131,7 +140,7 @@ export class DraftSession {
     if (st.project!==d.base) throw Error('工程已过期，请重新预览');
     if (action==='remove') {
       if (index===undefined||!Number.isInteger(index)||!d.operations[index]) throw Error('操作索引无效');
-      const changesTime = ['retime','hold','repeat','reverse','shift'].includes(d.operations[index].op);
+      const changesTime = d.receipt.steps[index].delta!==0 || ['retime','hold','repeat','reverse','shift'].includes(d.operations[index].op);
       if(d.operations.slice(index+1).some(op=>op.patch)) throw Error('后续精修依赖本步骤，请从末步撤销');
       if (changesTime && index<d.operations.length-1) throw Error('后续操作依赖时间映射，请重新选择范围');
       if (d.operations.length===1) { this.pending=undefined; return {discarded:true}; }

@@ -154,8 +154,9 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
     #
     # 流程：自然语言 → inspect_motion(frames) 采样 → 只读理解 → 组合试改 → compare_motion → 用户确认。
     # 统一参数 target（原 clip/placement），所有帧都落在目标时间线、含首尾。
-    # 4 个只读工具按 inspect_motion 的目标权限；6 个候选写工具像 refine_hands（含脚尖修正 set_toe_pose）：
-    # 要求已 inspect 采样和版本校验、拒绝未授权来源，只产生内存候选，绝不直接入库（不进 SAVE_TOOLS）。
+    # 4 个只读工具按 inspect_motion 的目标权限；7 个候选写工具像 refine_hands（含脚尖修正 set_toe_pose
+    # 与整体初始姿势 set_initial_pose）：要求已 inspect 采样和版本校验、拒绝未授权来源，
+    # 只产生内存候选，绝不直接入库（不进 SAVE_TOOLS）。
     (
         "describe_rig",
         "只读。读取模型骨架结构：上半身骨名（頭/肩/腕/ひじ/手首 等）、父子层级与可转动轴。"
@@ -232,6 +233,15 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         "start/end 含首尾。先调速再调姿态。首次不传 pendingVersion，之后须传。",
         {"target": dict, "pendingVersion": str, "start": int, "end": int,
          "side": str, "speed": float, "anchor": int},
+    ),
+    (
+        "set_initial_pose",
+        "试改（不入库，等用户确认）。给目标动作设置整体初始姿势：preset 取 stand/apose/tpose/raise_hand/akimbo。"
+        "preserveFrom 为目标时间线上首个要保护的原动作帧的绝对帧号（不小于0）：不传时按开头动作自动选择；"
+        "保护帧前空间不足时把初始姿势前置到原动作之前，候选时间线整体后移，后续试改按回执偏移换算帧号。"
+        "transitionFrames 为初始姿势过渡到原动作的帧数，3至60，默认自适应。"
+        "本工具没有 start/end/side，不直接入库。首次不传 pendingVersion，之后须传上一次返回的 pendingVersion。",
+        {"target": dict, "pendingVersion": str, "preset": str, "preserveFrom": int, "transitionFrames": int},
     ),
     # ============================================================ 高级姿势（二期）
     #
@@ -583,16 +593,16 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
 
 # 只有这里列出的能力会注册到 SDK，旧版原地编辑、列库及任意路径接口不可调用。
 _IMAGE_TOOLS = {"capture_pose_image", "capture_motion_sheet"}
-# 上肢姿势精修（一期）：4 个只读 + 6 个候选写工具（含脚尖修正 set_toe_pose），全部薄转发到前端。
+# 上肢姿势精修（一期）：4 个只读 + 7 个候选写工具（含脚尖修正 set_toe_pose、整体初始姿势 set_initial_pose），全部薄转发到前端。
 _POSE_REFINE_TOOLS = {
     'describe_rig', 'analyze_pose', 'find_motion_events', 'compare_motion',
     'adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape', 'retime_body_part',
-    'set_toe_pose',
+    'set_toe_pose', 'set_initial_pose',
 }
 # 候选写工具：像 refine_hands 一样要求 target 带 version（采样 + 版本校验）。
 _POSE_WRITE_TOOLS = {
     'adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape', 'retime_body_part',
-    'set_toe_pose',
+    'set_toe_pose', 'set_initial_pose',
 }
 # 高级姿势（二期）：2 个只读 + 5 个候选写工具，全部薄转发到前端。
 _ADVANCED_POSE_TOOLS = {
@@ -1350,7 +1360,7 @@ _REQUIRED = {
     'export_vmd': ['target'], 'save_vmd_to_storage': ['target', 'name'],
     'capture_pose_image': ['target', 'frame'], 'capture_motion_sheet': ['target', 'from', 'to'],
     'capture_preview': ['target', 'from', 'to', 'fps'],
-    # 上肢姿势精修（一期）：可选字段（pendingVersion / fade / threshold / x-y-z）不进 required。
+    # 上肢姿势精修（一期）：可选字段（pendingVersion / fade / threshold / x-y-z / preserveFrom / transitionFrames）不进 required。
     'describe_rig': ['target'],
     'analyze_pose': ['target', 'frames'],
     'find_motion_events': ['target', 'from', 'to', 'side'],
@@ -1361,6 +1371,7 @@ _REQUIRED = {
     'set_hand_shape': ['target', 'start', 'end', 'side', 'preset'],
     'set_toe_pose': ['target', 'start', 'end', 'side', 'toeKeys'],
     'retime_body_part': ['target', 'start', 'end', 'side', 'speed', 'anchor'],
+    'set_initial_pose': ['target', 'preset'],
     # 高级姿势（二期）：与一期一致，可选字段（pendingVersion / fade / threshold / tolerance /
     # strength / point / x-y-z / gap / part / matchFrames / pelvis）不进 required。
     'find_motion_artifacts': ['target', 'from', 'to', 'bone'],
@@ -1415,6 +1426,11 @@ def _tool_schema(name: str, fields: dict[str, type]) -> dict[str, Any]:
                 },
             },
         })
+    if name == 'set_initial_pose':
+        properties['preset']['enum'] = ['stand', 'apose', 'tpose', 'raise_hand', 'akimbo']
+        # preserveFrom 是目标时间线上的绝对帧号；transitionFrames 限定 3..60（默认自适应）。
+        properties['preserveFrom'].update(minimum=0)
+        properties['transitionFrames'].update(minimum=3, maximum=60)
     if 'peaks' in properties:
         properties['peaks']['additionalProperties'] = {'type': 'number', 'minimum': 0, 'maximum': 1}
     if 'operations' in properties:

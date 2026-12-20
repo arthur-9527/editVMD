@@ -73,15 +73,23 @@ export async function inspectPose(tool:string,args:Args,st:MotionState,session:D
   }
   const {frames,pendingVersion}=args;
   if(!Array.isArray(frames)||!frames.length||frames.length>24) throw Error('请指定 1–24 帧');
-  for(const f of frames) sourceFrame(source,f);
   const meta={target,pendingVersion,space:'world',units:'模型单位，角度为度；null 表示缺少可靠骨点'};
-  if(tool==='analyze_pose'&&pendingVersion===undefined) return {...meta,samples:frames.map(frame=>({frame,...take(source,frame)}))};
+  if(tool==='analyze_pose'&&pendingVersion===undefined) {
+    for(const f of frames) sourceFrame(source,f);
+    return {...meta,samples:frames.map(frame=>({frame,...take(source,frame)}))};
+  }
   const draft=pendingOf(session,source,pendingVersion);
   if(!draft) throw Error('需要当前试改候选版本');
   const candidate=session.read(st,draft.receipt.draft);
+  // 插帧后的采样和对照都按候选帧域请求；过渡段对应原目标首帧。
+  for(const f of frames) sourceFrame(candidate,f);
   if(tool==='analyze_pose') return {...meta,samples:frames.map(frame=>({frame,...take(candidate,frame)}))};
   if(tool!=='compare_motion') throw Error('未知姿势检查');
+  const inserted=draft.receipt.steps.find(s=>s.op==='set_initial_pose')?.delta??0;
   return {...meta,saved:false,diff:draft.receipt.diff,steps:draft.receipt.steps,
-    samples:frames.map(frame=>({frame,...comparePose(take(source,frame),take(candidate,frame))})),
+    samples:frames.map(frame=>{
+      const originalFrame=Math.max(source.from+source.offset,frame-inserted);
+      return {frame,...(inserted?{originalFrame}:{}),...comparePose(take(source,originalFrame),take(candidate,frame))};
+    }),
     scope:'diff 为全部变动轨道；位置与角度仅对照指定帧，不能证明未采样帧或所有指节的姿势'};
 }

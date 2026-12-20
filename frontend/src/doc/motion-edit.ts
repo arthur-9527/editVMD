@@ -3,6 +3,7 @@ import type { MotionTarget } from './motion-target.ts';
 import { refineHand, type RigBone } from './hand-refine.ts';
 import type { HandPreset, HandWeightKey } from './hand-weights.ts';
 import { refineToe, type ToeWeightKey } from './toe-pose.ts';
+import { setInitialPose, type InitialPreset } from './initial-pose.ts';
 import { makeBoneKeyframe, sampleBoneTrack, sampleMorphTrack, maxFrameOf } from './clip-ops.ts';
 import { stateAt } from './motion-target.ts';
 import { linearInterpolation, type BoneKeyframe, type Clip, type Quat4, type Vec3Like } from './types.ts';
@@ -12,10 +13,10 @@ import { rdpQuat, rdpVec3 } from './simplify-rdp.ts';
 /** 操作的 start/end 均包含，按上一项输出的帧域解释。 */
 export interface Edit {
   op: 'retime'|'hold'|'reverse'|'repeat'|'scale_motion'|'rotate'|'mirror'|'copy'|'shift'|'morph'|'repair'|'smooth'|'bake'|'path'|'overlay'|'pin'|'seam'|'replace'|'reduce'|'thumbs_up'|'finger_pose'|'lift_wrist'
-    |'move_effector'|'orient_palm'|'adjust_joint_pose'|'set_hand_shape'|'set_toe_pose'|AdvancedWrite;
+    |'move_effector'|'orient_palm'|'adjust_joint_pose'|'set_hand_shape'|'set_toe_pose'|'set_initial_pose'|AdvancedWrite;
   // 仅精修会话内部使用，不接受来自 RPC 的 patch。
   patch?:Patch; sourceReceipt?:MotionTarget; sourceEnd?:number; report?:Record<string,unknown>;
-  preset?: HandPreset; handKeys?: HandWeightKey[]; toeKeys?: ToeWeightKey[];
+  preset?: HandPreset; initialPreset?: InitialPreset; handKeys?: HandWeightKey[]; toeKeys?: ToeWeightKey[];
   side?: '左'|'右'|'双'; height?: number; joints?:Record<string,Quat4>;
   rotationDeg?: number; positionError?: number;
   start?: number; end?: number; bones?: string[]; morphs?: string[];
@@ -200,6 +201,7 @@ function reduceKeys(dense: BoneKeyframe[], start: number, end: number, edit: Edi
 
 export function editMotion(clip:Clip,e:Edit,source?:Clip,rig?:RigBone[]) {
   const last=clip.frameCount, a=integer(e.start??0,0,last), b=e.op==='hold'?a:integer(e.end??last,a,last);
+  if (e.op==='set_initial_pose') return setInitialPose(clip,e,a,b,rig);
   if (['thumbs_up','finger_pose','lift_wrist','move_effector','orient_palm','adjust_joint_pose','set_hand_shape'].includes(e.op)) {
     if (!rig?.length) throw Error('手部精修需要加载模型');
     return {clip:refineHand(clip,e,a,b,rig),start:a,end:b,delta:0};

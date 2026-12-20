@@ -19,6 +19,7 @@ TOOL_LABELS = {
     "set_hand_shape": "正在试摆手型…",
     "set_toe_pose": "正在试摆脚尖…",
     "retime_body_part": "正在试调手臂速度…",
+    "set_initial_pose": "正在试摆初始姿势…",
     "find_motion_artifacts": "正在查找动作突跳与反转…",
     "find_support_intervals": "正在查找支撑区间…",
     "follow_body_point": "正在试做身体跟随…",

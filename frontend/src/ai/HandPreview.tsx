@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { MotionDraft } from '../doc/motion-draft.ts';
 import type { Edit } from '../doc/motion-edit.ts';
+import { initialPoses } from '../doc/initial-pose.ts';
 import type { EngineHostHandle } from '../engine/EngineHost.tsx';
 import { useStudioSelector } from '../state/studio-store.tsx';
 import { versionOf } from '../doc/motion-target.ts';
@@ -24,6 +25,7 @@ function stepDescription(edit:Edit) {
       return `${side}${edit.preset==='victory'?'比耶':edit.preset==='fist'?'握拳':edit.preset==='open'?'张开':'点赞手型'}`;
     }
     case 'set_toe_pose': return `${edit.side??''}脚尖调整（${edit.toeKeys?.length} 个权重关键帧）`;
+    case 'set_initial_pose': return `初始姿势 · ${edit.initialPreset?initialPoses[edit.initialPreset]:''}`;
     case 'adjust_joint_pose': return `关节旋转 · ${(edit.bones??[]).join('、')}`;
     case 'retime': return `${side||'目标'}部位局部变速`;
     default: return `${side}${edit.op} 精修`;
@@ -35,7 +37,10 @@ export function HandPreview({draft,getEngine,onAction}:{
   onAction:(draft:MotionDraft,action:PreviewAction)=>Promise<void>;
 }) {
   const {steps,diff,target}=draft.receipt;
-  const start=Math.min(...steps.map(s=>s.start)),end=Math.max(...steps.map(s=>s.end));
+  const start=Math.min(...steps.map(s=>s.start)),last=Math.max(...steps.map(s=>s.end));
+  const join=steps.find(s=>s.op==='set_initial_pose');
+  // 初始姿势在开头插帧：允许循环越过过渡衔接点几帧查看落位，但不超出候选帧域。
+  const end=join?Math.max(last,Math.min(join.end+5,draft.receipt.draft.to-1)):last;
   const [frame,seek]=useState(Math.floor((start+end)/2));
   const [original,showOriginal]=useState(false);
   const [view,setView]=useState('全景');
@@ -57,7 +62,11 @@ export function HandPreview({draft,getEngine,onAction}:{
     if(stale) return;
     try {
       if(!engine) throw Error('请先载入模型');
-      const {image,points}=engine.sampleFrame(original?draft.original:draft.edited,frame-draft.offset,true);
+      const clip=original?draft.original:draft.edited;
+      // 编排块可能裁掉了片头，过渡期间只对照该块首帧。
+      const aligned=original&&join?Math.max(join.start,frame-join.delta):frame;
+      const local=aligned-draft.offset;
+      const {image,points}=engine.sampleFrame(clip,local,true);
       const el=canvas.current!,ctx=el.getContext('2d');
       if(!image||!ctx) throw Error('无法获取预览画面');
       let x=0,y=0,w=image.width,h=image.height;
@@ -99,11 +108,12 @@ export function HandPreview({draft,getEngine,onAction}:{
       <button onClick={()=>redraw(refresh+1)}>刷新视角</button>
     </div>
     <ol className="my-2 max-h-32 space-y-1 overflow-auto text-zinc-300">
-      {steps.map(({start:from,end:to},i)=>{
+      {steps.map((step,i)=>{
         const op=draft.operations[i],full=op.report?.fullStrength;
-        return <li key={i}>第 {i+1} 步 · {stepDescription(op)} · {from}–{to} 帧
+        return <li key={i}>第 {i+1} 步 · {stepDescription(op)} · {step.start}–{step.end} 帧
           {Array.isArray(full)&&<span>（完全约束 {full.join('–')} 帧）</span>}
           {op.op==='retime'&&<span>（含追赶段）</span>}
+          {step.op==='set_initial_pose'&&<span>（保留自第 {step.preserveFrom} 帧 · 插入 {step.delta} 帧）</span>}
         </li>;
       })}
     </ol>

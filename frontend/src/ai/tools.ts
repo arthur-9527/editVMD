@@ -289,6 +289,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
           case 'adjust_joint_pose':
           case 'move_effector':
           case 'orient_palm':
+          case 'set_initial_pose':
           case 'set_hand_shape':
           case 'set_toe_pose':
           case 'retime_body_part':
