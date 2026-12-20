@@ -154,7 +154,7 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
     #
     # 流程：自然语言 → inspect_motion(frames) 采样 → 只读理解 → 组合试改 → compare_motion → 用户确认。
     # 统一参数 target（原 clip/placement），所有帧都落在目标时间线、含首尾。
-    # 4 个只读工具按 inspect_motion 的目标权限；5 个候选写工具像 refine_hands：
+    # 4 个只读工具按 inspect_motion 的目标权限；6 个候选写工具像 refine_hands（含脚尖修正 set_toe_pose）：
     # 要求已 inspect 采样和版本校验、拒绝未授权来源，只产生内存候选，绝不直接入库（不进 SAVE_TOOLS）。
     (
         "describe_rig",
@@ -213,6 +213,17 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         "start/end 含首尾、区间3至601帧，fade 可选（默认自动，最多8），关键姿势放在两端过渡之外。首次不传 pendingVersion，之后须传。",
         {"target": dict, "pendingVersion": str, "start": int, "end": int, "fade": int,
          "side": str, "preset": str, "handKeys": list},
+    ),
+    (
+        "set_toe_pose",
+        "试改（不入库，等用户确认）。按角色自身方向调整 side（左/右/双）的脚尖：up 上抬至多20度、down 下压至多35度、"
+        "left 左偏与 right 右偏各至多15度，相反方向互斥、可斜向，原已超限不继续加深。"
+        "必传 toeKeys=[{frame,weights}]，1至601项，帧号在区间内严格递增；单键保持，多键按带符号权重插值，边缘淡入淡出，四项全零保持原动作。"
+        "weights 中 up/down/left/right 各为0–1数值，上抬/下压、左偏/右偏两组相对方向至少一个为0。"
+        "仅在原足ＩＫ已有轨且启用时增量修正局部旋转，不改位移、非独立脚趾。"
+        "start/end 含首尾、区间3至601帧，fade 可选（默认自动，最多8），关键姿势放在两端过渡之外。首次不传 pendingVersion，之后须传。",
+        {"target": dict, "pendingVersion": str, "start": int, "end": int, "fade": int,
+         "side": str, "toeKeys": list},
     ),
     (
         "retime_body_part",
@@ -572,14 +583,16 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
 
 # 只有这里列出的能力会注册到 SDK，旧版原地编辑、列库及任意路径接口不可调用。
 _IMAGE_TOOLS = {"capture_pose_image", "capture_motion_sheet"}
-# 上肢姿势精修（一期）：4 个只读 + 5 个候选写工具，全部薄转发到前端。
+# 上肢姿势精修（一期）：4 个只读 + 6 个候选写工具（含脚尖修正 set_toe_pose），全部薄转发到前端。
 _POSE_REFINE_TOOLS = {
     'describe_rig', 'analyze_pose', 'find_motion_events', 'compare_motion',
     'adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape', 'retime_body_part',
+    'set_toe_pose',
 }
 # 候选写工具：像 refine_hands 一样要求 target 带 version（采样 + 版本校验）。
 _POSE_WRITE_TOOLS = {
     'adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape', 'retime_body_part',
+    'set_toe_pose',
 }
 # 高级姿势（二期）：2 个只读 + 5 个候选写工具，全部薄转发到前端。
 _ADVANCED_POSE_TOOLS = {
@@ -1346,6 +1359,7 @@ _REQUIRED = {
     'move_effector': ['target', 'start', 'end', 'side'],
     'orient_palm': ['target', 'start', 'end', 'side', 'axis', 'degrees'],
     'set_hand_shape': ['target', 'start', 'end', 'side', 'preset'],
+    'set_toe_pose': ['target', 'start', 'end', 'side', 'toeKeys'],
     'retime_body_part': ['target', 'start', 'end', 'side', 'speed', 'anchor'],
     # 高级姿势（二期）：与一期一致，可选字段（pendingVersion / fade / threshold / tolerance /
     # strength / point / x-y-z / gap / part / matchFrames / pelvis）不进 required。
@@ -1378,6 +1392,27 @@ def _tool_schema(name: str, fields: dict[str, type]) -> dict[str, Any]:
                 'frame': {'type': 'integer', 'minimum': 0},
                 'weights': {'type': 'object', 'required': list(weights), 'properties': weights,
                             'additionalProperties': False},
+            },
+        })
+    if name == 'set_toe_pose':
+        properties['side']['enum'] = ['左', '右', '双']
+        toe_weights = {key: {'type': 'number', 'minimum': 0, 'maximum': 1}
+                       for key in ('up', 'down', 'left', 'right')}
+        properties['toeKeys'].update(minItems=1, maxItems=601, items={
+            'type': 'object', 'required': ['frame', 'weights'], 'additionalProperties': False,
+            'properties': {
+                'frame': {'type': 'integer', 'minimum': 0},
+                'weights': {
+                    'type': 'object', 'required': list(toe_weights), 'properties': toe_weights,
+                    'additionalProperties': False,
+                    # 相对方向互斥：上抬/下压、左偏/右偏两组，每组至少一个为 0（可斜向）。
+                    'allOf': [
+                        {'anyOf': [{'properties': {'up': {'const': 0}}},
+                                   {'properties': {'down': {'const': 0}}}]},
+                        {'anyOf': [{'properties': {'left': {'const': 0}}},
+                                   {'properties': {'right': {'const': 0}}}]},
+                    ],
+                },
             },
         })
     if 'peaks' in properties:

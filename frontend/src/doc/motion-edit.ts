@@ -2,6 +2,7 @@ import type { AdvancedWrite, Patch } from './pose-tracks.ts';
 import type { MotionTarget } from './motion-target.ts';
 import { refineHand, type RigBone } from './hand-refine.ts';
 import type { HandPreset, HandWeightKey } from './hand-weights.ts';
+import { refineToe, type ToeWeightKey } from './toe-pose.ts';
 import { makeBoneKeyframe, sampleBoneTrack, sampleMorphTrack, maxFrameOf } from './clip-ops.ts';
 import { stateAt } from './motion-target.ts';
 import { linearInterpolation, type BoneKeyframe, type Clip, type Quat4, type Vec3Like } from './types.ts';
@@ -11,10 +12,10 @@ import { rdpQuat, rdpVec3 } from './simplify-rdp.ts';
 /** 操作的 start/end 均包含，按上一项输出的帧域解释。 */
 export interface Edit {
   op: 'retime'|'hold'|'reverse'|'repeat'|'scale_motion'|'rotate'|'mirror'|'copy'|'shift'|'morph'|'repair'|'smooth'|'bake'|'path'|'overlay'|'pin'|'seam'|'replace'|'reduce'|'thumbs_up'|'finger_pose'|'lift_wrist'
-    |'move_effector'|'orient_palm'|'adjust_joint_pose'|'set_hand_shape'|AdvancedWrite;
+    |'move_effector'|'orient_palm'|'adjust_joint_pose'|'set_hand_shape'|'set_toe_pose'|AdvancedWrite;
   // 仅精修会话内部使用，不接受来自 RPC 的 patch。
   patch?:Patch; sourceReceipt?:MotionTarget; sourceEnd?:number; report?:Record<string,unknown>;
-  preset?: HandPreset; handKeys?: HandWeightKey[];
+  preset?: HandPreset; handKeys?: HandWeightKey[]; toeKeys?: ToeWeightKey[];
   side?: '左'|'右'|'双'; height?: number; joints?:Record<string,Quat4>;
   rotationDeg?: number; positionError?: number;
   start?: number; end?: number; bones?: string[]; morphs?: string[];
@@ -203,6 +204,10 @@ export function editMotion(clip:Clip,e:Edit,source?:Clip,rig?:RigBone[]) {
     if (!rig?.length) throw Error('手部精修需要加载模型');
     return {clip:refineHand(clip,e,a,b,rig),start:a,end:b,delta:0};
   }
+  if (e.op==='set_toe_pose') {
+    if (!rig?.length) throw Error('足部精修需要加载模型');
+    return {clip:refineToe(clip,e,a,b,rig),start:a,end:b,delta:0};
+  }
   const timing=['retime','hold','repeat','reverse'].includes(e.op);
   const selected=e.bones!==undefined||e.morphs!==undefined;
   const bones=names(!selected&&timing?Object.keys(clip.boneTracks):e.bones);
@@ -237,7 +242,7 @@ export function editMotion(clip:Clip,e:Edit,source?:Clip,rig?:RigBone[]) {
   if (e.op==='mirror') for (const n of bones) pending.add(opposite(n));
   for (const n of pending) {
     const original=clip.boneTracks[n];
-    const flip=e.op==='copy'||e.op==='mirror';
+    const flip:boolean=e.op==='copy'||e.op==='mirror';
     const dest=flip?opposite(n):n;
     if (e.op==='copy'&&(dest===n||pending.has(dest))) throw Error('复制请只选一侧');
     if (!original?.length && e.op!=='replace' && !(e.op==='mirror'&&clip.boneTracks[dest]?.length)) throw Error(`缺少骨骼轨 ${n}`);

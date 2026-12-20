@@ -5,7 +5,7 @@ import { resolveMotion, type MotionState, type MotionTarget } from '../doc/motio
 import { comparePose, findRaises, measurePose, poseEdit, poseRig } from '../doc/pose-refinement.ts';
 import type { EngineHostHandle } from '../engine/EngineHost.tsx';
 
-export type PoseEngine=Pick<EngineHostHandle,'getSkeleton'|'getRealBoneNames'|'getBoneMap'|'sampleFrame'>;
+export type PoseEngine=Pick<EngineHostHandle,'getSkeleton'|'getRealBoneNames'|'getBoneMap'|'sampleFrame'>&{getEngine?:()=>{getIKEnabled:()=>boolean}|null};
 type Args=Record<string,unknown>;
 
 export function sourceOf(st:MotionState,args:Args,write=false) {
@@ -28,6 +28,7 @@ export function pendingOf(session:DraftSession,source:ReturnType<typeof sourceOf
 export function previewPose(tool:string,args:Args,st:MotionState,session:DraftSession,engine:PoseEngine,id:string) {
   const source=sourceOf(st,args,true);
   const previous=pendingOf(session,source,args.pendingVersion);
+  if(tool==='set_toe_pose'&&engine.getEngine?.()?.getIKEnabled()!==true) throw Error('引擎 IK 已关闭');
   const rig=engine.getSkeleton();
   let ops:Edit[];
   if(tool==='refine_hands') {
@@ -41,7 +42,7 @@ export function previewPose(tool:string,args:Args,st:MotionState,session:DraftSe
   for(const op of ops) for(const prev of previous?.operations??[]) {
     if(op.start!>=prev.end!||op.end!<=prev.start!) continue;
     if((prev.op==='contact_hands'||prev.op==='follow_body_point')&&
-       !['thumbs_up','finger_pose','set_hand_shape'].includes(op.op)&&
+       !['thumbs_up','finger_pose','set_hand_shape','set_toe_pose'].includes(op.op)&&
        (!op.side||prev.side==='双'||op.side==='双'||op.side===prev.side)) throw Error('请先调整关节、时间和掌向，再做跟随或接触约束');
   }
   const receipt=session.preview({...st,rig},previous?.receipt.draft??source.receipt,ops,previous?.receipt.requestId??id);

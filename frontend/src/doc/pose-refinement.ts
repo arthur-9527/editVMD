@@ -1,12 +1,13 @@
 import { advancedWrites } from './pose-tracks.ts';
 import { armChain, upperJoint, type RigBone } from './hand-refine.ts';
 import { checkHandKeys } from './hand-weights.ts';
+import { checkToeKeys } from './toe-pose.ts';
 import { boneStatus, distance, type Point } from './motion-checks.ts';
 import { wristExcursions } from './motion-events.ts';
 import type { Edit } from './motion-edit.ts';
 import type { Clip } from './types.ts';
 
-export const poseWrites = new Set([...advancedWrites,'adjust_joint_pose','move_effector','orient_palm','set_hand_shape','retime_body_part']);
+export const poseWrites = new Set([...advancedWrites,'adjust_joint_pose','move_effector','orient_palm','set_hand_shape','set_toe_pose','retime_body_part']);
 export const poseReads = new Set(['find_support_intervals','find_motion_artifacts','describe_rig','analyze_pose','find_motion_events','compare_motion']);
 const sides = ['左','右'] as const;
 type Side = typeof sides[number];
@@ -58,6 +59,18 @@ export function poseEdit(tool:string,args:Record<string,unknown>,model:PoseRig,c
     if(side!=='左'&&side!=='右'&&side!=='双') throw Error('请选择左、右或双手');
     for(const s of sides) if((s===side||side==='双')&&model.index(s+'手首')<0) throw Error(`请检查映射 ${s}手首`);
     return {...range,op:tool,side,axis,rotationDeg:degrees};
+  }
+  if(tool==='set_toe_pose') {
+    if(side!=='左'&&side!=='右'&&side!=='双') throw Error('请选择左、右或双脚');
+    for(const s of sides) if(s===side||side==='双') {
+      const name=s+'足ＩＫ';
+      if(model.index(name)<0||!clip.boneTracks[name]?.length) throw Error(`请检查足 IK 控制轨 ${name}`);
+    }
+    const conflict=previous.some(e=>e.op==='set_toe_pose'&&(e.side===side||e.side==='双'||side==='双')&&start<e.end!&&end>e.start!);
+    if(conflict) throw Error('与候选中已有脚尖调整重叠，请撤掉原步骤或调整区间');
+    const {toeKeys}=args;
+    checkToeKeys(toeKeys,start,end);
+    return {...range,op:tool,side,toeKeys};
   }
   if(side!=='左'&&side!=='右'&&side!=='双') throw Error('请选择左、右或双手');
   const selected=model.arms.filter(arm=>side==='双'||arm.side===side);

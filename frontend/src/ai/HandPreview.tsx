@@ -23,6 +23,7 @@ function stepDescription(edit:Edit) {
       if(edit.preset==='custom') return `${side}自定义手型（${edit.handKeys?.length} 个权重关键帧）`;
       return `${side}${edit.preset==='victory'?'比耶':edit.preset==='fist'?'握拳':edit.preset==='open'?'张开':'点赞手型'}`;
     }
+    case 'set_toe_pose': return `${edit.side??''}脚尖调整（${edit.toeKeys?.length} 个权重关键帧）`;
     case 'adjust_joint_pose': return `关节旋转 · ${(edit.bones??[]).join('、')}`;
     case 'retime': return `${side||'目标'}部位局部变速`;
     default: return `${side}${edit.op} 精修`;

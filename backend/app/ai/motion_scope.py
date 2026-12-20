@@ -9,9 +9,10 @@ TARGET_TOOLS = frozenset({
     'inspect_motion', 'refine_hands', 'preview_motion', 'get_pose_at_frame', 'schedule_motion',
     'spatial_proposal', 'wrist_events', 'motion_report', 'capture_pose_image',
     'capture_motion_sheet', 'export_vmd', 'transfer_video_face',
-    # 上肢姿势精修（一期）：统一 target，全部要求授权原 target。
+    # 上肢姿势精修（一期）：统一 target，全部要求授权原 target（含脚尖修正 set_toe_pose）。
     'describe_rig', 'analyze_pose', 'find_motion_events', 'compare_motion',
     'adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape', 'retime_body_part',
+    'set_toe_pose',
     # 高级姿势（二期）：统一 target，全部要求授权原 target。
     'find_motion_artifacts', 'find_support_intervals',
     'follow_body_point', 'repair_motion_artifacts', 'transfer_body_part', 'contact_hands', 'stabilize_contact',
@@ -19,7 +20,8 @@ TARGET_TOOLS = frozenset({
 # 候选写工具：像 refine_hands 一样要求已 inspect 采样和版本校验，只产生内存候选，
 # 绝不进 SAVE_TOOLS（不触发入库确认，也不写 saved）。
 _CANDIDATE_TOOLS = frozenset({
-    'refine_hands', 'adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape', 'retime_body_part',
+    'refine_hands', 'adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape',
+    'retime_body_part', 'set_toe_pose',
     'follow_body_point', 'repair_motion_artifacts', 'transfer_body_part', 'contact_hands', 'stabilize_contact',
 })
 # 接触类工具：仅本轮用户明确确认后才可传 confirmed=true，禁止编造确认。

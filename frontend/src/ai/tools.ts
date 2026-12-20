@@ -290,6 +290,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
           case 'move_effector':
           case 'orient_palm':
           case 'set_hand_shape':
+          case 'set_toe_pose':
           case 'retime_body_part':
           case 'refine_hands': {
             if(!engine?.getModelName()) throw Error('请先加载角色');

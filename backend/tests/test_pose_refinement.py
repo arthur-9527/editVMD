@@ -1,8 +1,8 @@
 """一期上肢姿势精修：注册、权限、转发、提示。离线，不请求模型或视频服务。
 
-覆盖 9 个新工具：
+覆盖 10 个新工具：
   只读  describe_rig / analyze_pose / find_motion_events / compare_motion
-  候选写 adjust_joint_pose / move_effector / orient_palm / set_hand_shape / retime_body_part
+  候选写 adjust_joint_pose / move_effector / orient_palm / set_hand_shape / retime_body_part / set_toe_pose
 """
 import json
 import unittest
@@ -16,7 +16,8 @@ from app.ai.tools import server
 from app.ai.tools.bridge import EDITOR_PREFIX
 
 POSE_READONLY = ('describe_rig', 'analyze_pose', 'find_motion_events', 'compare_motion')
-POSE_WRITE = ('adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape', 'retime_body_part')
+POSE_WRITE = ('adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape',
+              'retime_body_part', 'set_toe_pose')
 POSE_ALL = POSE_READONLY + POSE_WRITE
 
 # 每个工具一份能过 schema/转发的最小参数（target 由测试注入）。
@@ -29,6 +30,8 @@ _MIN_ARGS = {
     'move_effector': {'start': 0, 'end': 12, 'side': '左', 'x': 0.05},
     'orient_palm': {'start': 0, 'end': 12, 'side': '右', 'axis': 'y', 'degrees': 20},
     'set_hand_shape': {'start': 0, 'end': 12, 'side': '双', 'preset': 'fist'},
+    'set_toe_pose': {'start': 0, 'end': 12, 'side': '左',
+                     'toeKeys': [{'frame': 0, 'weights': {'up': 1, 'down': 0, 'left': 0, 'right': 0}}]},
     'retime_body_part': {'start': 0, 'end': 12, 'side': '左', 'speed': 1.5, 'anchor': 20},
 }
 _TARGET = {'kind': 'clip', 'id': 'c1', 'version': 'v1'}
@@ -39,7 +42,7 @@ def _args(name):
 
 
 class PoseRefinementRegistration(unittest.TestCase):
-    def test_all_nine_registered_enabled_and_unique(self):
+    def test_all_ten_registered_enabled_and_unique(self):
         names = [n for n, _, _ in server.TOOL_SPECS]
         enabled = server.mcp_tool_names()
         for name in POSE_ALL:
@@ -48,6 +51,11 @@ class PoseRefinementRegistration(unittest.TestCase):
                 self.assertEqual(names.count(name), 1)
                 self.assertIn(name, server._ENABLED)
                 self.assertIn(f'mcp__editvmd__{name}', enabled)
+
+    def test_candidate_tool_sets_are_exact(self):
+        # 候选集合精确断言：一期注册集合 = 4 只读 + 6 候选写（新增 set_toe_pose，不删原有）。
+        self.assertEqual(server._POSE_REFINE_TOOLS, set(POSE_READONLY) | set(POSE_WRITE))
+        self.assertEqual(server._POSE_WRITE_TOOLS, set(POSE_WRITE))
 
     def test_compare_motion_uses_new_signature_not_draft(self):
         fields = dict((n, f) for n, _, f in server.TOOL_SPECS)['compare_motion']
@@ -82,15 +90,17 @@ class PoseRefinementRegistration(unittest.TestCase):
         self.assertEqual(schema('orient_palm')['required'],
                          ['target', 'start', 'end', 'side', 'axis', 'degrees'])
         self.assertEqual(schema('set_hand_shape')['required'], ['target', 'start', 'end', 'side', 'preset'])
+        self.assertEqual(schema('set_toe_pose')['required'], ['target', 'start', 'end', 'side', 'toeKeys'])
         self.assertEqual(schema('retime_body_part')['required'],
                          ['target', 'start', 'end', 'side', 'speed', 'anchor'])
         # 可选字段不进 required：pendingVersion（首次不传）、fade（默认自动）、threshold、move 的 x/y/z。
         # compare_motion 的 pendingVersion 是必填，其余工具的 pendingVersion 可选。
         for name in ('describe_rig', 'analyze_pose', 'find_motion_events', 'adjust_joint_pose',
-                     'move_effector', 'orient_palm', 'set_hand_shape', 'retime_body_part'):
+                     'move_effector', 'orient_palm', 'set_hand_shape', 'retime_body_part', 'set_toe_pose'):
             self.assertNotIn('pendingVersion', schema(name)['required'], name)
         self.assertIn('pendingVersion', schema('compare_motion')['required'])
-        for name in ('adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape'):
+        for name in ('adjust_joint_pose', 'move_effector', 'orient_palm',
+                     'set_hand_shape', 'set_toe_pose'):
             self.assertNotIn('fade', schema(name)['required'], name)
         self.assertNotIn('threshold', schema('find_motion_events')['required'])
         for axis in ('x', 'y', 'z'):
@@ -104,10 +114,33 @@ class PoseRefinementRegistration(unittest.TestCase):
         weights = keys['items']['properties']['weights']
         self.assertEqual(weights['required'], ['thumb', 'index', 'middle', 'ring', 'little', 'gaps'])
         self.assertEqual((weights['properties']['gaps']['minItems'], weights['properties']['gaps']['maxItems']), (4, 4))
+        # set_toe_pose：side 为枚举，toeKeys 必填且与 handKeys 同样严格限制。
+        toe_pose = schema('set_toe_pose')
+        self.assertEqual(toe_pose['properties']['side']['enum'], ['左', '右', '双'])
+        self.assertIn('toeKeys', toe_pose['required'])
+        toe_keys = toe_pose['properties']['toeKeys']
+        self.assertEqual((toe_keys['minItems'], toe_keys['maxItems']), (1, 601))
+        toe_item = toe_keys['items']
+        self.assertEqual(toe_item['required'], ['frame', 'weights'])
+        self.assertFalse(toe_item['additionalProperties'])
+        self.assertEqual(toe_item['properties']['frame'], {'type': 'integer', 'minimum': 0})
+        toe_weights = toe_item['properties']['weights']
+        self.assertEqual(toe_weights['required'], ['up', 'down', 'left', 'right'])
+        self.assertFalse(toe_weights['additionalProperties'])
+        for key in ('up', 'down', 'left', 'right'):
+            self.assertEqual(toe_weights['properties'][key],
+                             {'type': 'number', 'minimum': 0, 'maximum': 1})
+        # 相对方向互斥：allOf 两组 anyOf（上抬/下压、左偏/右偏），每组至少一个为 0。
+        self.assertEqual(len(toe_weights['allOf']), 2)
+        for group, pair in zip(toe_weights['allOf'], (('up', 'down'), ('left', 'right'))):
+            self.assertEqual(len(group['anyOf']), 2)
+            for branch, key in zip(group['anyOf'], pair):
+                self.assertEqual(branch, {'properties': {key: {'const': 0}}})
         # 变速没有 fade 字段。
         self.assertNotIn('fade', schema('retime_body_part')['properties'])
         # 其余写工具都有 fade 字段（可选）。
-        for name in ('adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape'):
+        for name in ('adjust_joint_pose', 'move_effector', 'orient_palm',
+                     'set_hand_shape', 'set_toe_pose'):
             self.assertIn('fade', schema(name)['properties'], name)
 
     def test_progress_labels_cover_new_tools(self):
@@ -120,7 +153,7 @@ class PoseRefinementRegistration(unittest.TestCase):
 
 
 class PoseRefinementPermissions(unittest.TestCase):
-    def test_all_nine_in_target_tools_and_none_in_save_tools(self):
+    def test_all_ten_in_target_tools_and_none_in_save_tools(self):
         for name in POSE_ALL:
             with self.subTest(tool=name):
                 self.assertIn(name, TARGET_TOOLS)
@@ -134,7 +167,7 @@ class PoseRefinementPermissions(unittest.TestCase):
         for name in POSE_WRITE:
             self.assertNotIn(name, SAVE_TOOLS, name)
 
-    def test_unauthorized_target_rejected_for_all_nine(self):
+    def test_unauthorized_target_rejected_for_all_ten(self):
         for name in POSE_ALL:
             with self.subTest(tool=name):
                 scope = MotionScope()
@@ -226,6 +259,7 @@ class PoseRefinementPermissions(unittest.TestCase):
         # 追加试改传 pendingVersion，target 仍是已检查的原件。
         second = {**_args('set_hand_shape'), 'pendingVersion': 'pv-abc'}
         scope.authorize('set_hand_shape', second)
+        scope.authorize('set_toe_pose', {**_args('set_toe_pose'), 'pendingVersion': 'pv-abc'})
         # 只读：分析候选（pendingVersion 可选）与对比（pendingVersion 必填）。
         scope.authorize('analyze_pose', {**_args('analyze_pose'), 'pendingVersion': 'pv-abc'})
         scope.authorize('compare_motion', {**_args('compare_motion'), 'pendingVersion': 'pv-abc'})
@@ -236,7 +270,7 @@ class PoseRefinementPermissions(unittest.TestCase):
 
 
 class PoseRefinementForwarding(unittest.IsolatedAsyncioTestCase):
-    async def test_all_nine_forward_original_names(self):
+    async def test_all_ten_forward_original_names(self):
         bridge = AsyncMock()
         bridge.call.return_value = {'ok': True, 'data': {'pendingVersion': 'pv1'}}
         forward = server.make_forward(bridge)
@@ -298,10 +332,12 @@ class PoseRefinementPrompts(unittest.TestCase):
         prefix = build_static_prefix()
         for token in ('inspect_motion', 'describe_rig', 'analyze_pose', 'find_motion_events',
                       'compare_motion', 'adjust_joint_pose', 'move_effector', 'orient_palm',
-                      'set_hand_shape', 'retime_body_part', 'pendingVersion',
+                      'set_hand_shape', 'retime_body_part', 'set_toe_pose', 'pendingVersion',
                       '组合试改', '用户确认', '先 inspect_motion 带 frames 非空采样原件',
                       '首次不传 pendingVersion', 'retime_body_part 先调速再调姿态',
-                      'pendingVersion 必填，仅与当前同原件候选对比'):
+                      'pendingVersion 必填，仅与当前同原件候选对比',
+                      '仅原足ＩＫ已有轨且启用时按角色自身方向增量修正局部旋转',
+                      '不改位移、非独立脚趾', '四项全零保持原动作'):
             with self.subTest(token=token):
                 self.assertIn(token, prefix)
 
