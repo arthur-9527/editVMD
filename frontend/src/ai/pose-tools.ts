@@ -1,0 +1,86 @@
+import { sampleAt, sourceFrame, type FrameSource } from '../doc/motion-checks.ts';
+import type { DraftSession } from '../doc/motion-draft.ts';
+import type { Edit } from '../doc/motion-edit.ts';
+import { resolveMotion, type MotionState, type MotionTarget } from '../doc/motion-target.ts';
+import { comparePose, findRaises, measurePose, poseEdit, poseRig } from '../doc/pose-refinement.ts';
+import type { EngineHostHandle } from '../engine/EngineHost.tsx';
+
+export type PoseEngine=Pick<EngineHostHandle,'getSkeleton'|'getRealBoneNames'|'getBoneMap'|'sampleFrame'>;
+type Args=Record<string,unknown>;
+
+export function sourceOf(st:MotionState,args:Args,write=false) {
+  const target=args.target as MotionTarget;
+  if(!target||!['clip','placement'].includes(target.kind)) throw Error('请选择原片段或编排块');
+  if(write&&!target.version) throw Error('请先检查原件版本');
+  return resolveMotion(st,target,write);
+}
+
+export function pendingOf(session:DraftSession,source:ReturnType<typeof sourceOf>,version:unknown) {
+  const current=session.pending;
+  if(current?.receipt.draft.version!==version||
+     (current&&JSON.stringify(current.receipt.target)!==JSON.stringify(source.receipt))) {
+    throw Error('请重新检查原件及候选版本，或先丢弃其他试改');
+  }
+  return current;
+}
+
+/** 所有姿势写操作共用同一候选，旧手部接口仍受原来的操作白名单限制。 */
+export function previewPose(tool:string,args:Args,st:MotionState,session:DraftSession,engine:PoseEngine,id:string) {
+  const source=sourceOf(st,args,true);
+  const previous=pendingOf(session,source,args.pendingVersion);
+  const rig=engine.getSkeleton();
+  let ops:Edit[];
+  if(tool==='refine_hands') {
+    ops=args.operations as Edit[];
+    if(!Array.isArray(ops)||ops.some(op=>!['thumbs_up','finger_pose','lift_wrist'].includes(op.op)||
+        !Number.isSafeInteger(op.start)||!Number.isSafeInteger(op.end)||op.sourceId||op.patch||op.sourceReceipt)) throw Error('请指定手部操作与起止帧');
+  } else {
+    const model=poseRig(rig,engine.getRealBoneNames(),engine.getBoneMap()?.mapping);
+    ops=[poseEdit(tool,args,model,previous?.edited??source.clip,previous?.operations)];
+  }
+  for(const op of ops) for(const prev of previous?.operations??[]) {
+    if(op.start!>=prev.end!||op.end!<=prev.start!) continue;
+    if((prev.op==='contact_hands'||prev.op==='follow_body_point')&&
+       !['thumbs_up','finger_pose','set_hand_shape'].includes(op.op)&&
+       (!op.side||prev.side==='双'||op.side==='双'||op.side===prev.side)) throw Error('请先调整关节、时间和掌向，再做跟随或接触约束');
+  }
+  const receipt=session.preview({...st,rig},previous?.receipt.draft??source.receipt,ops,previous?.receipt.requestId??id);
+  return {target:source.receipt,saved:false,pendingVersion:receipt.draft.version,steps:receipt.steps,diff:receipt.diff,noop:receipt.noop};
+}
+
+/** 运行时引擎逐帧同步借用模型；长区间每 4 帧让出主线程并复核取消、工程和角色状态。 */
+export async function inspectPose(tool:string,args:Args,st:MotionState,session:DraftSession,engine:PoseEngine,check:()=>void) {
+  const source=sourceOf(st,args),target=source.receipt;
+  const model=poseRig(engine.getSkeleton(),engine.getRealBoneNames(),engine.getBoneMap()?.mapping);
+  if(tool==='describe_rig') return {target,...model.description};
+  const take=(r:FrameSource,frame:number)=>measurePose(model,sampleAt(r,frame,engine.sampleFrame).positions);
+  if(tool==='find_motion_events') {
+    const from=args.from as number,to=args.to as number,side=args.side;
+    sourceFrame(source,from); sourceFrame(source,to);
+    const threshold=args.threshold===undefined?.08:args.threshold;
+    if(side!=='左'&&side!=='右') throw Error('请选择左或右');
+    if(to<from||to-from>600||typeof threshold!=='number'||!(threshold>0&&threshold<=1)) throw Error('需要 1–601 个连续帧和 (0,1] 臂长比例');
+    const samples=[];
+    for(let frame=from;frame<=to;frame++) {
+      if((frame-from)%4===0) {
+        await new Promise(resolve=>setTimeout(resolve,0));
+        check();
+      }
+      samples.push({frame,arm:take(source,frame)[side]});
+    }
+    return {target,side,from,to,threshold,...findRaises(samples,threshold)};
+  }
+  const {frames,pendingVersion}=args;
+  if(!Array.isArray(frames)||!frames.length||frames.length>24) throw Error('请指定 1–24 帧');
+  for(const f of frames) sourceFrame(source,f);
+  const meta={target,pendingVersion,space:'world',units:'模型单位，角度为度；null 表示缺少可靠骨点'};
+  if(tool==='analyze_pose'&&pendingVersion===undefined) return {...meta,samples:frames.map(frame=>({frame,...take(source,frame)}))};
+  const draft=pendingOf(session,source,pendingVersion);
+  if(!draft) throw Error('需要当前试改候选版本');
+  const candidate=session.read(st,draft.receipt.draft);
+  if(tool==='analyze_pose') return {...meta,samples:frames.map(frame=>({frame,...take(candidate,frame)}))};
+  if(tool!=='compare_motion') throw Error('未知姿势检查');
+  return {...meta,saved:false,diff:draft.receipt.diff,steps:draft.receipt.steps,
+    samples:frames.map(frame=>({frame,...comparePose(take(source,frame),take(candidate,frame))})),
+    scope:'diff 为全部变动轨道；位置与角度仅对照指定帧，不能证明未采样帧或所有指节的姿势'};
+}

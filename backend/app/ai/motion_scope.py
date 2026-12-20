@@ -9,6 +9,25 @@ TARGET_TOOLS = frozenset({
     'inspect_motion', 'refine_hands', 'preview_motion', 'get_pose_at_frame', 'schedule_motion',
     'spatial_proposal', 'wrist_events', 'motion_report', 'capture_pose_image',
     'capture_motion_sheet', 'export_vmd', 'transfer_video_face',
+    # 上肢姿势精修（一期）：统一 target，全部要求授权原 target。
+    'describe_rig', 'analyze_pose', 'find_motion_events', 'compare_motion',
+    'adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape', 'retime_body_part',
+    # 高级姿势（二期）：统一 target，全部要求授权原 target。
+    'find_motion_artifacts', 'find_support_intervals',
+    'follow_body_point', 'repair_motion_artifacts', 'transfer_body_part', 'contact_hands', 'stabilize_contact',
+})
+# 候选写工具：像 refine_hands 一样要求已 inspect 采样和版本校验，只产生内存候选，
+# 绝不进 SAVE_TOOLS（不触发入库确认，也不写 saved）。
+_CANDIDATE_TOOLS = frozenset({
+    'refine_hands', 'adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape', 'retime_body_part',
+    'follow_body_point', 'repair_motion_artifacts', 'transfer_body_part', 'contact_hands', 'stabilize_contact',
+})
+# 接触类工具：仅本轮用户明确确认后才可传 confirmed=true，禁止编造确认。
+_CONFIRMED_REQUIRED_TOOLS = frozenset({'contact_hands', 'stabilize_contact'})
+# 高级姿势能力必须走各自专用工具，禁止经 preview_motion / refine_hands 的 operations 夹带绕过。
+_ADVANCED_OP_BLOCKED = frozenset({
+    'find_motion_artifacts', 'find_support_intervals',
+    'follow_body_point', 'repair_motion_artifacts', 'transfer_body_part', 'contact_hands', 'stabilize_contact',
 })
 SAVE_TOOLS = frozenset({
     'preview_motion', 'import_vmd_bytes', 'import_emotion_vmd_bytes',
@@ -68,6 +87,8 @@ class MotionScope:
             return
         target = args.get('target')
         key = _key(target)
+        if tool in _CONFIRMED_REQUIRED_TOOLS and args.get('confirmed') is not True:
+            raise ValueError('接触类操作须用户在本轮明确确认后才可传 confirmed=true，禁止编造确认')
         if tool == 'export_vmd' and not self.download:
             raise ValueError('仅在用户明确要求下载 VMD 时导出')
         ref = self.refs.get(key)
@@ -80,18 +101,54 @@ class MotionScope:
         for field in ('from', 'to'):
             if field in ref and target.get(field, ref[field]) != ref[field]:
                 raise ValueError('请沿用引用范围，在操作中指定局部区间')
-        if tool in ('preview_motion', 'refine_hands', 'transfer_video_face'):
-            if tool == 'refine_hands' and key not in self.sampled:
-                raise ValueError('手部精修前请用 inspect_motion 采样原动作关键帧')
+        if tool in ('preview_motion', 'transfer_video_face') or tool in _CANDIDATE_TOOLS:
+            if tool in _CANDIDATE_TOOLS and key not in self.sampled:
+                raise ValueError('精修前请用 inspect_motion 采样原动作关键帧')
             checked = self.checked.get(key)
             if not checked or not target.get('version') or checked.get('version') != target['version']:
                 raise ValueError('请先读取引用动作的版本')
             for op in args.get('operations', []):
+                if not isinstance(op, dict) or not isinstance(op.get('op'), str):
+                    raise ValueError('请指定有效动作操作')
+                if 'patch' in op or 'sourceReceipt' in op or op['op'] in _ADVANCED_OP_BLOCKED \
+                        or op['op'] in _CANDIDATE_TOOLS \
+                        or (tool == 'preview_motion' and op['op'] in ('thumbs_up', 'finger_pose', 'lift_wrist')):
+                    raise ValueError('姿势精修必须使用专用工具，不能通过通用操作直接入库')
                 if op.get('sourceId') and ('clip', op['sourceId']) not in self.refs:
                     raise ValueError('请用 @ 选择替换来源')
             args['target'] = checked.copy()
+            if tool == 'transfer_body_part':
+                self._authorize_source(args, key)
         else:
             args['target'] = {**ref, **target}
+
+    def _authorize_source(self, args: dict, target_key: tuple[str, str]) -> None:
+        """transfer_body_part 的 source 授权：结构与 target 一致（clip/placement）、
+        独立授权与版本校验、同轮已非空采样、区间落在其 checked 范围内，
+        最后整体用 checked 覆盖。与 target 同一引用或越权来源一律拒绝。"""
+        source = args.get('source')
+        if not isinstance(source, dict) or source.get('kind') not in ('clip', 'placement') \
+                or not isinstance(source.get('id'), str) or not source['id']:
+            raise ValueError('请用 @ 选择要迁移的来源动作')
+        skey = (source['kind'], source['id'])
+        if skey == target_key:
+            raise ValueError('来源与目标不能是同一引用')
+        sref = self.refs.get(skey)
+        if not sref:
+            raise ValueError('请用 @ 选择要迁移的来源动作')
+        if sref.get('version') and source.get('version', sref['version']) != sref['version']:
+            raise ValueError('来源动作已变化，请重新 @ 选择')
+        if skey not in self.sampled:
+            raise ValueError('迁移前请用 inspect_motion 采样来源动作关键帧')
+        schecked = self.checked.get(skey)
+        if not schecked or not source.get('version') or schecked.get('version') != source['version']:
+            raise ValueError('请先读取来源动作的版本')
+        lo, hi = schecked.get('from'), schecked.get('to')
+        if isinstance(lo, int) and isinstance(hi, int):
+            start, end = args.get('sourceStart'), args.get('sourceEnd')
+            if type(start) is not int or type(end) is not int or not lo <= start <= end < hi:
+                raise ValueError('来源区间必须在来源动作的已检查范围内')
+        args['source'] = schecked.copy()
 
     def record(self, tool: str, result: dict) -> None:
         data = result.get('data')
@@ -107,14 +164,18 @@ class MotionScope:
                 self.sampled.discard(key)
         elif tool in SAVE_TOOLS and data.get('saved') and key[0] == 'clip':
             self.saved[key] = target
-            if tool == 'import_capture':
-                self.refs[key] = target
+            # 允许在同一轮检查并精修刚生成的基础动作。只信任入库回执，
+            # 不把生成当成采样，也不覆盖已有 @ 引用的授权区间。
+            if tool == 'import_capture' or (tool in {
+                'import_vmd_bytes', 'generate_motion', 'generate_walk_cycle', 'generate_idle_breath',
+            } and target.get('version')):
+                self.refs.setdefault(key, target.copy())
 
 
 def public_reply(value: str) -> str:
     text = re.sub(r'<details\b[^>]*>.*?(?:</details\s*>|\Z)', '', value, flags=re.I | re.S)
     text = re.sub(r'```(?:json)?\s*.*?(?:```|\Z)', '', text, flags=re.I | re.S)
     return '\n'.join(line for line in text.splitlines() if not re.search(
-        r'request_?id|draft_?version|importReceipt|modelVersion|当前候选版本|内部动作引用|'
+        r'request_?id|draft_?version|pending_?version|importReceipt|modelVersion|当前候选版本|内部动作引用|'
         r'\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b|mcp__|https?://|'
         r'\.(?:mp4|webm|png|jpg|jpeg|gif)\b|data:image/', line, re.I)).strip()

@@ -110,10 +110,6 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         {"challenge": str, "answers": list},
     ),
     (
-        "compare_motion", "原件 target 与候选 draft 骨架对照。frames 与 editedFrames 为1至8对帧号，view 为 front/side/top。",
-        {"target": dict, "draft": dict, "frames": list, "editedFrames": list, "view": str},
-    ),
-    (
         "capture_pose_image",
         "指定 target 的内部 PNG。view 可选 front/side/top 骨架或 color 视口。overlay 为 none/main/all，focus 为特写骨名或空串。检查 fallback。",
         {"target": dict, "view": str, "frame": int, "overlay": str, "focus": str},
@@ -153,6 +149,149 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         "cancel_capture",
         "取消当前编辑器采样或编码。",
         {},
+    ),
+    # ============================================================ 上肢姿势精修（一期）
+    #
+    # 流程：自然语言 → inspect_motion(frames) 采样 → 只读理解 → 组合试改 → compare_motion → 用户确认。
+    # 统一参数 target（原 clip/placement），所有帧都落在目标时间线、含首尾。
+    # 4 个只读工具按 inspect_motion 的目标权限；5 个候选写工具像 refine_hands：
+    # 要求已 inspect 采样和版本校验、拒绝未授权来源，只产生内存候选，绝不直接入库（不进 SAVE_TOOLS）。
+    (
+        "describe_rig",
+        "只读。读取模型骨架结构：上半身骨名（頭/肩/腕/ひじ/手首 等）、父子层级与可转动轴。"
+        "调关节、移手之前先了解模型能动哪些骨。",
+        {"target": dict},
+    ),
+    (
+        "analyze_pose",
+        "只读姿态测量。分析 target 在 frames（1至24个帧号，目标时间线，含首尾）的："
+        "臂长、腕相对肩的位置、肘弯曲角、掌面法向估计。传 pendingVersion 时改为分析试改候选而非原件。",
+        {"target": dict, "frames": list, "pendingVersion": str},
+    ),
+    (
+        "find_motion_events",
+        "只读。在 from..to（含首尾，最多601帧）内找 side（左/右）的抬手起落与往返候选。"
+        "threshold 为腕相对臂长的位移阈值，默认0.08。结果只是候选，往返次数有歧义时须向用户确认后再下结论。",
+        {"target": dict, "from": int, "to": int, "side": str, "threshold": float},
+    ),
+    (
+        "compare_motion",
+        "只读。在 frames（1至24个帧号）对照试改候选与原件骨架。target 为原件 inspect 回执，"
+        "pendingVersion 必填（上一次试改返回的候选版本）。仅与当前 target 同一原件的候选对比。",
+        {"target": dict, "pendingVersion": str, "frames": list},
+    ),
+    (
+        "adjust_joint_pose",
+        "试改（不入库，等用户确认）。给单根上半身骨施加局部增量旋转。bone 为单个骨名（頭/肩/腕/ひじ/手首 等），"
+        "axis 取 x/y/z，degrees 为非零 ±45 度的局部增量。start/end 含首尾、区间3至601帧，fade 可选（默认自动，最多8）。"
+        "首次不传 pendingVersion，之后须传上一次返回的 pendingVersion。",
+        {"target": dict, "pendingVersion": str, "start": int, "end": int, "fade": int,
+         "bone": str, "axis": str, "degrees": float},
+    ),
+    (
+        "move_effector",
+        "试改（不入库，等用户确认）。沿世界轴移动 side（左/右/双）的腕，保持掌向。"
+        "x/y/z 为相对原腕轨迹、以臂长比例为单位的偏移，各轴 ±0.1 内且不可全为零；严格拒绝不可达目标。"
+        "start/end 含首尾、区间3至601帧，fade 可选（默认自动，最多8）。首次不传 pendingVersion，之后须传。",
+        {"target": dict, "pendingVersion": str, "start": int, "end": int, "fade": int,
+         "side": str, "x": float, "y": float, "z": float},
+    ),
+    (
+        "orient_palm",
+        "试改（不入库，等用户确认）。绕世界轴旋转 side（左/右/双）的掌面。"
+        "axis 取 x/y/z，degrees 为非零 ±30 度的世界轴增量。"
+        "start/end 含首尾、区间3至601帧，fade 可选（默认自动，最多8）。首次不传 pendingVersion，之后须传。",
+        {"target": dict, "pendingVersion": str, "start": int, "end": int, "fade": int,
+         "side": str, "axis": str, "degrees": float},
+    ),
+    (
+        "set_hand_shape",
+        "试改（不入库，等用户确认）。设置 side（左/右/双）的手型，preset 取 fist/victory/thumbs_up/open。"
+        "start/end 含首尾、区间3至601帧，fade 可选（默认自动，最多8）。首次不传 pendingVersion，之后须传。",
+        {"target": dict, "pendingVersion": str, "start": int, "end": int, "fade": int,
+         "side": str, "preset": str},
+    ),
+    (
+        "retime_body_part",
+        "试改（不入库，等用户确认）。调整 side（左/右/双）手臂（肩/腕/ひじ/手首，不含手指）的速度。"
+        "speed 取 0.5至2 且不等于1，anchor 为补偿锚点帧、须在编辑区间之后并留有补偿空间。"
+        "start/end 含首尾。先调速再调姿态。首次不传 pendingVersion，之后须传。",
+        {"target": dict, "pendingVersion": str, "start": int, "end": int,
+         "side": str, "speed": float, "anchor": int},
+    ),
+    # ============================================================ 高级姿势（二期）
+    #
+    # 2 个只读（伪影 / 支撑扫描）+ 5 个候选写（跟随 / 修复 / 迁移 / 接触 / 稳定）。
+    # 统一参数 target（原 clip/placement）+ 可选 pendingVersion。候选写像一期：
+    # target 需带 version 且同轮已 inspect_motion 非空采样，只产生内存候选，绝不进 SAVE_TOOLS。
+    # transfer_body_part 的 source 另行授权：结构同 target、独立版本校验、同轮非空采样、
+    # 区间须落在其 checked 范围内并整体用 checked 覆盖；同一引用或越权来源一律拒绝。
+    # 接触类仅骨点约束，不保证网格无穿插；先锁脚后跟随，须用户确认，不得编造确认。
+    (
+        "find_motion_artifacts",
+        "只读。在 from..to（含首尾，3至601帧）内扫描 bone（上半身控制骨）的局部旋转突跳与反转。"
+        "threshold 为突跳判定阈值（度），默认12，范围1至90。传 pendingVersion 时改为扫描试改候选而非原件。"
+        "结果只是疑似候选，报告用户并确认后才用 repair_motion_artifacts 修复。",
+        {"target": dict, "pendingVersion": str, "from": int, "to": int, "bone": str, "threshold": float},
+    ),
+    (
+        "find_support_intervals",
+        "只读。在 from..to（含首尾，4至301帧）内找 side（左或右）的支撑（脚落地）区间。"
+        "ground 为足首近地世界Y（不是地板Y）。tolerance 默认0.08，范围0.001至0.5。"
+        "传 pendingVersion 时改为扫描试改候选而非原件。结果只是候选，有歧义先向用户确认再下结论。",
+        {"target": dict, "pendingVersion": str, "from": int, "to": int, "side": str,
+         "ground": float, "tolerance": float},
+    ),
+    (
+        "follow_body_point",
+        "试改（不入库，等用户确认）。在 start..end（含首尾，3至121帧）内让 side（左或右）的 point 跟随基准帧："
+        "以 referenceBone（頭/腰/下半身/上半身/世界）在 reference（须在区间内）帧的位置为基准，"
+        "point 默认 wrist，可传 palm。x/y/z 可选，为参考系内相对基准的偏移，臂长比例单位，各轴 ±0.5 内，默认0。"
+        "fade 可选正整数平滑过渡。仅在用户也要求锁脚时先锁脚再跟随。"
+        "首次不传 pendingVersion，之后须传上一次返回的 pendingVersion。",
+        {"target": dict, "pendingVersion": str, "start": int, "end": int, "fade": int,
+         "side": str, "referenceBone": str, "reference": int, "point": str,
+         "x": float, "y": float, "z": float},
+    ),
+    (
+        "repair_motion_artifacts",
+        "试改（不入库，等用户确认）。修复 find_motion_artifacts 找到的 bone 在 start..end（含首尾，3至121帧）内的伪影。"
+        "mode=spike 在可信首尾之间插值，mode=smooth 做局部旋转去抖。strength 可选，范围(0,1]，默认自动。"
+        "本工具没有 fade。首次不传 pendingVersion，之后须传上一次返回的 pendingVersion。",
+        {"target": dict, "pendingVersion": str, "start": int, "end": int,
+         "bone": str, "mode": str, "strength": float},
+    ),
+    (
+        "transfer_body_part",
+        "试改（不入库，等用户确认）。把源动作的同名骨旋转迁移到目标：source 为来源引用（结构同 target，clip/placement），"
+        "sourceStart..sourceEnd 为源闭区间（1至601帧），start..end 为目标闭区间（3至601帧）。"
+        "side 取左/右/双，part 默认 arm，可传 hand/arm_hand。matchFrames 可选0至30，限定起手匹配帧数；fade 可选正整数。"
+        "source 须独立 @ 授权且同轮非空采样、版本已检查，区间须落在其 checked 范围内；不得与 target 同一引用或越权。"
+        "首次不传 pendingVersion，之后须传上一次返回的 pendingVersion。",
+        {"target": dict, "pendingVersion": str, "start": int, "end": int, "fade": int,
+         "source": dict, "sourceStart": int, "sourceEnd": int, "side": str,
+         "part": str, "matchFrames": int},
+    ),
+    (
+        "contact_hands",
+        "试改（不入库，等用户确认）。在 start..end（含首尾，3至121帧）内让双手相触。"
+        "confirmed 必须为 true：仅本轮用户明确确认接触后才传，不得编造确认。"
+        "gap 为两掌中心距离（模型单位），默认0，范围0至1。fade 可选正整数。"
+        "接触仅骨点约束，不保证网格无穿插；仅在用户也要求锁脚时先锁脚再接触。"
+        "首次不传 pendingVersion，之后须传上一次返回的 pendingVersion。",
+        {"target": dict, "pendingVersion": str, "start": int, "end": int, "fade": int,
+         "confirmed": bool, "gap": float},
+    ),
+    (
+        "stabilize_contact",
+        "试改（不入库，等用户确认）。在 start..end（含首尾，5至61帧）内把 side（左/右/双）稳定在 ground 高度。"
+        "ground 为足首近地世界Y（不是地板Y）。tolerance 默认0.08，范围0.001至0.5。"
+        "confirmed 必须为 true：仅本轮用户明确确认锁脚后才传，不得编造确认。"
+        "pelvis 默认 false，仅用户明确允许重心微调时才传 true。fade 可选正整数。"
+        "稳定仅骨点约束，不保证网格无穿插；先锁脚，再用 follow_body_point / contact_hands 跟随。"
+        "首次不传 pendingVersion，之后须传上一次返回的 pendingVersion。",
+        {"target": dict, "pendingVersion": str, "start": int, "end": int, "fade": int,
+         "side": str, "ground": float, "confirmed": bool, "tolerance": float, "pelvis": bool},
     ),
     # ============================================================ 原子写（当前片段）
     (
@@ -430,7 +569,26 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
 
 # 只有这里列出的能力会注册到 SDK，旧版原地编辑、列库及任意路径接口不可调用。
 _IMAGE_TOOLS = {"capture_pose_image", "capture_motion_sheet"}
-_ENABLED = _IMAGE_TOOLS | {
+# 上肢姿势精修（一期）：4 个只读 + 5 个候选写工具，全部薄转发到前端。
+_POSE_REFINE_TOOLS = {
+    'describe_rig', 'analyze_pose', 'find_motion_events', 'compare_motion',
+    'adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape', 'retime_body_part',
+}
+# 候选写工具：像 refine_hands 一样要求 target 带 version（采样 + 版本校验）。
+_POSE_WRITE_TOOLS = {
+    'adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape', 'retime_body_part',
+}
+# 高级姿势（二期）：2 个只读 + 5 个候选写工具，全部薄转发到前端。
+_ADVANCED_POSE_TOOLS = {
+    'find_motion_artifacts', 'find_support_intervals',
+    'follow_body_point', 'repair_motion_artifacts', 'transfer_body_part', 'contact_hands', 'stabilize_contact',
+}
+# 二期候选写工具：与一期同样要求 target 带 version 且同轮已非空采样；绝不进 SAVE_TOOLS。
+# transfer_body_part 的 source 由 MotionScope 另行授权（独立版本、采样、checked 范围）。
+_ADVANCED_WRITE_TOOLS = {
+    'follow_body_point', 'repair_motion_artifacts', 'transfer_body_part', 'contact_hands', 'stabilize_contact',
+}
+_ENABLED = _IMAGE_TOOLS | _POSE_REFINE_TOOLS | _ADVANCED_POSE_TOOLS | {
     'inspect_video', 'capture_video_motion', 'transfer_video_face', 'generate_action_from_video',
     'get_model_info', 'list_bones', 'list_morphs', 'get_pose_at_frame', 'get_mmd_knowledge',
     'vision_status', 'vision_probe', 'vision_answer', 'schedule_motion', 'wrist_events',
@@ -1176,7 +1334,25 @@ _REQUIRED = {
     'export_vmd': ['target'], 'save_vmd_to_storage': ['target', 'name'],
     'capture_pose_image': ['target', 'frame'], 'capture_motion_sheet': ['target', 'from', 'to'],
     'capture_preview': ['target', 'from', 'to', 'fps'],
-    'compare_motion': ['target', 'draft', 'frames'],
+    # 上肢姿势精修（一期）：可选字段（pendingVersion / fade / threshold / x-y-z）不进 required。
+    'describe_rig': ['target'],
+    'analyze_pose': ['target', 'frames'],
+    'find_motion_events': ['target', 'from', 'to', 'side'],
+    'compare_motion': ['target', 'pendingVersion', 'frames'],
+    'adjust_joint_pose': ['target', 'start', 'end', 'bone', 'axis', 'degrees'],
+    'move_effector': ['target', 'start', 'end', 'side'],
+    'orient_palm': ['target', 'start', 'end', 'side', 'axis', 'degrees'],
+    'set_hand_shape': ['target', 'start', 'end', 'side', 'preset'],
+    'retime_body_part': ['target', 'start', 'end', 'side', 'speed', 'anchor'],
+    # 高级姿势（二期）：与一期一致，可选字段（pendingVersion / fade / threshold / tolerance /
+    # strength / point / x-y-z / gap / part / matchFrames / pelvis）不进 required。
+    'find_motion_artifacts': ['target', 'from', 'to', 'bone'],
+    'find_support_intervals': ['target', 'from', 'to', 'side', 'ground'],
+    'follow_body_point': ['target', 'start', 'end', 'side', 'referenceBone', 'reference'],
+    'repair_motion_artifacts': ['target', 'start', 'end', 'bone', 'mode'],
+    'transfer_body_part': ['target', 'start', 'end', 'source', 'sourceStart', 'sourceEnd', 'side'],
+    'contact_hands': ['target', 'start', 'end', 'confirmed'],
+    'stabilize_contact': ['target', 'start', 'end', 'side', 'ground', 'confirmed'],
     'spatial_proposal': ['target', 'kind', 'side', 'start', 'end'],
     'set_bone_transform': ['bone', 'frame'],
     'analyze_clip_motion': ['clip_id'], 'simplify_clip': ['clip_id'],
@@ -1194,7 +1370,8 @@ def _tool_schema(name: str, fields: dict[str, type]) -> dict[str, Any]:
         })
     if 'target' in properties:
         required = ['kind', 'id']
-        if name in ('export_vmd', 'preview_motion', 'refine_hands', 'transfer_video_face'):
+        if name in ('export_vmd', 'preview_motion', 'refine_hands', 'transfer_video_face') \
+                or name in _POSE_WRITE_TOOLS or name in _ADVANCED_WRITE_TOOLS:
             required.append('version')
         kinds = ['clip', 'placement']
         properties['target'].update(required=required, properties={
@@ -1203,6 +1380,8 @@ def _tool_schema(name: str, fields: dict[str, type]) -> dict[str, Any]:
             'modelVersion': {'type': ['string', 'null'], 'description': '沿用检查回执中的模型版本，未加载为 null'},
             'from': {'type': 'integer'}, 'to': {'type': 'integer'},
         })
+    if name == 'transfer_body_part':
+        properties['source'] = dict(properties['target'], description='来源 inspect_motion 回执，to 为独占结束帧')
     return {'type': 'object', 'properties': properties, 'required': _REQUIRED.get(name, list(fields))}
 
 

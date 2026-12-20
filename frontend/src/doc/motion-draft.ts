@@ -2,6 +2,7 @@ import { addClip, clipById, type Project } from './project.ts';
 import { resolveMotion, versionOf, type MotionState, type MotionTarget } from './motion-target.ts';
 import { editMotion, type Edit } from './motion-edit.ts';
 import type { Clip } from './types.ts';
+import { advancedWrites, applyPatch } from './pose-tracks.ts';
 import { videoSourceOf } from './motion-source.ts';
 
 function changed(a:Record<string,unknown>,b:Record<string,unknown>) {
@@ -27,6 +28,15 @@ export function prepareMotion(st:MotionState,target:MotionTarget,operations:Edit
       throw Error(`操作越界，当前可用帧为 ${r.from+r.offset}–${hi-1+r.offset}（含两端）`);
     }
     if (op.op==='shift' && (op.start+Number(op.frames)<r.from||op.end+Number(op.frames)>=hi)) throw Error('错峰超出目标区间');
+    if(advancedWrites.some(n=>n===op.op)) {
+      if(!op.patch) throw Error('请通过专用姿势工具试改');
+      if(op.op==='transfer_body_part') {
+        if(!op.sourceReceipt?.version) throw Error('缺少来源版本');
+        resolveMotion(st,op.sourceReceipt);
+      }
+      clip=applyPatch(clip,op.start,op.end,op.patch);
+      return {op:op.op,start:op.start+r.offset,end:op.end+r.offset,delta:0};
+    }
     const res=editMotion(clip,op,op.sourceId?clipById(st.project,op.sourceId)?.clip:undefined,st.rig);
     hi+=res.delta;
     clip=res.clip;
@@ -38,7 +48,7 @@ export function prepareMotion(st:MotionState,target:MotionTarget,operations:Edit
   const noop=!diff.bones.length&&!diff.morphs.length&&!diff.ik.length&&!diff.visibility&&diff.before===diff.after;
   const videoSource = clip.videoSource ?? videoSourceOf(source);
   const edited:Clip={...clip,...(videoSource ? {videoSource} : {}),
-    provenance:{sourceId:source.id,version:r.receipt.version,requestId,operations:structuredClone(operations)}};
+    provenance:{sourceId:source.id,version:r.receipt.version,requestId,operations:operations.map(({patch:_,...summary})=>summary)}};
   const draft={kind:'draft' as const,id:requestId,version:versionOf(edited),from:r.receipt.from,to:hi+r.offset};
   const receipt={requestId,target:r.receipt,draft,steps,diff,noop};
   return {receipt,edited,original:r.clip,offset:r.offset,base:st.project,operations,block:r.block,delta:hi-r.to,name:source.name};
@@ -48,6 +58,7 @@ export function applyMotion(st:MotionState,draft:MotionDraft,operationName='调�
   const {receipt,base,edited,name}=draft;
   if (st.project!==base) throw Error('工程已变动，请重新预览');
   resolveMotion(st,receipt.target,true);
+  for(const op of draft.operations) if(op.sourceReceipt) resolveMotion(st,op.sourceReceipt);
   if (receipt.noop) return {project:base,target:receipt.target};
   const sourceEntry=draft.block?.libraryClip ?? clipById(base,receipt.target.id!)!;
   const sourceSeries=sourceEntry.clip.provenance?.series;
@@ -115,6 +126,7 @@ export class DraftSession {
     if (action==='remove') {
       if (index===undefined||!Number.isInteger(index)||!d.operations[index]) throw Error('操作索引无效');
       const changesTime = ['retime','hold','repeat','reverse','shift'].includes(d.operations[index].op);
+      if(d.operations.slice(index+1).some(op=>op.patch)) throw Error('后续精修依赖本步骤，请从末步撤销');
       if (changesTime && index<d.operations.length-1) throw Error('后续操作依赖时间映射，请重新选择范围');
       if (d.operations.length===1) { this.pending=undefined; return {discarded:true}; }
       this.pending=prepareMotion(st,d.receipt.target,d.operations.filter((_,i)=>index!==i),id);

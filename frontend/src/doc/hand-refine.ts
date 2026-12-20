@@ -81,11 +81,63 @@ function thumbsUp(rest:PoseReader,side:string) {
   return result;
 }
 
+function axisRotation(axis:Edit['axis'],degrees:number):Q {
+  if(axis!=='x'&&axis!=='y'&&axis!=='z') throw Error('旋转轴应为 x/y/z');
+  const half=degrees*Math.PI/360;
+  return {...zero,[axis]:Math.sin(half),w:Math.cos(half)};
+}
+
+/** MMD 标准手型，沿用点赞的弯指平面。拇指内收，V 手势只舒展、分开食指和中指。 */
+function handShape(rest:PoseReader,side:string,preset:Edit['preset']) {
+  if(!preset||!['fist','victory','open','thumbs_up'].includes(preset)) throw Error('未知手型');
+  const h=side==='左'?1:-1;
+  const joints:Record<string,Q>={};
+  if(preset==='open') {
+    for(const finger of '親人中薬小') for(const k of finger==='親'?'０１２':'１２３') joints[side+finger+'指'+k]=identity;
+    return joints;
+  }
+  Object.assign(joints,thumbsUp(rest,side));
+  if(preset==='thumbs_up') return joints;
+  const wrist=rest(side+'手首').p;
+  const across=unit(sub(rest(side+'人指１').p,rest(side+'小指１').p));
+  const forward=unit(sub(rest(side+'中指１').p,wrist));
+  const inward=scale(unit(cross(across,forward)),h);
+  let parent=identity;
+  for(const [i,k] of [...'０１２'].entries()) {
+    const name=side+'親指'+k,bone=rest(name);
+    const axis=i<2?sub(rest(side+'親指'+'１２'[i]).p,bone.p):vec(bone.bone.bindTranslation);
+    const goal=add(scale(forward,[.85,.55,.2][i]),add(scale(inward,[.45,.7,.35][i]),scale(across,[.15,-.55,-.95][i])));
+    joints[name]=align(axis,turn(inv(parent),goal));
+    parent=mul(parent,joints[name]);
+  }
+  if(preset==='victory') for(const finger of '人中') {
+    const prefix=side+finger+'指';
+    const axis=sub(rest(prefix+'２').p,rest(prefix+'１').p);
+    joints[prefix+'１']=align(axis,add(forward,scale(across,finger==='人'?.22:-.22)));
+    joints[prefix+'２']=joints[prefix+'３']=identity;
+  }
+  return joints;
+}
+
+export function armChain(rig:RigBone[],side:string) {
+  const indices=['腕','ひじ','手首'].map(part=>{
+    const name=side+part,i=rig.findIndex(b=>b.name===name);
+    if(i<0||rig.some((b,j)=>j!==i&&b.name===name)) throw Error(`骨骼缺失或映射重复 ${name}`);
+    return i;
+  });
+  for(let j=1;j<indices.length;j++) {
+    let i=indices[j];
+    for(let n=0;n<rig.length&&rig[i]&&i!==indices[j-1];n++) i=rig[i].parentIndex;
+    if(i!==indices[j-1]) throw Error(`${side}臂父子链不匹配`);
+  }
+  return indices;
+}
+
 /** 两段臂长确定肘部所在的圆，取离原肘最近的点，再补偿手腕世界旋转。 */
-function lift(read:PoseReader,side:string,height:number,frame:number) {
+function lift(read:PoseReader,side:string,offset:V,frame:number,relative:boolean) {
   const a=read(side+'腕'),b=read(side+'ひじ'),c=read(side+'手首');
   const upper=sub(b.p,a.p),lower=sub(c.p,b.p),u=length(upper),v=length(lower);
-  const target=add(sub(c.p,a.p),{...zero,y:height}),r=length(target);
+  const target=add(sub(c.p,a.p),relative?scale(offset,u+v):offset),r=length(target);
   if (r>=u+v||r<=Math.abs(u-v)) throw Error(`${side}手第 ${frame} 帧超出臂长，请减小高度或缩短区间`);
   const axis=unit(target),along=(r*r+u*u-v*v)/(2*r);
   const pole=unit(sub(upper,scale(axis,dot(upper,axis))));
@@ -101,13 +153,23 @@ function lift(read:PoseReader,side:string,height:number,frame:number) {
 
 export function refineHand(clip:Clip,e:Edit,start:number,end:number,rig:RigBone[]) {
   const {side,fade=0,height=0}=e;
-  if(side!=='左'&&side!=='右'&&side!=='双') throw Error('请选择左、右或双手');
+  const joint=e.op==='adjust_joint_pose';
+  if(!joint&&side!=='左'&&side!=='右'&&side!=='双') throw Error('请选择左、右或双手');
   if(!Number.isSafeInteger(fade)||fade<1||2*fade>end-start||end-start>600) throw Error('需要正整数过渡帧，区间需容纳两段过渡且不超过601帧');
-  const sides=side==='双'?['左','右']:[side];
+  const sides=side==='双'?['左','右']:side?[side]:[];
   const rest=rigPose(rig);
   const fixed:Record<string,Q>={};
-  if(e.op==='lift_wrist') {
-    if(!Number.isFinite(height)||!height) throw Error('请指定非零抬腕高度');
+  const moving=e.op==='lift_wrist'||e.op==='move_effector';
+  const offset=e.op==='move_effector'?e.vector:{...zero,y:height};
+  const degrees=e.rotationDeg??0;
+  if(moving) {
+    if(!offset||![offset.x,offset.y,offset.z].every(v=>Number.isFinite(v)&&(e.op==='lift_wrist'||Math.abs(v)<=.1))||!length(offset)) throw Error('需要非零偏移，XYZ 各轴不超过臂长的 10%');
+    for(const s of sides) armChain(rig,s);
+  } else if(joint||e.op==='orient_palm') {
+    if(!Number.isFinite(degrees)||!degrees||Math.abs(degrees)>(joint?45:30)) throw Error('旋转角度无效或超限');
+    if(joint&&(!e.bones||e.bones.length!==1||!upperJoint.test(e.bones[0]))) throw Error('请选择一根上半身控制骨');
+  } else if(e.op==='set_hand_shape') {
+    for(const s of sides) Object.assign(fixed,handShape(rest,s,e.preset));
   } else if(e.op==='thumbs_up') {
     for(const s of sides) Object.assign(fixed,thumbsUp(rest,s));
   } else {
@@ -117,7 +179,8 @@ export function refineHand(clip:Clip,e:Edit,start:number,end:number,rig:RigBone[
     }
     if(!Object.keys(fixed).length) throw Error('请提供指骨局部四元数');
   }
-  const names=e.op==='lift_wrist'?sides.flatMap(s=>['腕','ひじ','手首'].map(n=>s+n)):Object.keys(fixed);
+  const names=moving?sides.flatMap(s=>['腕','ひじ','手首'].map(n=>s+n)):
+    joint?e.bones!:e.op==='orient_palm'?sides.map(s=>s+'手首'):Object.keys(fixed);
   const tracks={...clip.boneTracks};
   // 仅展开跨越两侧边界的插值段，保持其余原始曲线和所有整数帧采样。
   for(const n of names) {
@@ -133,13 +196,20 @@ export function refineHand(clip:Clip,e:Edit,start:number,end:number,rig:RigBone[
   for(let f=start;f<=end;f++) {
     const t=Math.min(1,(f-start)/fade,(end-f)/fade),weight=t*t*(3-2*t);
     const goals={...fixed};
-    if(e.op==='lift_wrist'&&weight) {
+    if(moving&&weight) {
       const read=rigPose(rig,clip,f);
-      for(const s of sides) Object.assign(goals,lift(read,s,height*weight,f));
+      for(const s of sides) Object.assign(goals,lift(read,s,scale(offset!,weight),f,e.op==='move_effector'));
+    } else if(e.op==='orient_palm'&&weight) {
+      const read=rigPose(rig,clip,f),delta=axisRotation(e.axis,degrees*weight);
+      for(const n of names) {
+        const wrist=read(n);
+        goals[n]=mul(inv(wrist.parent),mul(delta,wrist.q));
+      }
     }
     for(const n of names) {
       const old=sampleBoneTrack(clip.boneTracks[n]??[],f)??makeBoneKeyframe(n,f);
-      const rotation=!weight?old.rotation:e.op==='lift_wrist'?goals[n]:slerp(old.rotation,goals[n],weight);
+      const rotation=!weight?old.rotation:joint?mul(old.rotation,axisRotation(e.axis,degrees*weight)):
+        moving||e.op==='orient_palm'?goals[n]:slerp(old.rotation,goals[n],weight);
       const boundary=f===start?clip.boneTracks[n]?.find(k=>k.frame===start):undefined;
       tracks[n].push(boundary??makeBoneKeyframe(n,f,{rotation,translation:old.translation}));
     }
@@ -153,3 +223,8 @@ export function refineHand(clip:Clip,e:Edit,start:number,end:number,rig:RigBone[
   }
   return {...clip,boneTracks:tracks};
 }
+
+export const upperJoint=/^(上半身[23２３]?|首|頭|[左右](肩|腕|ひじ|手首))$/;
+
+// 世界空间约束与原有移腕共用同一套父链、旋转和肘部求解约定。
+export { add, sub, scale, length, inv, turn, identity, zero, lift };

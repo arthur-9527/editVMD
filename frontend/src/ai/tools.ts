@@ -20,6 +20,10 @@
 
 import { createElement, useCallback, useEffect, useRef, useState } from "react";
 import { HandPreview, type PreviewAction } from './HandPreview.tsx';
+import { advancedWrites } from '../doc/pose-tracks.ts';
+import { advancedPose } from './advanced-pose.ts';
+import { poseReads, poseWrites } from '../doc/pose-refinement.ts';
+import { inspectPose, previewPose } from './pose-tools.ts';
 import { checkMorphs } from '../doc/motion-morphs.ts';
 
 import { aiChannel } from "./channel.ts";
@@ -149,7 +153,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
   const saving=useRef(false);
   async function onAction(d:MotionDraft,action:PreviewAction) {
     const session=drafts.current;
-    if(saving.current||session.pending!==d) throw Error('候选已变化或正在保存');
+    if(saving.current||capture.current||session.pending!==d) throw Error('候选已变化或正在保存');
     const st={...readStudio(),rig:engineGetterRef.current()?.getSkeleton()};
     const {requestId,draft}=d.receipt;
     if(action==='apply') {
@@ -160,7 +164,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
       try {
         await syncLibraryEntries([entry]);
         const latest=readStudio().project;
-        actions.commitProject({...latest,library:[...latest.library,entry]},{label:'手部精修'});
+        actions.commitProject({...latest,library:[...latest.library,entry]},{label:'姿势精修'});
         session.pending=undefined;
       } finally {saving.current=false;}
     } else {
@@ -274,7 +278,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
             const current=drafts.current.pending;
             const same=current?.base===st.project&&JSON.stringify(current.receipt.target)===JSON.stringify(r.receipt);
             return ok({target:r.receipt,name:r.name,space:"document-local",samples,morphCheck,unsupportedMorphs,
-              ...(same?{pendingVersion:current.receipt.draft.version,pendingSteps:current.operations}:{}),
+              ...(same?{pendingVersion:current.receipt.draft.version,pendingSteps:current.edited.provenance?.operations}:{}),
               bones:Object.keys(c.boneTracks),morphs:Object.keys(c.morphTracks),ik:Object.keys(c.ikTracks),source:c.provenance,
               videoSource:c.videoSource ?? (r.entry?.sourceVideoId ? {kind:'capture',id:r.entry.sourceVideoId} : null)});
           }
@@ -282,29 +286,25 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
             const r = resolveMotion(st, a.target as MotionTarget, true);
             return ok({target: r.receipt, ...scheduleEvents(a.events as MotionEvent[], r.receipt.from, r.receipt.to)});
           }
+          case 'adjust_joint_pose':
+          case 'move_effector':
+          case 'orient_palm':
+          case 'set_hand_shape':
+          case 'retime_body_part':
           case 'refine_hands': {
-            checkMotionTool('preview_motion',a,true);
-            checkMotionTool('capture_pose_image',a,false);
             if(!engine?.getModelName()) throw Error('请先加载角色');
-            if(saving.current) throw Error('正在保存，请稍后再试');
-            const session=drafts.current,previous=session.pending;
-            const target=a.target as MotionTarget;
-            const r=resolveMotion(st,target,true);
-            if(!target.version||previous?.receipt.draft.version!==(a.pendingVersion||undefined)||
-               (previous&&JSON.stringify(previous.receipt.target)!==JSON.stringify(r.receipt))) {
-              throw Error('请重新检查原件及候选版本，或先丢弃其他试改');
-            }
-            const ops=a.operations as Edit[];
-            if(!Array.isArray(ops)||ops.some(op=>!['thumbs_up','finger_pose','lift_wrist'].includes(op.op)||
-              !Number.isSafeInteger(op.start)||!Number.isSafeInteger(op.end)||op.sourceId)) throw Error('请指定手部操作与起止帧');
-            const rig=engine.getSkeleton();
-            const receipt=session.preview({...st,rig},previous?.receipt.draft??r.receipt,ops,previous?.receipt.requestId??call.request_id);
-            setPending(session.pending);
-            return ok({target:r.receipt,saved:false,pendingVersion:receipt.draft.version,steps:receipt.steps,diff:receipt.diff,noop:receipt.noop});
+            if(saving.current||capture.current) throw Error('正在保存或采样，请稍后再试');
+            const result=previewPose(tool,a,st,drafts.current,engine,call.request_id);
+            setPending(drafts.current.pending);
+            return ok(result);
           }
           case "preview_motion": {
-            if(drafts.current.pending) throw Error('请先确认或丢弃当前手部试改');
+            if(drafts.current.pending) throw Error('请先确认或丢弃当前姿势试改');
             const ops = a.operations as Edit[];
+            if(!Array.isArray(ops)||ops.some(op=>!op||typeof op!=='object'||'patch' in op||'sourceReceipt' in op||
+              poseWrites.has(op.op)||poseReads.has(op.op)||['thumbs_up','finger_pose','lift_wrist'].includes(op.op))) {
+              throw Error('请使用专用姿势工具');
+            }
             const known = engine?.getMorphNames() ?? [];
             const real=engine?.getRealBoneNames()??[];
             for (const op of ops) for (const n of op.bones ?? []) {
@@ -481,22 +481,17 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
             capture.current?.abort();
             return ok({running});
           }
-          case 'compare_motion': {
-            if (!engine || capture.current) throw Error('请等待引擎空闲');
-            const draft = drafts.current.pending;
-            if (!draft || !a.target || (a.draft as {kind?:string})?.kind !== 'draft') throw Error('需要原件和有效候选');
-            const source = resolveMotion(st, a.target as MotionTarget);
-            const candidate = drafts.current.read(st, a.draft as MotionDraft['receipt']['draft']);
-            if (JSON.stringify(source.receipt) !== JSON.stringify(draft.receipt.target)) throw Error('原件与候选来源不符');
-            const { frames, editedFrames = frames } = a;
-            if (!Array.isArray(frames) || !Array.isArray(editedFrames) || !frames.length || frames.length > 8 || frames.length !== editedFrames.length) throw Error('需要 1–8 对帧号');
-            const bones = engine.getSkeleton();
-            const take = (r: typeof source | typeof candidate, f: number) => mainSkeleton({bones,positions:sampleAt(r,f,engine.sampleFrame).positions});
-            const snaps = [...frames.map(f=>take(source,f)),...editedFrames.map(f=>take(candidate,f))];
-            const view = viewOf(a.view);
-            const canvas = drawMotionSheet([...frames,...editedFrames],snaps,view,224,frames.length);
-            return ok({image_base64:canvasToBase64(canvas),note:JSON.stringify({view,original:source.receipt,draft:candidate.receipt,top:frames,bottom:editedFrames})});
-          }
+          case 'follow_body_point':
+          case 'contact_hands':
+          case 'stabilize_contact':
+          case 'repair_motion_artifacts':
+          case 'transfer_body_part':
+          case 'find_motion_artifacts':
+          case 'find_support_intervals':
+          case 'describe_rig':
+          case 'analyze_pose':
+          case 'find_motion_events':
+          case 'compare_motion':
           case 'spatial_proposal':
           case 'wrist_events':
           case 'motion_report':
@@ -527,6 +522,16 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
             capture.current=controller;
             setCapturing(true);
             try {
+              if(advancedWrites.some(name=>name===tool)||tool==='find_motion_artifacts'||tool==='find_support_intervals') {
+                if(!engine.getModelName()||saving.current) throw Error('请先加载角色并等待保存结束');
+                const result=await advancedPose(tool,a,st,drafts.current,engine,call.request_id,check);
+                setPending(drafts.current.pending);
+                return ok(result);
+              }
+              if (poseReads.has(tool)) {
+                if(!engine.getModelName()) throw Error('请先加载角色');
+                return ok(await inspectPose(tool,a,st,drafts.current,engine,check));
+              }
               if (tool === 'spatial_proposal' || tool === 'wrist_events') {
                 if (a.side !== '左' && a.side !== '右') throw Error('请指定角色侧别');
                 const names = engine.getBoneNames();
@@ -1252,7 +1257,7 @@ export function ToolBridge(props: ToolBridgeDeps) {
         request_id: requestId, tool,
         args: {...(data.args as Record<string, unknown>), requestId},
       });
-      const write = WRITE_TOOLS.has(tool) || tool === 'preview_motion' || tool === 'refine_hands';
+      const write = WRITE_TOOLS.has(tool) || tool === 'preview_motion' || tool === 'refine_hands' || poseWrites.has(tool);
       const pending = write ? writes.then(run) : run();
       if (write) writes = pending.then(() => undefined, () => undefined);
       const result = await pending;
@@ -1278,6 +1283,7 @@ export function ToolBridge(props: ToolBridgeDeps) {
 }
 
 const EDITOR_TOOLS = new Set([
+  ...poseReads, ...poseWrites,
   'refine_hands', 'import_capture', 'transfer_video_face',
   'get_model_info','list_bones','list_morphs','get_pose_at_frame','schedule_motion',
   'wrist_events','spatial_proposal','motion_report','inspect_motion','preview_motion',

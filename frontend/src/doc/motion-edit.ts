@@ -1,3 +1,5 @@
+import type { AdvancedWrite, Patch } from './pose-tracks.ts';
+import type { MotionTarget } from './motion-target.ts';
 import { refineHand, type RigBone } from './hand-refine.ts';
 import { makeBoneKeyframe, sampleBoneTrack, sampleMorphTrack, maxFrameOf } from './clip-ops.ts';
 import { stateAt } from './motion-target.ts';
@@ -7,7 +9,11 @@ import { rdpQuat, rdpVec3 } from './simplify-rdp.ts';
 
 /** 操作的 start/end 均包含，按上一项输出的帧域解释。 */
 export interface Edit {
-  op: 'retime'|'hold'|'reverse'|'repeat'|'scale_motion'|'rotate'|'mirror'|'copy'|'shift'|'morph'|'repair'|'smooth'|'bake'|'path'|'overlay'|'pin'|'seam'|'replace'|'reduce'|'thumbs_up'|'finger_pose'|'lift_wrist';
+  op: 'retime'|'hold'|'reverse'|'repeat'|'scale_motion'|'rotate'|'mirror'|'copy'|'shift'|'morph'|'repair'|'smooth'|'bake'|'path'|'overlay'|'pin'|'seam'|'replace'|'reduce'|'thumbs_up'|'finger_pose'|'lift_wrist'
+    |'move_effector'|'orient_palm'|'adjust_joint_pose'|'set_hand_shape'|AdvancedWrite;
+  // 仅精修会话内部使用，不接受来自 RPC 的 patch。
+  patch?:Patch; sourceReceipt?:MotionTarget; sourceEnd?:number; report?:Record<string,unknown>;
+  preset?: 'open'|'fist'|'victory'|'thumbs_up';
   side?: '左'|'右'|'双'; height?: number; joints?:Record<string,Quat4>;
   rotationDeg?: number; positionError?: number;
   start?: number; end?: number; bones?: string[]; morphs?: string[];
@@ -192,7 +198,7 @@ function reduceKeys(dense: BoneKeyframe[], start: number, end: number, edit: Edi
 
 export function editMotion(clip:Clip,e:Edit,source?:Clip,rig?:RigBone[]) {
   const last=clip.frameCount, a=integer(e.start??0,0,last), b=e.op==='hold'?a:integer(e.end??last,a,last);
-  if (['thumbs_up','finger_pose','lift_wrist'].includes(e.op)) {
+  if (['thumbs_up','finger_pose','lift_wrist','move_effector','orient_palm','adjust_joint_pose','set_hand_shape'].includes(e.op)) {
     if (!rig?.length) throw Error('手部精修需要加载模型');
     return {clip:refineHand(clip,e,a,b,rig),start:a,end:b,delta:0};
   }
@@ -204,7 +210,7 @@ export function editMotion(clip:Clip,e:Edit,source?:Clip,rig?:RigBone[]) {
   if (morphs.length&&!timing&&!['morph','shift','replace','bake'].includes(e.op)) throw Error('该操作不支持表情');
   if (bones.length&&e.op==='morph') throw Error('表情编辑禁止传入骨骼');
   const map=timeMap(e,a,b,last,selected);
-  const result=(next:Clip)=>({clip:next,start:a,end:map.stop,delta:map.last-last});
+  const result=(next:Clip)=>({clip:next,start:a,end:timing&&e.side&&e.anchor!==undefined?e.anchor:map.stop,delta:map.last-last});
   if (e.op==='retime'&&!map.delta&&!e.ease) return result(clip);
   if ((map.last+1)*(1+bones.length+morphs.length+Object.keys(clip.ikTracks).length)>300000) throw Error('采样量过大，请缩小目标');
   const out={...clip,boneTracks:{...clip.boneTracks},morphTracks:{...clip.morphTracks}};

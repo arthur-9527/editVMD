@@ -1,0 +1,311 @@
+"""一期上肢姿势精修：注册、权限、转发、提示。离线，不请求模型或视频服务。
+
+覆盖 9 个新工具：
+  只读  describe_rig / analyze_pose / find_motion_events / compare_motion
+  候选写 adjust_joint_pose / move_effector / orient_palm / set_hand_shape / retime_body_part
+"""
+import json
+import unittest
+from unittest.mock import AsyncMock
+
+from app.ai import motion_scope
+from app.ai.motion_scope import MotionScope, SAVE_TOOLS, TARGET_TOOLS
+from app.ai.prompts import build_static_prefix
+from app.ai.tool_progress import TOOL_LABELS, tool_label
+from app.ai.tools import server
+from app.ai.tools.bridge import EDITOR_PREFIX
+
+POSE_READONLY = ('describe_rig', 'analyze_pose', 'find_motion_events', 'compare_motion')
+POSE_WRITE = ('adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape', 'retime_body_part')
+POSE_ALL = POSE_READONLY + POSE_WRITE
+
+# 每个工具一份能过 schema/转发的最小参数（target 由测试注入）。
+_MIN_ARGS = {
+    'describe_rig': {},
+    'analyze_pose': {'frames': [1, 5]},
+    'find_motion_events': {'from': 0, 'to': 30, 'side': '左'},
+    'compare_motion': {'pendingVersion': 'pv0', 'frames': [1, 5]},
+    'adjust_joint_pose': {'start': 0, 'end': 12, 'bone': '左肩', 'axis': 'x', 'degrees': 15},
+    'move_effector': {'start': 0, 'end': 12, 'side': '左', 'x': 0.05},
+    'orient_palm': {'start': 0, 'end': 12, 'side': '右', 'axis': 'y', 'degrees': 20},
+    'set_hand_shape': {'start': 0, 'end': 12, 'side': '双', 'preset': 'fist'},
+    'retime_body_part': {'start': 0, 'end': 12, 'side': '左', 'speed': 1.5, 'anchor': 20},
+}
+_TARGET = {'kind': 'clip', 'id': 'c1', 'version': 'v1'}
+
+
+def _args(name):
+    return {'target': dict(_TARGET), **_MIN_ARGS[name]}
+
+
+class PoseRefinementRegistration(unittest.TestCase):
+    def test_all_nine_registered_enabled_and_unique(self):
+        names = [n for n, _, _ in server.TOOL_SPECS]
+        enabled = server.mcp_tool_names()
+        for name in POSE_ALL:
+            with self.subTest(tool=name):
+                self.assertIn(name, names)
+                self.assertEqual(names.count(name), 1)
+                self.assertIn(name, server._ENABLED)
+                self.assertIn(f'mcp__editvmd__{name}', enabled)
+
+    def test_compare_motion_uses_new_signature_not_draft(self):
+        fields = dict((n, f) for n, _, f in server.TOOL_SPECS)['compare_motion']
+        self.assertEqual(set(fields), {'target', 'pendingVersion', 'frames'})
+        self.assertNotIn('draft', fields)
+        self.assertNotIn('editedFrames', fields)
+        self.assertNotIn('view', fields)
+
+    def test_readonly_target_needs_no_version_write_target_needs_version(self):
+        specs = {n: f for n, _, f in server.TOOL_SPECS}
+        for name in POSE_READONLY:
+            with self.subTest(tool=name, kind='readonly'):
+                schema = server._tool_schema(name, specs[name])
+                self.assertEqual(schema['properties']['target']['required'], ['kind', 'id'])
+                self.assertEqual(set(schema['properties']['target']['properties']['kind']['enum']),
+                                 {'clip', 'placement'})
+        for name in POSE_WRITE:
+            with self.subTest(tool=name, kind='write'):
+                schema = server._tool_schema(name, specs[name])
+                self.assertIn('version', schema['properties']['target']['required'])
+
+    def test_required_fields_and_optionals(self):
+        specs = {n: f for n, _, f in server.TOOL_SPECS}
+        schema = lambda n: server._tool_schema(n, specs[n])  # noqa: E731
+        self.assertEqual(schema('describe_rig')['required'], ['target'])
+        self.assertEqual(schema('analyze_pose')['required'], ['target', 'frames'])
+        self.assertEqual(schema('find_motion_events')['required'], ['target', 'from', 'to', 'side'])
+        self.assertEqual(schema('compare_motion')['required'], ['target', 'pendingVersion', 'frames'])
+        self.assertEqual(schema('adjust_joint_pose')['required'],
+                         ['target', 'start', 'end', 'bone', 'axis', 'degrees'])
+        self.assertEqual(schema('move_effector')['required'], ['target', 'start', 'end', 'side'])
+        self.assertEqual(schema('orient_palm')['required'],
+                         ['target', 'start', 'end', 'side', 'axis', 'degrees'])
+        self.assertEqual(schema('set_hand_shape')['required'], ['target', 'start', 'end', 'side', 'preset'])
+        self.assertEqual(schema('retime_body_part')['required'],
+                         ['target', 'start', 'end', 'side', 'speed', 'anchor'])
+        # 可选字段不进 required：pendingVersion（首次不传）、fade（默认自动）、threshold、move 的 x/y/z。
+        # compare_motion 的 pendingVersion 是必填，其余工具的 pendingVersion 可选。
+        for name in ('describe_rig', 'analyze_pose', 'find_motion_events', 'adjust_joint_pose',
+                     'move_effector', 'orient_palm', 'set_hand_shape', 'retime_body_part'):
+            self.assertNotIn('pendingVersion', schema(name)['required'], name)
+        self.assertIn('pendingVersion', schema('compare_motion')['required'])
+        for name in ('adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape'):
+            self.assertNotIn('fade', schema(name)['required'], name)
+        self.assertNotIn('threshold', schema('find_motion_events')['required'])
+        for axis in ('x', 'y', 'z'):
+            self.assertNotIn(axis, schema('move_effector')['required'])
+        # 变速没有 fade 字段。
+        self.assertNotIn('fade', schema('retime_body_part')['properties'])
+        # 其余写工具都有 fade 字段（可选）。
+        for name in ('adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape'):
+            self.assertIn('fade', schema(name)['properties'], name)
+
+    def test_progress_labels_cover_new_tools(self):
+        registered = {n.removeprefix('mcp__editvmd__') for n in server.mcp_tool_names()}
+        self.assertEqual(set(TOOL_LABELS), registered | {'WebSearch'})
+        for name in POSE_ALL:
+            with self.subTest(tool=name):
+                self.assertIn(name, TOOL_LABELS)
+                self.assertNotEqual(tool_label(name, {}), '正在处理…', name)
+
+
+class PoseRefinementPermissions(unittest.TestCase):
+    def test_all_nine_in_target_tools_and_none_in_save_tools(self):
+        for name in POSE_ALL:
+            with self.subTest(tool=name):
+                self.assertIn(name, TARGET_TOOLS)
+                self.assertNotIn(name, SAVE_TOOLS)
+
+    def test_write_tools_are_candidate_tools_like_refine_hands(self):
+        for name in POSE_WRITE:
+            self.assertIn(name, motion_scope._CANDIDATE_TOOLS, name)
+        self.assertIn('refine_hands', motion_scope._CANDIDATE_TOOLS)
+        # 候选写工具绝不进 SAVE_TOOLS（不触发入库确认）。
+        for name in POSE_WRITE:
+            self.assertNotIn(name, SAVE_TOOLS, name)
+
+    def test_unauthorized_target_rejected_for_all_nine(self):
+        for name in POSE_ALL:
+            with self.subTest(tool=name):
+                scope = MotionScope()
+                scope.begin('', '精修')  # 没有绑定任何引用
+                with self.assertRaises(ValueError):
+                    scope.authorize(name, {'target': {'kind': 'clip', 'id': 'ghost', 'version': 'v'}})
+
+    def test_readonly_tools_need_no_sampling(self):
+        for name in POSE_READONLY:
+            with self.subTest(tool=name):
+                scope = MotionScope()
+                scope.begin(json.dumps([_TARGET]), '精修')
+                # 未 inspect 采样也应通过（只读按 inspect 目标权限）。
+                scope.authorize(name, _args(name))
+                self.assertEqual(scope.sampled, set())
+
+    def test_write_tools_require_inspect_sampling(self):
+        for name in POSE_WRITE:
+            with self.subTest(tool=name):
+                scope = MotionScope()
+                scope.begin(json.dumps([_TARGET]), '精修')
+                # 有引用但未采样 -> 拒绝。
+                with self.assertRaises(ValueError):
+                    scope.authorize(name, _args(name))
+                # inspect 但空采样 -> 仍未采样 -> 拒绝。
+                scope.record('inspect_motion', {'ok': True, 'data': {'target': _TARGET}})
+                with self.assertRaises(ValueError):
+                    scope.authorize(name, _args(name))
+                # 非空采样 -> 通过，且 target 被替换为已校验的 checked。
+                scope.record('inspect_motion', {'ok': True, 'data': {'target': _TARGET, 'samples': [1, 2]}})
+                args = _args(name)
+                scope.authorize(name, args)
+                self.assertIn(('clip', 'c1'), scope.sampled)
+
+    def test_generated_base_requires_confirmed_receipt_and_new_samples(self):
+        for tool in ('import_capture', 'import_vmd_bytes', 'generate_motion',
+                     'generate_walk_cycle', 'generate_idle_breath'):
+            with self.subTest(tool=tool):
+                scope = MotionScope()
+                scope.begin('', '生成基础动作，然后精修左手')
+                scope.record(tool, {'ok': True, 'data': {'saved': False, 'target': _TARGET}})
+                with self.assertRaises(ValueError):
+                    scope.authorize('inspect_motion', {'target': _TARGET})
+                scope.record(tool, {'ok': True, 'data': {'saved': True, 'target': _TARGET}})
+                scope.authorize('inspect_motion', {'target': _TARGET})
+                with self.assertRaises(ValueError):
+                    scope.authorize('move_effector', _args('move_effector'))
+                scope.record('inspect_motion', {'ok': True, 'data': {'target': _TARGET, 'samples': [1]}})
+                scope.authorize('move_effector', _args('move_effector'))
+                with self.assertRaises(ValueError):
+                    scope.authorize('export_vmd', {'target': _TARGET})
+
+    def test_replayed_import_does_not_widen_selection(self):
+        scope = MotionScope()
+        scope.begin(json.dumps([{**_TARGET, 'from': 8, 'to': 20}]), '精修')
+        scope.record('import_vmd_bytes', {'ok': True, 'data': {'saved': True, 'target': _TARGET}})
+        with self.assertRaises(ValueError):
+            scope.authorize('analyze_pose', {'target': {**_TARGET, 'from': 0}})
+
+    def test_write_tools_reject_version_mismatch(self):
+        for name in POSE_WRITE:
+            with self.subTest(tool=name):
+                scope = MotionScope()
+                scope.begin(json.dumps([_TARGET]), '精修')
+                scope.record('inspect_motion', {'ok': True, 'data': {'target': _TARGET, 'samples': [1]}})
+                wrong = {'kind': 'clip', 'id': 'c1', 'version': 'WRONG'}
+                with self.assertRaises(ValueError):
+                    scope.authorize(name, {'target': wrong, **_MIN_ARGS[name]})
+
+    def test_write_tools_reject_unauthorized_source_id(self):
+        # 候选写工具走与 refine_hands 相同的分支：operations 里的 sourceId 必须是已授权引用。
+        scope = MotionScope()
+        scope.begin(json.dumps([_TARGET]), '精修')
+        scope.record('inspect_motion', {'ok': True, 'data': {'target': _TARGET, 'samples': [1]}})
+        with self.assertRaises(ValueError):
+            scope.authorize('refine_hands', {
+                'target': _TARGET,
+                'operations': [{'op': 'x', 'sourceId': 'not-a-ref'}],
+            })
+
+    def test_intended_refinement_flow_is_permitted(self):
+        # 自然语言 → inspect 采样 → 组合试改（首次/追加）→ compare，全程同一原件版本。
+        scope = MotionScope()
+        scope.begin(json.dumps([_TARGET]), '把左手抬起来')
+        scope.record('inspect_motion', {'ok': True, 'data': {'target': _TARGET, 'samples': [0, 10, 20]}})
+        # 首次试改不传 pendingVersion。
+        first = _args('move_effector')
+        scope.authorize('move_effector', first)
+        # 追加试改传 pendingVersion，target 仍是已检查的原件。
+        second = {**_args('set_hand_shape'), 'pendingVersion': 'pv-abc'}
+        scope.authorize('set_hand_shape', second)
+        # 只读：分析候选（pendingVersion 可选）与对比（pendingVersion 必填）。
+        scope.authorize('analyze_pose', {**_args('analyze_pose'), 'pendingVersion': 'pv-abc'})
+        scope.authorize('compare_motion', {**_args('compare_motion'), 'pendingVersion': 'pv-abc'})
+        # 过期版本的目标被拒绝。
+        stale = {'kind': 'clip', 'id': 'c1', 'version': 'STALE'}
+        with self.assertRaises(ValueError):
+            scope.authorize('orient_palm', {'target': stale, **_MIN_ARGS['orient_palm']})
+
+
+class PoseRefinementForwarding(unittest.IsolatedAsyncioTestCase):
+    async def test_all_nine_forward_original_names(self):
+        bridge = AsyncMock()
+        bridge.call.return_value = {'ok': True, 'data': {'pendingVersion': 'pv1'}}
+        forward = server.make_forward(bridge)
+        for name in POSE_ALL:
+            with self.subTest(tool=name):
+                args = _args(name)
+                result = await forward(name, args)
+                self.assertFalse(result.get('is_error'), name)
+                # 薄转发：工具原名原样送到前端（editor_v2/ 前缀）。
+                self.assertEqual(bridge.call.await_args.args[0], name)
+                self.assertEqual(bridge.call.await_args.args[1]['target'], args['target'])
+
+    async def _bridge_capturing(self, data):
+        captured = {}
+        holder = {}
+
+        async def broadcast(event, data_):
+            captured['tool'] = data_['tool']
+            captured['args'] = data_['args']
+            holder['bridge'].resolve(data_['request_id'], True, data)
+
+        bridge = server.ToolBridge(lambda: 'session', broadcast=broadcast, timeout=0.5)
+        holder['bridge'] = bridge
+        return bridge, captured
+
+    async def test_write_tool_forwards_original_name_and_edit_params(self):
+        bridge, captured = await self._bridge_capturing({'pendingVersion': 'pv1', 'target': _TARGET})
+        bridge.scope.begin(json.dumps([_TARGET]), '精修')
+        bridge.scope.record('inspect_motion', {'ok': True, 'data': {'target': _TARGET, 'samples': [1, 2]}})
+        forward = server.make_forward(bridge)
+        result = await forward('adjust_joint_pose', _args('adjust_joint_pose'))
+        self.assertFalse(result.get('is_error'))
+        self.assertEqual(captured['tool'], EDITOR_PREFIX + 'adjust_joint_pose')
+        # 编辑参数原样转发；target 被替换为已校验的 checked（仍含 version）。
+        self.assertEqual(captured['args']['bone'], '左肩')
+        self.assertEqual(captured['args']['degrees'], 15)
+        self.assertEqual(captured['args']['target']['version'], 'v1')
+
+    async def test_write_tool_blocked_without_sampling_never_reaches_frontend(self):
+        bridge, captured = await self._bridge_capturing({})
+        bridge.scope.begin(json.dumps([_TARGET]), '精修')  # 未采样
+        forward = server.make_forward(bridge)
+        result = await forward('move_effector', _args('move_effector'))
+        self.assertTrue(result.get('is_error'))
+        self.assertNotIn('tool', captured)  # 未广播到前端
+
+    async def test_candidate_write_result_without_saved_flag_is_not_a_save(self):
+        # 候选写工具不在 SAVE_TOOLS：即使回执没有 saved:true 也不算入库失败。
+        bridge, _captured = await self._bridge_capturing({'pendingVersion': 'pv2', 'target': _TARGET})
+        bridge.scope.begin(json.dumps([_TARGET]), '精修')
+        bridge.scope.record('inspect_motion', {'ok': True, 'data': {'target': _TARGET, 'samples': [1]}})
+        forward = server.make_forward(bridge)
+        result = await forward('set_hand_shape', _args('set_hand_shape'))
+        self.assertFalse(result.get('is_error'))
+
+
+class PoseRefinementPrompts(unittest.TestCase):
+    def test_flow_is_stated(self):
+        prefix = build_static_prefix()
+        for token in ('inspect_motion', 'describe_rig', 'analyze_pose', 'find_motion_events',
+                      'compare_motion', 'adjust_joint_pose', 'move_effector', 'orient_palm',
+                      'set_hand_shape', 'retime_body_part', 'pendingVersion',
+                      '组合试改', '用户确认', '先 inspect_motion 带 frames 非空采样原件',
+                      '首次不传 pendingVersion', 'retime_body_part 先调速再调姿态',
+                      'pendingVersion 必填，仅与当前同原件候选对比'):
+            with self.subTest(token=token):
+                self.assertIn(token, prefix)
+
+    def test_no_preview_motion_mixup_and_no_false_save_claim(self):
+        prefix = build_static_prefix()
+        self.assertIn('不能用 preview_motion 代替或保存', prefix)
+        self.assertIn('未获用户确认前不得说已保存或已入库', prefix)
+        # PERSONA 明确试改候选未确认前不入库。
+        self.assertIn('试改阶段只报告已试改，未确认前不得说已保存或已入库', prefix)
+
+    def test_prompt_is_deterministic(self):
+        self.assertEqual(build_static_prefix(), build_static_prefix())
+
+
+if __name__ == '__main__':
+    unittest.main()
