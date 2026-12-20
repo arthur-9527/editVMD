@@ -3,7 +3,8 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STATE="$ROOT/.run"
-COMPOSE="$ROOT/docker-compose-dev.yml"
+COMPOSE="$ROOT/docker-compose.yml"
+[[ -f "$COMPOSE" ]] || { echo "[dev] 找不到 $COMPOSE" >&2; exit 1; }
 export COMPOSE_REMOVE_ORPHANS=0 COMPOSE_IGNORE_ORPHANS=1
 mkdir -p "$STATE" || exit 1
 exec 9>"$STATE/dev.lock"
@@ -11,12 +12,8 @@ info() { echo "[dev] $*"; }
 err() { echo "[dev] $*" >&2; }
 
 # 兼容已有 editvmd_pgdata；推理服务另用项目名，以免替换部署版容器。
-db() {
-  local file="$ROOT/docker-compose.yml"
-  [[ -f "$file" ]] || file="$COMPOSE"
-  docker compose -p editvmd -f "$file" "$@"
-}
-inference() { docker compose -p editvmd-dev -f "$COMPOSE" "$@"; }
+db() { docker compose -p editvmd -f "$COMPOSE" "$@"; }
+inference() { docker compose -p editvmd-dev -f "$COMPOSE" --profile dev "$@"; }
 start_db() {
   info '启动 PostgreSQL :55432'
   db up -d --wait --wait-timeout 60 db
@@ -29,17 +26,27 @@ stop_containers() {
   return "$failed"
 }
 
-http_ok() { curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$1$2" >/dev/null 2>&1; }
+# 不能只看 HTTP 响应：其他项目也可能在同一端口提供相同的健康接口。
+check_port() {
+  local service="$1" port="$2"
+  if [[ "$(inference port "$service" "$port" 2>/dev/null)" != "127.0.0.1:$port" ]]; then
+    err "$service 未发布 127.0.0.1:$port，请检查开发容器的网络和端口映射。"
+    return 1
+  fi
+}
+http_ok() { curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$1$2" >/dev/null; }
 wait_http() {
   local name="$1" port="$2" path="$3" pid="${4:-}" deadline=$((SECONDS + 30))
   while (( SECONDS < deadline )); do
     if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
       err "$name 进程已退出，请检查日志。"; return 1
     fi
-    if http_ok "$port" "$path"; then info "$name :$port 就绪"; return 0; fi
+    if http_ok "$port" "$path" 2>/dev/null; then info "$name :$port 就绪"; return 0; fi
     sleep .3
   done
-  err "$name :$port 健康检查超时"; return 1
+  # 最后一次保留 curl 错误，区分拒绝连接、超时和 HTTP 错误。
+  if http_ok "$port" "$path"; then info "$name :$port 就绪"; return 0; fi
+  err "$name 宿主机健康检查超时：http://127.0.0.1:$port$path"; return 1
 }
 
 # setsid 创建独立进程组，仅清理本次启动的服务和 reload 子进程。
@@ -114,12 +121,15 @@ cmd_start() {
   trap 'exit 0' INT TERM HUP
   echo "$$" > "$STATE/dev.pid"
   start_db || return 1
-  info '启动 text2motion 和 motioncap，等待 GPU 服务就绪（最多 360 秒）…'
-  if ! inference up -d --pull never --wait --wait-timeout 360 text2motion motioncap; then
-    err '推理服务未就绪，请检查本地镜像、GPU 和模型挂载。'
+  info '启动 text2motion 和 motioncap，等待容器健康检查（最多 360 秒）…'
+  if ! inference up -d --wait --wait-timeout 360 text2motion motioncap; then
+    err '推理服务未就绪，请检查镜像、端口、GPU 和模型挂载。'
     inference ps -a text2motion motioncap
     return 1
   fi
+  info '检查开发容器的端口映射和宿主机 HTTP 访问…'
+  check_port text2motion 8100 || return 1
+  check_port motioncap 8300 || return 1
   wait_http text2motion 8100 /api/health || return 1
   wait_http motioncap 8300 /api/health || return 1
 
@@ -148,7 +158,11 @@ case "${1:-start}" in
     inference ps -a text2motion motioncap
     for port in 8100 8300 8200 5173; do
       path=/api/health; [[ "$port" == 5173 ]] && path=/
-      if http_ok "$port" "$path"; then info ":$port 就绪"; else info ":$port 不可达"; fi
+      case "$port" in
+        8100) check_port text2motion "$port" || continue ;;
+        8300) check_port motioncap "$port" || continue ;;
+      esac
+      if http_ok "$port" "$path" 2>/dev/null; then info ":$port 就绪"; else info ":$port 不可达"; fi
     done ;;
   db-up) start_db ;;
   db-down) db stop db ;;
