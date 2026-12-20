@@ -10,27 +10,32 @@
  *   - Markdown：本项目零依赖渲染器（先转义再渲染，防 XSS）
  */
 
-import { memo, useCallback, useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 
 import { renderMarkdown } from "../../ai/markdown.ts";
 import type { AIBlock, AIMessage as AIMessageType } from "../../ai/types.ts";
 import { cn } from "../cn.ts";
 
-/** 解析 AI 输出里的 ## options 块（参考项目同款交互） */
+/** 只解析助手回复末尾的选项；历史消息中残缺的协议内容也不展示或复制。 */
 function parseOptions(text: string): { prompt?: string; choices: string[]; rest: string } {
-  const re = /(?:^|\n)#{1,6}\s*options\s*\n+```(?:json)?\s*\n([\s\S]*?)\n```/i;
-  const m = re.exec(text);
-  if (!m) return { choices: [], rest: text };
+  const header = /^#{1,6}[ \t]*options[ \t]*$/im.exec(text);
+  if (!header) return { choices: [], rest: text };
+  const rest = text.slice(0, header.index).trim();
+  const block = text.slice(header.index + header[0].length).trim();
+  const match = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(block);
+  if (!match) return { choices: [], rest };
   try {
-    const parsed = JSON.parse(m[1]!.trim()) as { prompt?: unknown; choices?: unknown };
-    const choices = Array.isArray(parsed.choices)
-      ? parsed.choices.filter((c): c is string => typeof c === "string" && !!c.trim()).slice(0, 5)
-      : [];
-    if (choices.length === 0) return { choices: [], rest: text };
-    const rest = (text.slice(0, m.index) + text.slice(m.index + m[0].length)).trim();
-    return { prompt: typeof parsed.prompt === "string" ? parsed.prompt : undefined, choices, rest };
+    const parsed = JSON.parse(match[1]!) as { prompt?: unknown; choices?: unknown };
+    const choices = parsed?.choices;
+    if (!Array.isArray(choices) || choices.length < 2 || choices.length > 5 ||
+        !choices.every((c): c is string => typeof c === "string" && !!c.trim() && !/[\r\n]/.test(c))) {
+      return { choices: [], rest };
+    }
+    const labels = choices.map(c => c.trim());
+    if (new Set(labels).size !== labels.length) return { choices: [], rest };
+    return { prompt: typeof parsed.prompt === "string" ? parsed.prompt : undefined, choices: labels, rest };
   } catch {
-    return { choices: [], rest: text };
+    return { choices: [], rest };
   }
 }
 
@@ -92,17 +97,6 @@ export const AIMessage = memo(function AIMessage({
 }) {
   const isUser = msg.role === "user";
 
-  // options 块从「整条消息的全部文本」里解析（通常出现在最后一段）
-  const { choices, prompt } = useMemo(
-    () => (isUser ? { choices: [], prompt: undefined } : parseOptions(msg.text)),
-    [isUser, msg.text],
-  );
-  // 正文渲染前先剥掉 options 块，避免它被当成普通代码块重复显示
-  const stripOptions = useCallback(
-    (t: string) => (isUser ? t : parseOptions(t).rest),
-    [isUser],
-  );
-
   // ---------------------------------------------------------------- 用户消息
   if (isUser) {
     return (
@@ -126,10 +120,13 @@ export const AIMessage = memo(function AIMessage({
   const blocks: AIBlock[] = msg.blocks && msg.blocks.length > 0
     ? msg.blocks
     : msg.text ? [{ kind: "text", text: msg.text }] : [];
-  const visibleBlocks = blocks
-    .filter((block): block is Extract<AIBlock,{kind:"text"}> => block.kind === "text")
-    .map(block => ({...block, text:stripInternal(block.text)}))
-    .filter(block => block.text);
+  const text = blocks
+    .filter((block): block is Extract<AIBlock, { kind: "text" }> => block.kind === "text")
+    .map(block => block.text)
+    .join("\n\n");
+  const { rest, choices, prompt } = parseOptions(stripInternal(text));
+  const copyText = [rest, prompt, ...choices].filter(Boolean).join("\n");
+  const canChoose = onContinue && !disabled && !msg.streaming && !msg.cancelled && !msg.error && !msg.maxTurnsReached;
   const hasTool = blocks.some((b) => b.kind === "tool");
 
   return (
@@ -138,11 +135,8 @@ export const AIMessage = memo(function AIMessage({
         ✦
       </div>
       <div className="group relative min-w-0 flex-1">
-        {visibleBlocks.length > 0 && <CopyButton text={visibleBlocks.map(block => block.text).join("\n\n")} />}
-
-        <div className="flex flex-col gap-1">
-          {visibleBlocks.map((block, i) => <TextBlock key={`t-${i}`} text={stripOptions(block.text)} />)}
-        </div>
+        {copyText && <CopyButton text={copyText} />}
+        <TextBlock text={rest} />
 
         {msg.streaming && !msg.text && !hasTool && (
           <span className="inline-flex items-center gap-1 text-[11.5px] text-faint">
@@ -156,21 +150,22 @@ export const AIMessage = memo(function AIMessage({
         )}
 
         {choices.length > 0 && (
-          <div className="mt-2">
-            {prompt && <div className="mb-1 text-[11px] text-dim">{prompt}</div>}
-            <div className="flex flex-wrap gap-1">
-              {choices.map((c, i) => (
+          <div className="mt-2" role="group" aria-label={prompt || "选择回复"}>
+            {prompt && <div className="mb-1 break-words text-[12px] text-fg">{prompt}</div>}
+            <div className="flex flex-wrap gap-1.5">
+              {choices.map((c) => (
                 <button
-                  key={i}
+                  key={c}
                   type="button"
-                  disabled={disabled}
+                  disabled={!canChoose}
                   onClick={() => onContinue?.(c)}
-                  className="rounded-full border border-line-strong bg-raised px-2.5 py-0.5 text-[11px] text-fg transition-colors hover:border-accent/60 hover:bg-accent-soft disabled:opacity-40"
+                  className="max-w-full break-words rounded-ctl border border-line-strong bg-raised px-2.5 py-1.5 text-left text-[12px] text-fg transition-colors enabled:hover:border-accent/60 enabled:hover:bg-accent-soft focus-visible:outline-accent disabled:opacity-50"
                 >
                   {c}
                 </button>
               ))}
             </div>
+            {canChoose && <div className="mt-1 text-[11px] text-faint">点击选项直接发送，也可以自行输入</div>}
           </div>
         )}
 

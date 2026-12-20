@@ -174,10 +174,45 @@ class MotionScope:
                 self.refs.setdefault(key, target.copy())
 
 
-def public_reply(value: str) -> str:
+_INTERNAL = re.compile(
+    r'request_?id|draft_?version|pending_?version|importReceipt|modelVersion|当前候选版本|内部动作引用|'
+    r'\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b|mcp__|https?://|'
+    r'\.(?:mp4|webm|png|jpg|jpeg|gif)\b|data:image/', re.I)
+_OPTIONS_HEADER = re.compile(r'^\s*#{1,6}[ \t]*options[ \t]*$', re.I | re.M)
+
+
+def _public_options(block: str) -> str:
+    """只重建允许的字段，不原样放行模型输出的 JSON。"""
+    match = re.fullmatch(r'```(?:json)?\s*(.*?)\s*```', block.strip(), re.I | re.S)
+    if not match:
+        return ''
+    try:
+        data = json.loads(match[1])
+    except (ValueError, RecursionError):
+        return ''
+    if not isinstance(data, dict) or not isinstance(data.get('choices'), list):
+        return ''
+    choices = data['choices']
+    if not 2 <= len(choices) <= 5:
+        return ''
+    prompt = data.get('prompt', '')
+    for label in [*choices, prompt]:
+        if (not isinstance(label, str) or len(label) > 120 or not label.isprintable()
+                or _INTERNAL.search(label) or re.search(r'[<>`]', label)):
+            return ''
+    choices = [label.strip() for label in choices]
+    if not all(choices) or len(set(choices)) != len(choices):
+        return ''
+    payload = {'choices': choices}
+    if prompt.strip():
+        payload['prompt'] = prompt.strip()
+    return '## options\n```json\n' + json.dumps(payload, ensure_ascii=False) + '\n```'
+
+
+def public_reply(value: str, *, allow_options: bool = True) -> str:
     text = re.sub(r'<details\b[^>]*>.*?(?:</details\s*>|\Z)', '', value, flags=re.I | re.S)
-    text = re.sub(r'```(?:json)?\s*.*?(?:```|\Z)', '', text, flags=re.I | re.S)
-    return '\n'.join(line for line in text.splitlines() if not re.search(
-        r'request_?id|draft_?version|pending_?version|importReceipt|modelVersion|当前候选版本|内部动作引用|'
-        r'\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b|mcp__|https?://|'
-        r'\.(?:mp4|webm|png|jpg|jpeg|gif)\b|data:image/', line, re.I)).strip()
+    body, *blocks = _OPTIONS_HEADER.split(text.replace('\r\n', '\n'), maxsplit=1)
+    body = re.sub(r'```.*?(?:```|\Z)', '', body, flags=re.S)
+    body = '\n'.join(line for line in body.splitlines() if not _INTERNAL.search(line)).strip()
+    options = _public_options(blocks[0]) if blocks and allow_options else ''
+    return '\n\n'.join(part for part in (body, options) if part)

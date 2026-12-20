@@ -519,11 +519,11 @@ class AISession:
 
         is_error = bool(getattr(msg, "is_error", False))
         full_text = "".join(self._current_text) or ("" if is_error else getattr(msg, "result", ""))
-        content = public_reply(full_text or "")
         stop_reason = getattr(msg, "stop_reason", "") or ""
         num_turns = int(getattr(msg, "num_turns", 0) or 0)
         max_turns = opt.settings.ai_max_turns
         max_turns_reached = stop_reason == "max_turns" or (is_error and num_turns >= max_turns)
+        content = public_reply(full_text or "", allow_options=not (self._interrupted or is_error or max_turns_reached))
 
         # 中断分支
         if self._interrupted:
@@ -567,7 +567,7 @@ class AISession:
             )
         store.set_summary_and_stats(
             self.session_id,
-            summary=content[:200] if content else None,
+            summary=content.partition("## options\n")[0].rstrip()[:200] or None,
             total_turns=num_turns or None,
             total_cost_usd=cost or None,
         )

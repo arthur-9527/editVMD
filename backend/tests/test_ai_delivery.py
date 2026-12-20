@@ -186,3 +186,25 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
     def test_public_reply(self):
         reply = '已保存 01_精简_招手.vmd\n<details>\n当前候选版本\nrequestId abc\n</details>\ndraftVersion 123\npreview.webm'
         self.assertEqual(public_reply(reply), '已保存 01_精简_招手.vmd')
+
+    def test_public_reply_choices(self):
+        question = '调整哪次挥手？'
+        data = {'choices': [' 第一次 ', '第二次', '两次都调整'], 'requestId': 'private'}
+        reply = f'```json\n{{"internal": true}}\n```\n{question}\n## options\n```json\n{json.dumps(data)}\n```'
+        content = public_reply(reply)
+        body, block = content.split('\n\n## options\n```json\n')
+        self.assertEqual(body, question)
+        self.assertEqual(json.loads(block.removesuffix('\n```')), {'choices': ['第一次', '第二次', '两次都调整']})
+        self.assertEqual(public_reply(content), content)
+        self.assertEqual(public_reply(reply, allow_options=False), question)
+        self.assertEqual(public_reply(f'{question}\n<details>{reply}</details>'), question)
+
+    def test_invalid_choices_leave_only_the_question(self):
+        for choices in ([], ['左手'], ['左手', ' 左手 '], ['左手', ' '], list('123456'),
+                        ['左手', 2], ['左手', '右手\n另一行'], ['左手', 'requestId 123'],
+                        ['左手', 'https://example.org'], ['左手', 'preview.mp4']):
+            with self.subTest(choices=choices):
+                block = json.dumps({'choices': choices})
+                self.assertEqual(public_reply(f'哪只手？\n## options\n```json\n{block}\n```'), '哪只手？')
+        for malformed in ('```json\n{', '```json\nnull\n```', '```json\n{bad}\n```'):
+            self.assertEqual(public_reply('哪只手？\n## options\n' + malformed), '哪只手？')

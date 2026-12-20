@@ -446,12 +446,12 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
             </div>
           ) : (
             <div className="flex flex-col gap-2.5">
-              {messages.map((m: AIMessageType) => (
+              {messages.map((m: AIMessageType, index) => (
                 <AIMessage
                   key={m.id}
                   msg={m}
                   onContinue={onContinue}
-                  disabled={executing}
+                  disabled={!available || executing || index !== messages.length - 1}
                 />
               ))}
             </div>

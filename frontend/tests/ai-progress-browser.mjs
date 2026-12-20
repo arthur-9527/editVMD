@@ -37,14 +37,17 @@ try {
   const page = await browser.newPage();
   page.setDefaultTimeout(5000);
   const session_id = 'private-session';
+  const sent = [];
+  const decision = '要调整哪一次挥手？\n\n## options\n```json\n{"choices":["第一次挥手", "第二次挥手"]}\n```';
   const generating = { session_id, is_streaming: true, tool_progress: { steps: [{id: 1, label: '生成动作', state: 'running'}], elapsed_ms: 0 } };
   await page.route('**/*', route => {
     const path = route.request().url();
     if (path === url) return route.fulfill({contentType: 'text/html', body: '<div id="root" style="display:flex;height:540px"></div><script type="module" src="/progress.jsx"></script>'});
     if (path.startsWith(`${url}api/ai/sessions/${session_id}/messages`)) return route.fulfill({json: {
-      ...generating, messages: [{type: 'user', content: '生成动作'}],
+      ...generating, messages: [{type: 'user', content: '生成动作'}, {type: 'assistant', content: decision}],
       tool_progress: {...generating.tool_progress, elapsed_ms: 38000},
     }});
+    if (path === `${url}api/ai/messages`) sent.push(route.request().postDataJSON());
     if (path.startsWith(`${url}api/`)) return route.fulfill({json: {session_id, sessions: []}});
     return path.startsWith(url) ? route.continue() : route.abort();
   });
@@ -118,7 +121,28 @@ try {
   await emit('system:error', {session_id, error: 'private-error'});
   await status.waitFor({state: 'hidden'});
   assert.doesNotMatch(await text(), /private-/);
-  console.log('AI sidebar progress OK');
+  const answers = page.getByRole('button', {name: '第二次挥手'});
+  assert.equal(await answers.count(), 1);
+  assert.ok(await answers.first().isDisabled());
+  await emit('message:complete', {session_id, message_id: 'choice', success: true, content: decision});
+  await answers.nth(1).waitFor();
+  assert.ok(await answers.last().isEnabled());
+  assert.doesNotMatch(await text(), /## options|choices|```/);
+  const posted = page.waitForRequest(`${url}api/ai/messages`);
+  await answers.last().click();
+  await posted;
+  await status.getByText('正在发送…').waitFor();
+  assert.ok(await answers.last().isDisabled());
+  assert.deepEqual(sent.map(body => body.prompt), ['生成动作', '第二次挥手']);
+  assert.equal(sent[1].session_id, session_id);
+  assert.equal(sent[1].editor_context, '');
+  await emit('message:complete', {session_id, message_id: 'followup', success: true,
+    content: '调整幅度是多少？\n## options\n```json\n{bad}\n```'});
+  await page.getByText('调整幅度是多少？').waitFor();
+  assert.ok(await answers.last().isDisabled());
+  assert.ok(await page.locator('textarea').isEnabled());
+  assert.doesNotMatch(await text(), /## options|choices|```|\{bad\}/);
+  console.log('AI sidebar progress and choices OK');
 } finally {
   await browser.close();
   await server?.close();
