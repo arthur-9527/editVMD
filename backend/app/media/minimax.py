@@ -69,7 +69,7 @@ def _check_key() -> str:
     key = (settings.metaso_api_key or "").strip()
     if not key:
         raise MediaError(
-            "未配置 Metaso API Key（EDITVMD_METASO_API_KEY），无法生成动作视频",
+            "无法生成动作视频，请在「设置 → 配置系统」填写 Metaso API Key（EDITVMD_METASO_API_KEY）",
             code="missing_key",
         )
     return key

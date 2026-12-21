@@ -112,6 +112,7 @@ import { ToolBridge } from "./ai/tools.ts";
 
 import { AISidebar } from "./ui/sidebar/AISidebar.tsx";
 import { VideoWindow } from "./ui/VideoWindow.tsx";
+import { SystemConfigDialog } from "./ui/SystemConfigDialog.tsx";
 import {
   convertVideo,
   deleteVideo,
@@ -370,6 +371,7 @@ function StudioShell() {
   const [vmdPickMode, setVmdPickMode] = useState<"open" | "library">("open");
   /** 后端是否可用：启动时探一次；不可用则系统相关菜单置灰，但本地功能照常 */
   const [systemAvailable, setSystemAvailable] = useState(true);
+  const [systemConfigOpen, setSystemConfigOpen] = useState(false);
 
   // ---- 参考视频窗口（能力2）----
   /** 悬浮窗开关（记忆到 localStorage） */
@@ -2973,6 +2975,7 @@ function StudioShell() {
           }}
           videoWindowOpen={videoWindowOpen}
           onToggleVideoWindow={() => setVideoWindowOpen((v) => !v)}
+          onOpenSystemConfig={() => setSystemConfigOpen(true)}
         />
 
         <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2">
@@ -3182,6 +3185,11 @@ function StudioShell() {
         vmdMode={vmdPickMode}
         currentModelAssetId={model?.assetId ?? null}
         busy={busy}
+      />
+
+      <SystemConfigDialog
+        open={systemConfigOpen}
+        onClose={() => setSystemConfigOpen(false)}
       />
 
       {/* 参考视频悬浮窗（能力2）：设置菜单里开关；一次只显示一个视频 */}

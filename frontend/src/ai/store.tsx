@@ -23,6 +23,7 @@ import {
   type ReactNode,
 } from "react";
 
+import { getJson } from "../io/api.ts";
 import { aiChannel } from "./channel.ts";
 import { stripEditorPrefix } from "./markdown.ts";
 import { readProgress, type AIProgress } from "./progress.ts";
@@ -53,6 +54,7 @@ interface State {
 
 type Action =
   | { type: "channel"; status: ChannelStatus }
+  | { type: "availability"; status: AIStatus }
   | { type: "status"; status: AIStatus; sessions: AISessionMeta[] }
   | { type: "sessions"; sessions: AISessionMeta[] }
   | { type: "switch"; sessionId: string | null; messages?: AIMessage[] }
@@ -186,6 +188,9 @@ function reducer(state: State, action: Action): State {
   switch (action.type) {
     case "channel":
       return { ...state, channelStatus: action.status };
+
+    case "availability":
+      return { ...state, status: action.status };
 
     case "status":
       return {
@@ -447,6 +452,7 @@ interface AIContextValue {
   renameSession: (sessionId: string, title: string) => void;
   deleteSession: (sessionId: string) => void;
   refreshSessions: () => void;
+  refreshStatus: () => Promise<void>;
   clearError: () => void;
 }
 
@@ -768,6 +774,11 @@ export function AIProvider({ children }: { children: ReactNode }) {
     aiChannel.send("session:list", { limit: 50 });
   }, []);
 
+  const refreshStatus = useCallback(async () => {
+    const status = await getJson<AIStatus>("/ai/status");
+    dispatch({ type: "availability", status });
+  }, []);
+
   const clearError = useCallback(() => {
     dispatch({ type: "error", error: null });
   }, []);
@@ -791,6 +802,7 @@ export function AIProvider({ children }: { children: ReactNode }) {
       renameSession,
       deleteSession,
       refreshSessions,
+      refreshStatus,
       clearError,
     }),
     [
@@ -805,6 +817,7 @@ export function AIProvider({ children }: { children: ReactNode }) {
       renameSession,
       deleteSession,
       refreshSessions,
+      refreshStatus,
       clearError,
     ],
   );

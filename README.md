@@ -219,7 +219,9 @@ docker compose -f docker-compose-online.yml ps      # 等待全部 healthy
 
 ## 四、配置（可选）
 
-Docker 部署使用仓库根目录的 `.env`，本地开发使用 `backend/.env`。各自的模板是同目录下的 `.env.example`。**不填任何 Key 也能正常使用**编辑器、导入导出、动作库等基础功能。
+在 **设置 → 配置系统** 中填写 AI 接口地址、模型名称、AI API Key、秘塔（Metaso）API Key 和 AnimChar API Key。按需填写即可，**不填任何 Key 也能正常使用**编辑器、导入导出、动作库等基础功能。保存后对新会话和新任务生效，无需重启。密钥留空表示保留原值，更换已配置密钥的 AI 接口地址时需要重新填写对应密钥。
+
+界面修改过的配置优先于环境变量，不会改写 `.env`。Docker 部署使用仓库根目录的 `.env`，本地开发使用 `backend/.env`，各自的模板是同目录下的 `.env.example`。界面配置保存在后端存储目录的 `system_config.json` 中，所有连接同一后端的客户端共用。**该文件含明文密钥，请限制文件和后端接口的访问权限，不要随项目分享。**
 
 侧边栏 AI 和骨骼映射共用 LiteLLM Proxy。启用时请填齐下表前三项。本地开发修改后请重启后端。
 

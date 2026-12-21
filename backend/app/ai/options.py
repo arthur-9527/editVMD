@@ -53,7 +53,10 @@ def configuration_error() -> str | None:
     }
     missing = [name for name, value in required.items() if not value]
     if missing:
-        return f"LiteLLM 未配置 {'、'.join(missing)}，请编辑 backend/.env（Docker 使用根目录 .env）"
+        return (
+            f"LiteLLM 未配置 {'、'.join(missing)}，"
+            "请在「设置 → 配置系统」中填写"
+        )
     return None
 
 

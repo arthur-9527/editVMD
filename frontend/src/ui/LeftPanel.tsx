@@ -16,6 +16,7 @@ import {
   Image,
   Redo2,
   Save,
+  Settings2,
   Undo2,
   Upload,
   Video,
@@ -87,6 +88,8 @@ export interface LeftPanelProps {
   /** 相机轨是否驱动视口 */
   cameraVmdEnabled?: boolean;
   onToggleCameraVmd?: () => void;
+  /** 打开系统配置弹窗 */
+  onOpenSystemConfig?: () => void;
 
   // ---- 参考视频窗口 ----
   /** 参考视频悬浮窗是否打开 */
@@ -125,6 +128,7 @@ export default function LeftPanel({
   onSelectCamera,
   cameraVmdEnabled = true,
   onToggleCameraVmd,
+  onOpenSystemConfig,
   videoWindowOpen = false,
   onToggleVideoWindow,
 }: LeftPanelProps) {
@@ -319,6 +323,13 @@ export default function LeftPanel({
               checked={videoWindowOpen}
             >
               打开视频捕捉窗口
+            </MenuItem>
+            <MenuItem
+              icon={<Settings2 size={12} />}
+              onClick={onOpenSystemConfig}
+              disabled={!systemAvailable}
+            >
+              配置系统
             </MenuItem>
           </MenuContent>
         </Menu>

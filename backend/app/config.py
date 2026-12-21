@@ -280,3 +280,13 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+# ★ 系统设置的运行时覆盖（见 system_config.py）：启动加载
+#   <storage_root>/system_config.json。ai_base_url / ai_model / 三个密钥这五项
+#   可在运行期通过 GET/PUT /api/system/config 修改；覆盖文件压过环境变量，
+#   未覆盖项保留环境 / .env 默认；文件缺失或损坏只记日志，不阻断启动；不改 .env。
+# ★ 放在 config 模块末尾：任何 import config 的进程（uvicorn / 脚本 / 测试）
+#   都会在「启动」时点拿到覆盖后的值，与 settings 单例保持一致。
+from . import system_config as _system_config  # noqa: E402
+
+_system_config.init_runtime_overrides(settings)
