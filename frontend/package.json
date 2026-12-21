@@ -88,7 +88,15 @@
     },
     "win": {
       "target": ["nsis"],
+      "icon": "build/icon.ico",
       "artifactName": "editVMD_Setup_${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "editVMD"
     },
     "mac": {
       "target": ["dmg"]

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage } from "electron";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -78,12 +78,18 @@ async function waitForBackend(): Promise<void> {
 
 async function createWindow(): Promise<void> {
   await waitForBackend();
+  const iconPath = join(app.getAppPath(), "dist", "icon.png");
+  const windowIcon = nativeImage.createFromPath(iconPath);
+  if (windowIcon.isEmpty()) {
+    console.error(`无法加载窗口图标：${iconPath}`);
+  }
   const window = new BrowserWindow({
     width: 1440,
     height: 960,
     minWidth: 1024,
     minHeight: 700,
     frame: false,
+    icon: windowIcon,
     backgroundColor: "#1b1b1d",
     webPreferences: {
       preload: join(__dirname, "preload.cjs"),

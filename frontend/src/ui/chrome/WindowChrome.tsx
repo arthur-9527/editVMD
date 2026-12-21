@@ -114,7 +114,14 @@ export function WindowChrome({ title, subtitle, actions }: WindowChromeProps) {
         WebkitAppRegion: "drag",
       } as CSSProperties}
     >
-      <div className="flex min-w-0 flex-1 items-baseline gap-2">
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        <img
+          src="./icon.svg"
+          alt=""
+          aria-hidden="true"
+          className="size-6 shrink-0 rounded-[7px]"
+          draggable={false}
+        />
         <span className="shrink-0 text-[12.5px] font-semibold tracking-tight text-fg">{title}</span>
         {subtitle && <span className="truncate text-[11.5px] text-faint">{subtitle}</span>}
       </div>
