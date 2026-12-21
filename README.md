@@ -41,6 +41,58 @@
 
 ---
 
+## Desktop Electron 版（`desktop` 分支）
+
+Desktop 版不是一个只加载网页的壳，而是随 Electron 启动本地应用后端：
+
+```text
+Electron + React
+      │
+      └── 本地 FastAPI（127.0.0.1:8200）
+            ├── 本地 AI Agent / SSE
+            ├── 本地 SQLite（保存到 Electron userData）
+            ├── 本地文件 storage
+            └── 在线 HTTP
+                  ├── text2motion（默认 http://101.33.69.207:8100）
+                  └── AnimChar（online 视频动捕）
+```
+
+Desktop **不启动、不打包** `text2motion` 或 `motioncap` 镜像；视频动捕固定使用 online 版本的 AnimChar API，GLB 到 VMD 的转换仍在本地执行。前端始终只请求本地 FastAPI，线上服务地址和密钥由本地后端配置。
+
+### 开发
+
+当前机器需要 Node.js、pnpm，以及能运行后端依赖的 Python 环境。首次准备：
+
+```bash
+cd frontend
+pnpm install
+pnpm electron:compile
+pnpm dev:desktop
+```
+
+`dev:desktop` 会启动 Vite 和 Electron；Electron 再启动 `backend`。开发时优先使用 `backend/.venv/bin/python`（Windows 使用 `.venv\\Scripts\\python.exe`），也可以显式设置 `EDITVMD_PYTHON`。
+
+### 打包
+
+```bash
+cd frontend
+pnpm build:desktop
+pnpm package:desktop
+```
+
+目前 electron-builder 已配置 Linux `AppImage/deb`、Windows `nsis` 和 macOS `dmg`。打包配置会复制后端源码，但**不会自动把 Python 解释器和 Python 依赖变成跨平台 runtime**；正式发布前需要为目标平台准备 `resources/python`（或设置 `EDITVMD_PYTHON`），并安装 `backend/requirements.txt`。主进程会按以下顺序查找 Python：`EDITVMD_PYTHON` → `resources/python` → 开发环境 `backend/.venv` → 系统 `python3/python.exe`。
+
+Desktop 环境变量示例见 `frontend/.env.desktop.example`。本地数据目录由 Electron 管理，通常位于：
+
+```text
+<userData>/editvmd.db
+<userData>/storage/
+```
+
+线上 text2motion 当前已验证健康地址为 `http://101.33.69.207:8100`。AnimChar 需要配置 `EDITVMD_ANIMCHAR_API_KEY`；AI Agent 需要配置 `EDITVMD_AI_BASE_URL`、`EDITVMD_AI_MODEL` 和 `EDITVMD_AI_API_KEY`。密钥不要写入 React 源码或打包进 renderer。
+
+---
+
 ## 二、离线版部署（有显卡，显存 ≥ 8GB）
 
 ### 第 1 步：确认显卡与显存

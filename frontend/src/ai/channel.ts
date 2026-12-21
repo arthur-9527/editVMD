@@ -27,7 +27,7 @@
  * 后端用它维护 session 订阅关系。
  */
 
-import { del, getJson, patchJson, postJson } from "../io/api";
+import { apiUrl, del, getJson, patchJson, postJson } from "../io/api";
 
 type MessageHandler = (data: Record<string, unknown>) => void;
 type StatusHandler = (status: ChannelStatus) => void;
@@ -71,7 +71,7 @@ class AIChannel {
     if (this.source && this.source.readyState !== EventSource.CLOSED) return;
 
     this.emitStatus("connecting");
-    const url = `/api/ai/stream?client_id=${encodeURIComponent(this.clientId)}`;
+    const url = apiUrl(`/ai/stream?client_id=${encodeURIComponent(this.clientId)}`);
     debug("connecting", url);
 
     const source = new EventSource(url);

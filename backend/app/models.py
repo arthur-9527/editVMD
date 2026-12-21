@@ -18,10 +18,12 @@ from datetime import datetime, timezone
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     DateTime,
     ForeignKey,
     Index,
     Integer,
+    JSON,
     String,
     Text,
 )
@@ -29,6 +31,11 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base
+
+# SQLite 需要 INTEGER PRIMARY KEY 才能自动递增；PostgreSQL 继续使用 BIGINT。
+BIGINT_PK = BigInteger().with_variant(Integer, "sqlite")
+# 保持 Web/PostgreSQL 版本原有 JSONB 语义，desktop/SQLite 使用 JSON。
+JSON_TYPE = JSON().with_variant(JSONB, "postgresql")
 
 
 def _uuid() -> str:
@@ -54,7 +61,7 @@ class ModelAsset(Base):
     # 主 PMX 的**相对**路径（相对 dir），例如 "初音ミク.pmx"
     pmx_file: Mapped[str] = mapped_column(String(512), nullable=False)
     # [{ "rel_path": "...", "size": 123 }, ...]
-    manifest: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    manifest: Mapped[list] = mapped_column(JSON_TYPE, nullable=False, default=list)
     bone_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     morph_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
@@ -207,10 +214,10 @@ class Workspace(Base):
     __tablename__ = "workspace"
 
     id: Mapped[str] = mapped_column(String(16), primary_key=True, default="current")
-    data: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    data: Mapped[dict] = mapped_column(JSON_TYPE, nullable=False)
     active_clip_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     current_frame: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    selection: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    selection: Mapped[dict] = mapped_column(JSON_TYPE, nullable=False, default=dict)
     camera_selected: Mapped[bool] = mapped_column(default=False, nullable=False)
     timeline_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="keys")
     # 客户端单调递增的版本号：防乱序覆盖
@@ -231,11 +238,11 @@ class HistoryStep(Base):
 
     __tablename__ = "history_steps"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     kind: Mapped[str] = mapped_column(String(8), nullable=False)
     seq: Mapped[int] = mapped_column(Integer, nullable=False)
     label: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    snapshot: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    snapshot: Mapped[dict] = mapped_column(JSON_TYPE, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
 
     __table_args__ = (
@@ -304,7 +311,7 @@ class AiMessage(Base):
 
     __tablename__ = "ai_messages"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     session_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("ai_sessions.session_id", ondelete="CASCADE"), nullable=False
     )
@@ -312,7 +319,7 @@ class AiMessage(Base):
     type: Mapped[str] = mapped_column(String(16), nullable=False)
     role: Mapped[str] = mapped_column(String(16), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False, default="")
-    raw: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    raw: Mapped[dict | None] = mapped_column(JSON_TYPE, nullable=True)
     turn_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
 

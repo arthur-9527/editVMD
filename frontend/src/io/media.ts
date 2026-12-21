@@ -15,9 +15,8 @@
  *   - 丢弃生成动作（用户在动作库删除条目后调用，视频退回待生成）
  */
 
-import { blobToBase64, del, getJson, postJson } from "./api.ts";
+import { apiUrl, blobToBase64, del, getJson, postJson } from "./api.ts";
 
-const PREFIX = "/api";
 const CAPTURE = "/media/capture/videos";
 
 export type VideoStatus = "queued" | "converting" | "ready" | "failed";
@@ -92,7 +91,7 @@ export function discardVideoAction(videoId: string): Promise<{
 
 /** 视频预览地址（给 <video src>；后端支持 HTTP Range）。 */
 export function videoRawUrl(videoId: string): string {
-  return `${PREFIX}${CAPTURE}/${videoId}/raw`;
+  return apiUrl(`${CAPTURE}/${videoId}/raw`);
 }
 
 /**
@@ -102,12 +101,12 @@ export function videoRawUrl(videoId: string): string {
  *   不写 storage/vmd、不出现在「导入 VMD」列表里。
  */
 export function videoVmdUrl(videoId: string): string {
-  return `${PREFIX}${CAPTURE}/${videoId}/vmd`;
+  return apiUrl(`${CAPTURE}/${videoId}/vmd`);
 }
 
 /** 固定首帧 pose.png 的地址。 */
 export function poseImageUrl(): string {
-  return `${PREFIX}/media/pose`;
+  return apiUrl("/media/pose");
 }
 
 /** 用隐藏的 <video> 读一段 mp4 的时长（毫秒）。 */

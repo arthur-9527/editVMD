@@ -9,6 +9,8 @@ venv/
 # Node
 node_modules/
 frontend/dist/
+frontend/dist-electron/
+frontend/release/
 .vite/
 *.tsbuildinfo
 

@@ -13,7 +13,20 @@
  *   multipart 解析会直接 422。base64 走 JSON 与后端约定一致。
  */
 
-const PREFIX = "/api";
+/**
+ * Web 版保持同源相对路径；Electron 的 file:// 页面使用本地 FastAPI。
+ * VITE_DESKTOP_API_BASE 只包含 origin，例如 http://127.0.0.1:8200。
+ */
+const configuredOrigin = (import.meta.env.VITE_DESKTOP_API_BASE as string | undefined)
+  ?.trim()
+  .replace(/\/$/, "");
+const API_ORIGIN = configuredOrigin ||
+  (import.meta.env.MODE === "desktop" ? "http://127.0.0.1:8200" : undefined);
+const PREFIX = API_ORIGIN ? `${API_ORIGIN}/api` : "/api";
+
+export function apiUrl(path: string): string {
+  return `${PREFIX}${path}`;
+}
 
 /** 后端约定的错误体：{detail: string} */
 interface ApiErrorBody {
@@ -47,7 +60,7 @@ function detailText(body: unknown): string {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(PREFIX + path, {
+  const res = await fetch(apiUrl(path), {
     ...init,
     headers: {
       ...(init?.body ? { "Content-Type": "application/json" } : {}),
@@ -96,7 +109,7 @@ export function del<T = { ok: boolean }>(path: string): Promise<T> {
 
 /** 拉取原始字节（模型单个文件 / VMD 字节流）。 */
 export async function getBytes(path: string): Promise<Uint8Array> {
-  const res = await fetch(PREFIX + path);
+  const res = await fetch(apiUrl(path));
   if (!res.ok) {
     throw new ApiError(res.status, `下载失败（${res.status}）`);
   }

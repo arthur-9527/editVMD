@@ -162,6 +162,14 @@ def migrate() -> int:
     _ensure_version_table()
     current = _current_version()
 
+    # Desktop 使用 SQLite。业务表由 SQLAlchemy create_all 创建，PostgreSQL
+    # 专用的历史增量 DDL（to_regclass、USING、ADD COLUMN IF NOT EXISTS）
+    # 不适用于 SQLite；新数据库直接标记为当前版本即可。
+    if engine.dialect.name == "sqlite":
+        if current < CURRENT_SCHEMA_VERSION:
+            _record(CURRENT_SCHEMA_VERSION, "SQLite desktop schema（由 create_all 创建）")
+        return CURRENT_SCHEMA_VERSION
+
     # ---- baseline：老库已有业务表，却没有任何版本记录 ----
     # 这些表不是 v1 建的，直接记 v1 为已应用，避免重跑建表语句。
     if current == 0 and _has_business_tables():

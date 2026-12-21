@@ -24,11 +24,15 @@ class Base(DeclarativeBase):
     """所有 ORM 模型的基类。"""
 
 
-engine = create_engine(
-    settings.database_url,
-    pool_pre_ping=True,
-    future=True,
-)
+_engine_kwargs: dict[str, object] = {
+    "pool_pre_ping": True,
+    "future": True,
+}
+if settings.database_url.startswith("sqlite"):
+    # FastAPI 同步路由会在线程池中执行；SQLite 文件连接需要允许跨线程复用。
+    _engine_kwargs["connect_args"] = {"check_same_thread": False}
+
+engine = create_engine(settings.database_url, **_engine_kwargs)
 
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, future=True)
 
