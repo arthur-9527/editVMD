@@ -89,6 +89,14 @@ export interface LeftPanelProps {
   onToggleCameraVmd?: () => void;
   /** 打开系统配置弹窗 */
   onOpenSystemConfig?: () => void;
+  /** 画布悬浮卡片显隐 */
+  panelVisibility?: {
+    props: boolean;
+    camera: boolean;
+    render: boolean;
+    info: boolean;
+  };
+  onTogglePanel?: (panel: "props" | "camera" | "render" | "info") => void;
 
 }
 
@@ -123,7 +131,9 @@ export default function LeftPanel({
   onSelectCamera,
   cameraVmdEnabled = true,
   onToggleCameraVmd,
-  onOpenSystemConfig,
+   onOpenSystemConfig,
+   panelVisibility = { props: true, camera: true, render: false, info: false },
+   onTogglePanel,
  }: LeftPanelProps) {
   const [query, setQuery] = useState("");
 
@@ -302,14 +312,27 @@ export default function LeftPanel({
             </button>
           </MenuTrigger>
           <MenuContent align="start">
-            <MenuItem
-              icon={<Image size={12} />}
-              onClick={onToggleCameraVmd}
-              checked={cameraVmdEnabled}
-              disabled={cameraCount === 0}
-            >
-              相机轨驱动视口
-            </MenuItem>
+             <MenuItem
+               icon={<Image size={12} />}
+               onClick={onToggleCameraVmd}
+               checked={cameraVmdEnabled}
+               disabled={cameraCount === 0}
+             >
+               相机轨驱动视口
+             </MenuItem>
+             <div className="my-1 h-px bg-line" />
+             <MenuItem checked={panelVisibility.props} onClick={() => onTogglePanel?.("props")}>
+               显示属性卡片
+             </MenuItem>
+             <MenuItem checked={panelVisibility.camera} onClick={() => onTogglePanel?.("camera")}>
+               显示相机卡片
+             </MenuItem>
+             <MenuItem checked={panelVisibility.render} onClick={() => onTogglePanel?.("render")}>
+               显示画面卡片
+             </MenuItem>
+             <MenuItem checked={panelVisibility.info} onClick={() => onTogglePanel?.("info")}>
+               显示信息卡片
+             </MenuItem>
             <MenuItem
               icon={<Settings2 size={12} />}
               onClick={onOpenSystemConfig}

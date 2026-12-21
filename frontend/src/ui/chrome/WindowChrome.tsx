@@ -30,7 +30,7 @@ export interface WindowChromeProps {
   actions?: ReactNode;
 }
 
-function TrafficLight({
+function WindowButton({
   label,
   color,
   children,
@@ -44,18 +44,14 @@ function TrafficLight({
   return (
     <button
       type="button"
-      className={`group relative flex size-3 items-center justify-center rounded-full border border-black/20 shadow-[inset_0_0_0_0.5px_rgba(255,255,255,0.22)] transition-[filter,transform] hover:brightness-110 active:scale-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-surface ${
-        color === "close"
-          ? "bg-[#ff5f57]"
-          : color === "minimize"
-            ? "bg-[#febc2e]"
-            : "bg-[#28c840]"
+      className={`group flex h-8 w-11 items-center justify-center text-dim transition-colors hover:text-fg focus-visible:z-10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent ${
+        color === "close" ? "hover:bg-[#c42b2b] hover:text-white" : "hover:bg-white/[0.08]"
       }`}
       onClick={onClick}
       aria-label={label}
       title={label}
     >
-      <span className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 transition-opacity group-hover:opacity-100" aria-hidden>
+      <span className="pointer-events-none flex items-center justify-center" aria-hidden>
         {children}
       </span>
     </button>
@@ -84,19 +80,19 @@ export function WindowControls() {
 
   return (
     <div
-      className="flex shrink-0 items-center gap-2 px-1.5"
+      className="flex h-12 shrink-0 items-stretch"
       style={{ WebkitAppRegion: "no-drag" } as CSSProperties}
       aria-label="窗口控制"
     >
-      <TrafficLight label="关闭" color="close" onClick={controls.close}>
-        <span className="relative block size-1.5 rotate-45 before:absolute before:left-1/2 before:top-0 before:h-full before:w-px before:-translate-x-1/2 before:bg-black/70 after:absolute after:left-0 after:top-1/2 after:h-px after:w-full after:-translate-y-1/2 after:bg-black/70" />
-      </TrafficLight>
-      <TrafficLight label="最小化" color="minimize" onClick={controls.minimize}>
-        <span className="block h-px w-1.5 bg-black/70" />
-      </TrafficLight>
-      <TrafficLight label={maximized ? "还原" : "最大化"} color="maximize" onClick={controls.toggleMaximize}>
-        <span className="block size-1.5 border border-black/70" />
-      </TrafficLight>
+      <WindowButton label="最小化" color="minimize" onClick={controls.minimize}>
+        <span className="block h-px w-2.5 bg-current" />
+      </WindowButton>
+      <WindowButton label={maximized ? "还原" : "最大化"} color="maximize" onClick={controls.toggleMaximize}>
+        <span className="block size-2.5 border border-current" />
+      </WindowButton>
+      <WindowButton label="关闭" color="close" onClick={controls.close}>
+        <span className="relative block size-2.5 before:absolute before:left-1/2 before:top-0 before:h-full before:w-px before:-translate-x-1/2 before:rotate-45 before:bg-current after:absolute after:left-1/2 after:top-0 after:h-full after:w-px after:-translate-x-1/2 after:-rotate-45 after:bg-current" />
+      </WindowButton>
     </div>
   );
 }
@@ -118,7 +114,6 @@ export function WindowChrome({ title, subtitle, actions }: WindowChromeProps) {
         WebkitAppRegion: "drag",
       } as CSSProperties}
     >
-      <WindowControls />
       <div className="flex min-w-0 flex-1 items-baseline gap-2">
         <span className="shrink-0 text-[12.5px] font-semibold tracking-tight text-fg">{title}</span>
         {subtitle && <span className="truncate text-[11.5px] text-faint">{subtitle}</span>}
@@ -129,6 +124,7 @@ export function WindowChrome({ title, subtitle, actions }: WindowChromeProps) {
           {actions}
         </div>
       )}
+      <WindowControls />
     </header>
   );
 }

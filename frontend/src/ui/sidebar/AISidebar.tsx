@@ -15,7 +15,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { Check, CircleAlert, LoaderCircle, Upload } from "lucide-react";
+import { Check, CircleAlert, Clapperboard, History, LoaderCircle, Plus, Send } from "lucide-react";
 import type { AIProgress, ProgressStep } from "../../ai/progress.ts";
 import { useAI } from "../../ai/store.tsx";
 import type { AIMessage as AIMessageType, MentionCandidate } from "../../ai/types.ts";
@@ -236,7 +236,7 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
         node.focus();
         node.setSelectionRange(nextCaret, nextCaret);
         node.style.height = "auto";
-        node.style.height = `${Math.min(node.scrollHeight, 140)}px`;
+        node.style.height = `${Math.min(node.scrollHeight, 95)}px`;
       });
     },
     [text],
@@ -317,7 +317,7 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
     }
     const el = e.target;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+    el.style.height = `${Math.min(el.scrollHeight, 95)}px`;
   }, [text]);
 
   /** 点击 / 方向键移动光标后，`@查询词` 的边界可能变了，需重算 */
@@ -371,7 +371,7 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
           title="展开 AI 助手 (⌘J / Ctrl+J)"
           className="flex flex-col items-center gap-1.5 rounded-ctl px-1 py-1.5 text-faint transition-colors hover:bg-white/[0.06] hover:text-fg"
         >
-          <span className="text-[15px] leading-none">✦</span>
+               <Clapperboard aria-hidden="true" className="size-4" />
           <span className={cn("size-1.5 rounded-full", statusDot)} />
           <span className="text-[9px] [writing-mode:vertical-rl]">AI</span>
         </button>
@@ -384,7 +384,10 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
     <Card className="w-[360px] shrink-0">
       {/* 头部 */}
       <div className="flex shrink-0 items-center gap-1.5 border-b border-line px-2 py-1.5">
-        <span className="text-[12px] font-semibold text-fg">✦ AI</span>
+         <span className="flex items-center gap-1 text-[12px] font-semibold text-fg">
+           <Clapperboard aria-hidden="true" className="size-3.5" />
+           AI
+         </span>
         <span className={cn("size-1.5 shrink-0 rounded-full", statusDot)} />
         <span className="truncate text-[10.5px] text-faint">
           {available ? model || "默认模型" : "未配置"}
@@ -397,9 +400,9 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
               refreshSessions();
               setShowHistory((v) => !v);
             }}
-            className="grid size-6 place-items-center rounded-ctl text-[11px] text-dim transition-colors hover:bg-white/[0.06] hover:text-fg"
+            className="grid size-7 place-items-center rounded-md border border-line-strong text-dim transition-colors hover:border-fg/40 hover:bg-white/[0.04] hover:text-fg"
           >
-            🕘
+            <History aria-hidden="true" className="size-3.5" />
           </button>
           <button
             type="button"
@@ -408,15 +411,15 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
               newSession();
               setShowHistory(false);
             }}
-            className="grid size-6 place-items-center rounded-ctl text-[12px] text-dim transition-colors hover:bg-white/[0.06] hover:text-fg"
+            className="grid size-7 place-items-center rounded-md border border-line-strong text-dim transition-colors hover:border-fg/40 hover:bg-white/[0.04] hover:text-fg"
           >
-            ＋
+            <Plus aria-hidden="true" className="size-3.5" />
           </button>
           <button
             type="button"
             title="收起"
             onClick={onToggle}
-            className="grid size-6 place-items-center rounded-ctl text-[11px] text-dim transition-colors hover:bg-white/[0.06] hover:text-fg"
+            className="grid size-7 place-items-center rounded-md border border-line-strong text-dim transition-colors hover:border-fg/40 hover:bg-white/[0.04] hover:text-fg"
           >
             ›
           </button>
@@ -454,7 +457,7 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
         <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto p-2">
           {messages.length === 0 && !executing ? (
             <div className="grid place-items-center gap-2 py-10 text-center">
-              <span className="text-[20px] opacity-40">✦</span>
+               <Clapperboard aria-hidden="true" className="size-5 text-faint opacity-40" />
               <div className="text-[11.5px] text-faint">
                 {available ? "有什么可以帮你？" : "AI 尚未配置"}
               </div>
@@ -520,7 +523,7 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
                 />
               </div>
             )}
-          <div className="ai-composer flex items-end gap-1 rounded-card border border-line-strong bg-raised/50 px-2 py-1.5 transition-colors focus-within:border-accent/60">
+          <div className="ai-composer flex flex-col gap-1.5 rounded-card border border-line-strong bg-raised px-2.5 py-2 transition-colors focus-within:border-accent/60 focus-within:shadow-[0_0_0_3px_rgb(37_138_240/0.08)]">
             <input
               ref={videoInputRef}
               type="file"
@@ -532,15 +535,6 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
                 event.target.value = '';
               }}
             />
-            <button
-              type="button"
-              title="上传视频"
-              disabled={!available || executing || uploadingVideo}
-              onClick={() => videoInputRef.current?.click()}
-              className="grid size-7 shrink-0 place-items-center rounded-full text-dim transition-colors hover:bg-white/[0.06] hover:text-fg disabled:opacity-40"
-            >
-              <Upload aria-hidden="true" className={cn("size-3.5", uploadingVideo && "animate-pulse")} />
-            </button>
             <textarea
               ref={taRef}
               rows={1}
@@ -568,28 +562,39 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
                     ? "AI 正在执行…"
                     : "输入消息，@ 引用动作、编排或视频，Enter 发送"
               }
-                className="block max-h-[140px] min-w-0 flex-1 resize-none bg-transparent py-0.5 text-[12px] leading-relaxed text-fg outline-none placeholder:text-faint/70 disabled:opacity-50"
+                className="block max-h-[95px] min-h-[38px] w-full resize-none overflow-y-auto bg-transparent py-0.5 text-[12px] leading-relaxed text-fg outline-none placeholder:text-faint/70 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden disabled:opacity-50"
             />
-            {executing ? (
+             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={cancel}
-                title="停止"
-                className="grid size-7 shrink-0 place-items-center rounded-full border border-danger/60 bg-danger/12 text-[12px] text-danger transition-colors hover:bg-danger/20"
+                title="上传视频"
+                disabled={!available || executing || uploadingVideo}
+                onClick={() => videoInputRef.current?.click()}
+                className="flex h-7 shrink-0 items-center gap-1 rounded-md border border-line-strong px-2 text-[11px] text-dim transition-colors hover:border-fg/40 hover:bg-white/[0.04] hover:text-fg disabled:opacity-40"
               >
-                ⏹
+                  <Clapperboard aria-hidden="true" className={cn("size-3.5", uploadingVideo && "animate-pulse")} />
               </button>
-            ) : (
-              <button
-                type="button"
-                onClick={handleSend}
-                disabled={!available || !text.trim()}
-                title="发送 (Enter)"
-                className="grid size-7 shrink-0 place-items-center rounded-full border border-accent/70 bg-accent text-[13px] text-white shadow-[inset_0_1px_0_rgb(255_255_255/0.18)] transition-colors hover:bg-[#0a7aeb] disabled:opacity-40"
-              >
-                ↑
-              </button>
-            )}
+              {executing ? (
+                <button
+                  type="button"
+                  onClick={cancel}
+                  title="停止"
+                  className="grid size-7 shrink-0 place-items-center rounded-md border border-danger/60 bg-danger/12 text-[12px] text-danger transition-colors hover:bg-danger/20"
+                >
+                  ⏹
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleSend}
+                  disabled={!available || !text.trim()}
+                   title="发送（⌘ Enter）"
+                   className="grid size-7 shrink-0 place-items-center rounded-md border border-accent/70 bg-accent text-white transition-colors hover:bg-[#0a7aeb] disabled:opacity-40"
+                >
+                  <Send aria-hidden="true" className="size-3.5" />
+                </button>
+              )}
+            </div>
           </div>
           </div>
         </div>

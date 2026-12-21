@@ -23,7 +23,7 @@
  *   所有引擎耦合副作用都在 `EngineBridge` 里。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import {
   CLIP_KEY,
@@ -116,9 +116,9 @@ import { discardVideoAction, listVideos, videoVmdUrl, type VideoAsset } from "./
 import { WindowChrome } from "./ui/chrome/WindowChrome.tsx";
 import { TooltipProvider } from "./ui/primitives/Tooltip.tsx";
 import { Card } from "./ui/primitives/Card.tsx";
-import { Button } from "./ui/primitives/Button.tsx";
 import LeftPanel from "./ui/LeftPanel.tsx";
 import RightPanel from "./ui/RightPanel.tsx";
+import { type Rect } from "./ui/primitives/FloatingPanel.tsx";
 import Viewport from "./ui/Viewport.tsx";
 import Timeline, { type TimelineZoomControls } from "./ui/timeline/Timeline.tsx";
 import type { DopeRow } from "./ui/timeline/dope-draw.ts";
@@ -358,6 +358,44 @@ function StudioShell() {
   /** 后端是否可用：启动时探一次；不可用则系统相关菜单置灰，但本地功能照常 */
   const [systemAvailable, setSystemAvailable] = useState(true);
   const [systemConfigOpen, setSystemConfigOpen] = useState(false);
+
+  type FloatingPanelKey = "props" | "camera" | "render" | "info";
+  const [panelVisibility, setPanelVisibility] = useState<Record<FloatingPanelKey, boolean>>({
+    props: true,
+    camera: true,
+    render: false,
+    info: false,
+  });
+  const [panelRects, setPanelRects] = useState<Record<FloatingPanelKey, Rect>>({
+    props: { x: 244, y: 72, w: 340, h: 520 },
+    camera: { x: 600, y: 72, w: 340, h: 420 },
+    render: { x: 956, y: 72, w: 340, h: 420 },
+    info: { x: 600, y: 510, w: 340, h: 300 },
+  });
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const [viewportBounds, setViewportBounds] = useState<Rect>();
+
+  useLayoutEffect(() => {
+    const element = viewportRef.current;
+    if (!element) return;
+    const measure = () => {
+      const box = element.getBoundingClientRect();
+      setViewportBounds({ x: box.left, y: box.top, w: box.width, h: box.height });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!cameraSelected) return;
+    setPanelVisibility((current) => (current.camera ? current : { ...current, camera: true }));
+  }, [cameraSelected]);
 
   // ---- 参考视频窗口（能力2）----
   /**
@@ -2653,18 +2691,6 @@ function StudioShell() {
       <WindowChrome
         title="editVMD"
         subtitle={clipName ? `${clipName}${model ? ` — ${model.name}` : ""}` : "未命名.vmd"}
-        actions={
-          <div className="flex items-center gap-2">
-          <Button
-            size="xs"
-            variant={aiOpen ? "primary" : "secondary"}
-            onClick={() => setAiOpen((v) => !v)}
-            title="AI 助手（⌘J / Ctrl+J）"
-          >
-            ✦ AI
-          </Button>
-          </div>
-        }
       />
 
       {/*
@@ -2754,10 +2780,15 @@ function StudioShell() {
             setCameraVmdEnabled(next);
             engineHandleRef.current?.setCameraVmdEnabled(next);
           }}
-          onOpenSystemConfig={() => setSystemConfigOpen(true)}
-        />
+           onOpenSystemConfig={() => setSystemConfigOpen(true)}
+           panelVisibility={panelVisibility}
+           onTogglePanel={(panel) =>
+             setPanelVisibility((current) => ({ ...current, [panel]: !current[panel] }))
+           }
+         />
 
         <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2">
+          <div ref={viewportRef} className="flex min-h-0 flex-1 flex-col">
           <Viewport
             onReady={onEngineReady}
             onStatus={(s) => {
@@ -2784,6 +2815,7 @@ function StudioShell() {
               engineHandleRef.current?.setCameraVmdEnabled(next);
             }}
           />
+          </div>
           <Card className="h-[260px] shrink-0">
             {timelineMode === "arrange" ? (
               <ArrangeView
@@ -2852,8 +2884,8 @@ function StudioShell() {
           </Card>
         </div>
 
-        <RightPanel
-          selection={selection}
+         <RightPanel
+           selection={selection}
           frameCount={clip.frameCount}
           onApplyLive={handleApplyLive}
           info={{
@@ -2882,8 +2914,16 @@ function StudioShell() {
           activeInterpolation={activeInterpolation}
           onChangeInterpolation={handleChangeInterpolation}
           onChangeInterpolationAll={handleChangeInterpolationAll}
-          cameraSelected={cameraSelected}
-          camera={{
+           visible={panelVisibility}
+            rects={panelRects}
+            bounds={viewportBounds}
+            onVisibilityChange={(panel, visible) =>
+             setPanelVisibility((current) => ({ ...current, [panel]: visible }))
+           }
+           onRectChange={(panel, rect) =>
+             setPanelRects((current) => ({ ...current, [panel]: rect }))
+           }
+           camera={{
             cameraTrack: clip.camera,
             currentFrame: Math.round(currentFrame),
             hasKeyAtPlayhead: hasCameraKeyAtPlayhead,
