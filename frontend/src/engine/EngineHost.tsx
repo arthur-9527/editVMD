@@ -67,6 +67,8 @@ export interface EngineHostHandle {
   ) => Promise<ModelRef>;
   getEngine: () => Engine | null;
   getModelName: () => string | null;
+  /** 重新计算模型取景目标；头骨不可用时按全骨架包围盒兜底 */
+  refocusCamera: () => void;
   /** 实时应用画面设置（滑块调用）；不触发重建 */
   applyLive: (live: LiveSettings) => void;
 
@@ -480,6 +482,53 @@ export default function EngineHost({ onReady, onStatus, onRaycast, onGizmoDrag }
 
         // 骨名翻译（唯一收口）：文档/UI 用标准名，引擎用模型真实名
         const toModelBone = (name: string): string => boneResolverRef.current(name);
+
+        /**
+         * 把相机目标放到头部附近；映射失败或头骨命名异常时，改用全骨架
+         * 包围盒中心，避免引擎保留默认目标而只拍到人物下半身。
+         */
+        const focusCameraOnModel = (model: Model): boolean => {
+          try {
+            const skel = model.getSkeleton().bones;
+            const mappedHead = toModelBone("頭");
+            const head =
+              skel.find((b) => b.name === mappedHead) ??
+              skel.find((b) => b.name.includes("頭") || b.name.includes("头")) ??
+              skel.find((b) => /head/i.test(b.name));
+            const headPos = head ? model.getBoneWorldPosition(head.name) : null;
+            if (headPos) {
+              engine.setCameraTarget(new Vec3(headPos.x, headPos.y - 3, headPos.z));
+              return true;
+            }
+
+            let minX = Infinity;
+            let minY = Infinity;
+            let minZ = Infinity;
+            let maxX = -Infinity;
+            let maxY = -Infinity;
+            let maxZ = -Infinity;
+            for (const bone of skel) {
+              const pos = model.getBoneWorldPosition(bone.name);
+              if (!pos) continue;
+              minX = Math.min(minX, pos.x);
+              minY = Math.min(minY, pos.y);
+              minZ = Math.min(minZ, pos.z);
+              maxX = Math.max(maxX, pos.x);
+              maxY = Math.max(maxY, pos.y);
+              maxZ = Math.max(maxZ, pos.z);
+            }
+            if (![minX, minY, minZ, maxX, maxY, maxZ].every(Number.isFinite)) {
+              console.warn("[editVMD] 无法计算模型骨架范围，保留当前相机目标");
+              return false;
+            }
+            engine.setCameraTarget(new Vec3((minX + maxX) / 2, minY + (maxY - minY) * 0.55, (minZ + maxZ) / 2));
+            return true;
+          } catch (err) {
+            console.warn("[editVMD] 相机对焦失败：", err);
+            return false;
+          }
+        };
+
         const samples = new WeakMap<Clip, {resolver: BoneResolver; store: EngineClipStore}>();
         const toStdBone = (name: string): string => boneReverseRef.current(name);
 
@@ -596,6 +645,14 @@ export default function EngineHost({ onReady, onStatus, onRaycast, onGizmoDrag }
         const handle: EngineHostHandle = {
           getEngine: () => engineRef.current,
           getModelName: () => modelNameRef.current,
+          refocusCamera: () => {
+            const model = getModel();
+            if (!model) {
+              console.warn("[editVMD] 没有可供对焦的模型");
+              return;
+            }
+            focusCameraOnModel(model);
+          },
 
           applyLive: (live: LiveSettings) => {
             const eng = engineRef.current;
@@ -1109,25 +1166,8 @@ export default function EngineHost({ onReady, onStatus, onRaycast, onGizmoDrag }
               console.warn("[editVMD] autoStyleGroups 失败：", styleErr);
             }
 
-            // 相机对准角色头部。
-            // ★ 注意：Bone 接口没有 position 字段（只有 name / parentIndex /
-            //   bindTranslation / tail），所以必须走 model.getBoneWorldPosition()。
-            //   早期版本读 bones[].position 恒为 undefined，这段是死代码，
-            //   相机一直停在默认的 (0, 12.5, 0)，模型可能整只在取景框外。
-            try {
-              const skel = model.getSkeleton().bones;
-              const mappedHead = toModelBone("頭");
-              const head =
-                skel.find((b) => b.name === mappedHead) ??
-                skel.find((b) => b.name.includes("頭") || b.name.includes("头")) ??
-                skel.find((b) => /head/i.test(b.name));
-              const headPos = head ? model.getBoneWorldPosition(head.name) : null;
-              if (headPos) {
-                engine.setCameraTarget(new Vec3(headPos.x, headPos.y - 3, headPos.z));
-              }
-            } catch {
-              /* 相机微调失败不影响加载 */
-            }
+            // 相机优先对准头部；骨骼映射中断或命名异常时使用全骨架范围兜底。
+            focusCameraOnModel(model);
 
             modelNameRef.current = MODEL_KEY;
 

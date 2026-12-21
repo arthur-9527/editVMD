@@ -33,13 +33,18 @@ Pillow==12.0.0
 # claude-agent-sdk==0.2.93
 python-dotenv>=1.0.0
 
-# ---------------------------------------------------------------- 远端推理服务
-# ★ 动作 / 表情生成已**去内嵌化**：本进程不再加载 onnxruntime / tokenizers，
-#   改为通过 HTTP 调用独立的 text2motion 服务（见 backend/app/gen_client.py）。
-#   上传视频的面部关键点使用下方独立的本地 CPU 推理依赖。
-#   视频动捕同理：offline 模式走 motioncap 服务（backend/app/media/flowhmr_client.py）。
+# ---------------------------------------------------------------- 内嵌文本动作推理
+# ★ 仅动作生成使用项目内 ONNX int8 运行集（backend/app/text2motion_runtime/）。
+#   不安装 torch / sentence-transformers，不启动 text2motion HTTP server。
+#   tokenizers 用于 tokenizer.json，onnxruntime 运行 311 MB int8 模型。
+#   scipy 不是动作推理必需项，当前环境已有时复用，不额外强制安装。
+onnxruntime>=1.18.0
+# text2motion 的 ONNX tokenizer 运行时
+tokenizers>=0.19.0
 
 # ---------------------------------------------------------------- 媒体（视频 → 动作）
+# 上传视频的面部关键点使用下方独立的本地 CPU 推理依赖。
+# 视频动捕同理：offline 模式走 motioncap 服务（backend/app/media/flowhmr_client.py）。
 # 参考视频 / 文本生成动作的动捕客户端（backend/app/media/animchar.py）。
 # MiniMax i2v 用标准库 urllib；glb2vmd 已内嵌（backend/app/media/glb2vmd_core/）。
 requests>=2.31.0

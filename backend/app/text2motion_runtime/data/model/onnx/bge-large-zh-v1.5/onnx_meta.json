@@ -1,0 +1,9 @@
+{
+  "model_id": "BAAI/bge-large-zh-v1.5",
+  "pooling": "cls",
+  "normalize": true,
+  "hidden_size": 1024,
+  "opset": 17,
+  "dtype": "int8",
+  "int8_file": "model_int8.onnx"
+}

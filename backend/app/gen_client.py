@@ -58,19 +58,19 @@ def _timeout() -> tuple[float, float]:
 
 
 def health(timeout: float = 5.0) -> dict:
-    """探活。可达返回远端 health 字典；不可达抛 GenUnavailable。"""
-    try:
-        res = requests.get(f"{_base()}/api/health", timeout=timeout)
-        res.raise_for_status()
-        return res.json()
-    except requests.RequestException as exc:
-        raise GenUnavailable(f"text2motion 不可达：{exc}") from None
+    """检查内嵌动作引擎的运行文件，不加载 311 MB 模型。"""
+    from .local_motion import reachable as local_reachable
+
+    if not local_reachable(timeout=timeout):
+        raise GenUnavailable("内嵌 text2motion 运行文件不完整")
+    return {"status": "ok", "backend": "local", "engine": "onnx-int8"}
 
 
 def reachable(timeout: float = 3.0) -> bool:
-    """轻量探活，永不抛异常（供 /api/health 汇总使用）。"""
+    """轻量本地能力检查，永不抛异常。"""
     try:
-        return health(timeout=timeout).get("status") == "ok"
+        from .local_motion import reachable as local_reachable
+        return local_reachable(timeout=timeout)
     except Exception:  # noqa: BLE001 - 探活失败一律视为不可达
         return False
 
@@ -119,51 +119,15 @@ def generate_motion_vmd(
     duration: float | None = None,
     model_name: str = "",
 ) -> dict:
-    """文本 → **仅骨骼**的 VMD 字节。
+    """文本 → **仅骨骼** VMD 字节，直接在 backend 进程内推理。"""
+    from .local_motion import generate_motion_vmd as local_generate
 
-    走 `/api/generate_vmd`（expression=false），取 `files.motion_vmd`。
-    返回 motion_model 兼容的结果字典：
-        {ok, vmd_bytes, frames, actions, operation, model_name}
-    失败（远端 ok=false）抛 GenError。
-    """
-    payload: dict = {
-        "text": text,
-        "expression": False,
-        "include_frames": False,
-        "compose": "auto",
-    }
-    if duration:
-        payload["duration"] = float(duration)
-    if model_name:
-        payload["model_name"] = model_name
-
-    data = _post("/api/generate_vmd", payload)
-    if not data:
-        raise GenError("动作生成结果为空", operation="no_output")
-    if not data.get("ok"):
-        operation = data.get("operation")
-        if not operation and data.get("actions") == []:
-            operation = "no_output"
-        raise GenError(
-            str(data.get("message") or "远端无法生成该动作").strip()
-            or "远端无法生成该动作",
-            operation=operation,
-        )
-
-    job_id = data.get("job_id") or ""
-    files = data.get("files") or {}
-    motion_path = files.get("motion_vmd") or files.get("vmd")
-    vmd_bytes = _fetch_output(job_id, motion_path)
-
-    return {
-        "ok": True,
-        "vmd_bytes": vmd_bytes,
-        "frames": int(data.get("frames") or 0),
-        "actions": data.get("actions") or [],
-        "operation": data.get("operation"),
-        "model_name": data.get("model_name") or model_name,
-        "job_id": job_id,
-    }
+    try:
+        return local_generate(text, duration=duration, model_name=model_name)
+    except GenError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 统一兼容旧客户端错误语义
+        raise GenUnavailable(f"内嵌 text2motion 加载/推理失败：{exc}") from exc
 
 
 # --------------------------------------------------------------- morph 记录

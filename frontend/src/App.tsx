@@ -2944,7 +2944,14 @@ function StudioShell() {
 
       </div>
 
-      <StatusBar statusKind={statusKind} statusMessage={statusMessage} engineReady={engineReady} busy={busy} frame={currentFrame} lastLabel={lastLabel} />
+      <StatusBar
+        statusKind={statusKind}
+        statusMessage={statusMessage}
+        engineReady={engineReady}
+        busy={busy}
+        frame={currentFrame}
+        lastLabel={lastLabel}
+      />
 
       <input
         ref={pmxInputRef}
