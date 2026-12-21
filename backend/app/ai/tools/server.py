@@ -445,7 +445,17 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         "inspect_video", "只读分析本轮 @ 上传视频的采样时间和姿态，图集验证通过时附关键帧。", {"reference": str},
     ),
     (
+        "analyze_video_for_capture",
+        "分析本轮 @ 上传视频：读取分辨率、时长、帧率，并生成最多前30秒、每10秒9帧的九宫格供你判断单人和固定镜头。",
+        {"reference": str},
+    ),
+    (
         "capture_video_motion", "提取本轮 @ 上传视频的原始动作，复用已有结果并入库。", {"reference": str},
+    ),
+    (
+        "capture_video_segments",
+        "将本轮 @ 视频标准化为 30fps、720p，并按 10 秒切片；逐段动捕后按帧偏移合并为一个动作并入库。片段仅作后端过程文件，不会显示给用户。",
+        {"reference": str, "name": str},
     ),
     (
         "transfer_video_face", "按本轮 @ 视频重建检查过的动作表情，保留骨骼并另存。",
@@ -615,7 +625,7 @@ _ADVANCED_WRITE_TOOLS = {
     'follow_body_point', 'repair_motion_artifacts', 'transfer_body_part', 'contact_hands', 'stabilize_contact',
 }
 _ENABLED = _IMAGE_TOOLS | _POSE_REFINE_TOOLS | _ADVANCED_POSE_TOOLS | {
-    'inspect_video', 'capture_video_motion', 'transfer_video_face', 'generate_action_from_video',
+    'inspect_video', 'analyze_video_for_capture', 'capture_video_motion', 'capture_video_segments', 'transfer_video_face', 'generate_action_from_video',
     'get_model_info', 'list_bones', 'list_morphs', 'get_pose_at_frame', 'get_mmd_knowledge',
     'vision_status', 'vision_probe', 'vision_answer', 'schedule_motion', 'wrist_events',
     'spatial_proposal', 'motion_report', 'inspect_motion', 'motion_page', 'refine_hands', 'preview_motion',
@@ -656,6 +666,17 @@ def _to_content(tool: str, data: Any) -> dict[str, Any]:
                 {"type": "text", "text": text},
             ]
         )
+    if isinstance(data, dict) and isinstance(data.get("sheets"), list):
+        images = []
+        summary = {key: value for key, value in data.items() if key != "sheets"}
+        for sheet in data["sheets"]:
+            if isinstance(sheet, dict) and isinstance(sheet.get("image_base64"), str):
+                images.append({"type": "image", "data": sheet["image_base64"], "mimeType": "image/png"})
+        summary["sheets"] = [
+            {key: value for key, value in sheet.items() if key != "image_base64"}
+            for sheet in data["sheets"] if isinstance(sheet, dict)
+        ]
+        return _ok(images + [{"type": "text", "text": json.dumps(summary, ensure_ascii=False, indent=2)}])
     # 普通结果：序列化成文本（模型可读 JSON）
     try:
         text = json.dumps(data, ensure_ascii=False, indent=2, default=str)
@@ -1272,7 +1293,7 @@ def make_forward(bridge: ToolBridge):
     async def forward(tool: str, args: dict[str, Any]) -> dict[str, Any]:
         if tool not in _ENABLED:
             return _err('仅支持 VMD 专用工具')
-        if tool in ('inspect_video', 'capture_video_motion', 'transfer_video_face'):
+        if tool in ('inspect_video', 'analyze_video_for_capture', 'capture_video_motion', 'capture_video_segments', 'transfer_video_face'):
             ref = args.get('reference')
             if not isinstance(ref, str) or ref not in bridge.scope.videos:
                 return _err('请在本轮用 @ 选择上传视频')
@@ -1283,9 +1304,32 @@ def make_forward(bridge: ToolBridge):
                 if tool == 'inspect_video':
                     data = await asyncio.to_thread(uploaded_video.analyze, ref, vision.status()['sheet'])
                     return _to_content(tool, data)
+                if tool == 'analyze_video_for_capture':
+                    data = await asyncio.to_thread(uploaded_video.analyze_for_capture, ref)
+                    return _to_content(tool, data)
                 if tool == 'capture_video_motion':
                     await uploaded_video.capture(ref)
                     result = await bridge.call('import_capture', {'reference': ref})
+                elif tool == 'capture_video_segments':
+                    from ...db import SessionLocal
+                    from ...media.video_capture import capture_segments
+                    name = str(args.get('name') or '视频分段动作').strip() or '视频分段动作'
+                    def _capture_segments():
+                        with SessionLocal() as db:
+                            asset, path = uploaded_video._upload(db, ref)
+                            return capture_segments(db, path, ref, name)
+                    captured = await asyncio.to_thread(_capture_segments)
+                    ok, note, imported = await _import_vmd_bytes(
+                        bridge, name, captured['vmd_bytes'], tool='import_vmd_bytes',
+                    )
+                    if not ok:
+                        return _err(note)
+                    result = {'ok': True, 'data': {
+                        'name': name, 'segments': captured['segments'],
+                        'frames': captured['frames'], 'bones': captured['bones'],
+                        'media': captured['media'], 'importReceipt': imported,
+                        '已加入动作片段库': True,
+                    }}
                 else:
                     request = {'target': args.get('target')}
                     bridge.scope.authorize(tool, request)
@@ -1355,6 +1399,7 @@ _REQUIRED = {
     'generate_emotion': ['text'], 'generate_vmd': ['text'],
     'generate_action': ['text'], 'generate_motion_model': ['text'],
     'generate_action_from_text': ['text'], 'generate_action_from_video': ['text', 'reference'],
+    'analyze_video_for_capture': ['reference'], 'capture_video_segments': ['reference'],
     'generate_motion': ['keyposes'], 'generate_walk_cycle': [], 'generate_idle_breath': [],
     'inspect_motion': ['target'], 'refine_hands': ['target', 'operations'], 'preview_motion': ['target', 'operations'],
     'export_vmd': ['target'], 'save_vmd_to_storage': ['target', 'name'],

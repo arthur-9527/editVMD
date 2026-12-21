@@ -19,7 +19,6 @@ import {
   Settings2,
   Undo2,
   Upload,
-  Video,
 } from "lucide-react";
 import { Card } from "./primitives/Card.tsx";
 import { Field } from "./primitives/Field.tsx";
@@ -91,10 +90,6 @@ export interface LeftPanelProps {
   /** 打开系统配置弹窗 */
   onOpenSystemConfig?: () => void;
 
-  // ---- 参考视频窗口 ----
-  /** 参考视频悬浮窗是否打开 */
-  videoWindowOpen?: boolean;
-  onToggleVideoWindow?: () => void;
 }
 
 export default function LeftPanel({
@@ -129,9 +124,7 @@ export default function LeftPanel({
   cameraVmdEnabled = true,
   onToggleCameraVmd,
   onOpenSystemConfig,
-  videoWindowOpen = false,
-  onToggleVideoWindow,
-}: LeftPanelProps) {
+ }: LeftPanelProps) {
   const [query, setQuery] = useState("");
 
   const sections: PanelStackSection[] = [
@@ -316,13 +309,6 @@ export default function LeftPanel({
               disabled={cameraCount === 0}
             >
               相机轨驱动视口
-            </MenuItem>
-            <MenuItem
-              icon={<Video size={12} />}
-              onClick={onToggleVideoWindow}
-              checked={videoWindowOpen}
-            >
-              打开视频捕捉窗口
             </MenuItem>
             <MenuItem
               icon={<Settings2 size={12} />}

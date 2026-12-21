@@ -15,7 +15,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { Check, CircleAlert, LoaderCircle } from "lucide-react";
+import { Check, CircleAlert, LoaderCircle, Upload } from "lucide-react";
 import type { AIProgress, ProgressStep } from "../../ai/progress.ts";
 import { useAI } from "../../ai/store.tsx";
 import type { AIMessage as AIMessageType, MentionCandidate } from "../../ai/types.ts";
@@ -26,7 +26,7 @@ import { MentionPopup, type MentionCategory } from "./MentionPopup.tsx";
 import { SessionPanel } from "./SessionPanel.tsx";
 
 import { moveBindings, referenceContext, videoMentions, type Binding } from '../../ai/mentions.ts';
-import { listVideos } from '../../io/media.ts';
+import { listVideos, uploadReferenceVideo } from '../../io/media.ts';
 
 const STORAGE_KEY = "editvmd.ai.sidebar.open";
 
@@ -125,6 +125,8 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
   const [videoLoadState, setVideoLoadState] = useState<"idle" | "loading" | "loaded" | "error">("idle");
   const [boundMentions, setBoundMentions] = useState<Binding[]>([]);
   const [mentionError, setMentionError] = useState('');
+  const [uploadingVideo, setUploadingVideo] = useState(false);
+  const videoInputRef = useRef<HTMLInputElement | null>(null);
   /** 键盘当前高亮项（在过滤后的候选数组里的下标） */
   const [activeIndex, setActiveIndex] = useState(0);
 
@@ -336,6 +338,29 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
 
   const onContinue = useCallback((value: string) => send(value, ""), [send]);
 
+  const handleVideoUpload = useCallback(async (file: File) => {
+    if (uploadingVideo) return;
+    setUploadingVideo(true);
+    setMentionError('');
+    try {
+      const asset = await uploadReferenceVideo(file);
+      const candidate = videoMentions([asset])[0];
+      if (candidate) {
+        const token = `@${candidate.label} `;
+        setBoundMentions(previous => [
+          ...previous,
+          { start: text.length, token: token.trimEnd(), key: candidate.key, detail: candidate.detail },
+        ]);
+        setText(previous => `${previous}${token}`);
+      }
+    } catch (error) {
+      setMentionError(error instanceof Error ? error.message : '视频上传失败');
+    } finally {
+      setUploadingVideo(false);
+      if (videoInputRef.current) videoInputRef.current.value = '';
+    }
+  }, [text, uploadingVideo]);
+
   // ---------------------------------------------------------------- 收起态
   if (!open) {
     return (
@@ -496,6 +521,26 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
               </div>
             )}
           <div className="ai-composer flex items-end gap-1 rounded-card border border-line-strong bg-raised/50 px-2 py-1.5 transition-colors focus-within:border-accent/60">
+            <input
+              ref={videoInputRef}
+              type="file"
+              accept="video/*"
+              className="hidden"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                if (file) void handleVideoUpload(file);
+                event.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              title="上传视频"
+              disabled={!available || executing || uploadingVideo}
+              onClick={() => videoInputRef.current?.click()}
+              className="grid size-7 shrink-0 place-items-center rounded-full text-dim transition-colors hover:bg-white/[0.06] hover:text-fg disabled:opacity-40"
+            >
+              <Upload aria-hidden="true" className={cn("size-3.5", uploadingVideo && "animate-pulse")} />
+            </button>
             <textarea
               ref={taRef}
               rows={1}
@@ -523,7 +568,7 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
                     ? "AI 正在执行…"
                     : "输入消息，@ 引用动作、编排或视频，Enter 发送"
               }
-              className="block max-h-[140px] flex-1 resize-none bg-transparent py-0.5 text-[12px] leading-relaxed text-fg outline-none placeholder:text-faint/70 disabled:opacity-50"
+                className="block max-h-[140px] min-w-0 flex-1 resize-none bg-transparent py-0.5 text-[12px] leading-relaxed text-fg outline-none placeholder:text-faint/70 disabled:opacity-50"
             />
             {executing ? (
               <button

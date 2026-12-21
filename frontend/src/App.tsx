@@ -79,8 +79,7 @@ import {
   uploadVmd,
 } from "./io/assets.ts";
 import { clipFingerprint } from "./lib/clip-hash.ts";
-import { legacyCapture } from './doc/motion-source.ts';
-import { oneShotEndFrame } from "./lib/video-playback.ts";
+import { legacyCapture } from "./doc/motion-source.ts";
 import { bytesToBase64 } from "./io/api.ts";
 import { loadWorkspace, saveWorkspace, seedRevision, WorkspaceBodyError, type LoadedWorkspace } from "./io/workspace.ts";
 import {
@@ -111,17 +110,8 @@ import type { MentionCandidate } from "./ai/types.ts";
 import { ToolBridge } from "./ai/tools.ts";
 
 import { AISidebar } from "./ui/sidebar/AISidebar.tsx";
-import { VideoWindow } from "./ui/VideoWindow.tsx";
 import { SystemConfigDialog } from "./ui/SystemConfigDialog.tsx";
-import {
-  convertVideo,
-  deleteVideo,
-  discardVideoAction,
-  listVideos,
-  uploadReferenceVideo,
-  videoVmdUrl,
-  type VideoAsset,
-} from "./io/media.ts";
+import { discardVideoAction, listVideos, videoVmdUrl, type VideoAsset } from "./io/media.ts";
 
 import { WindowChrome } from "./ui/chrome/WindowChrome.tsx";
 import { TooltipProvider } from "./ui/primitives/Tooltip.tsx";
@@ -148,15 +138,12 @@ import {
   normalizeLanes,
   offsetOf,
   outOf,
-  placementEnd,
-  placementsUsing,
   removePlacements,
   removeTrack,
   setTrackLocked,
   setTrackMute,
   setTrackSolo,
   trimPlacement,
-  type Placement,
   type PlacementId,
   type Project,
   normalizeLibraryNames,
@@ -257,7 +244,6 @@ function StudioShell() {
     setPlaying,
     setFrameCount,
     toggle: togglePlay,
-    playOnce,
     clearRange,
   } = usePlaybackActions();
   const currentFrameRef = usePlaybackFrameRef();
@@ -374,18 +360,6 @@ function StudioShell() {
   const [systemConfigOpen, setSystemConfigOpen] = useState(false);
 
   // ---- 参考视频窗口（能力2）----
-  /** 悬浮窗开关（记忆到 localStorage） */
-  const [videoWindowOpen, setVideoWindowOpen] = useState(() => {
-    try {
-      return window.localStorage.getItem("editvmd.videoWindow.open") === "1";
-    } catch {
-      return false;
-    }
-  });
-  /** 参考视频列表（含状态：queued / converting / ready / failed） */
-  const [videos, setVideos] = useState<VideoAsset[]>([]);
-  /** 悬浮窗里当前预览的视频（一次只开一个） */
-  const [selectedVideoId, setSelectedVideoId] = useState<string | null>(null);
   /**
    * 正在拉取 / 已尝试拉取视频动作的 video id（防止轮询重复请求）。
    *
@@ -394,8 +368,8 @@ function StudioShell() {
    *   刷新页面后会把同一视频的动作重复导入一遍。
    */
   const importedVideoRef = useRef<Set<string>>(new Set());
-  const captureState = useRef({library: project.library, videos});
-  captureState.current = {library: project.library, videos};
+  const captureState = useRef({library: project.library});
+  captureState.current = {library: project.library};
   /** 视频 id → 动作库条目 id（当前会话的快速索引；可从 library.sourceVideoId 重建） */
   const videoLibraryRef = useRef<Map<string, string>>(new Map());
 
@@ -2008,47 +1982,7 @@ function StudioShell() {
     [importLibraryClip, setStatus],
   );
 
-  // ---------------------------------------------------------------- 参考视频（能力2）
-  /** 拉取视频列表（打开窗口 / 轮询时调用） */
-  const refreshVideos = useCallback(async () => {
-    try {
-      const list = await listVideos();
-      setVideos(list);
-      setSystemAvailable(true);
-    } catch {
-      setSystemAvailable(false);
-    }
-  }, []);
-
-  /** 打开窗口时记一下开关状态，并首次拉取列表 */
-  useEffect(() => {
-    try {
-      window.localStorage.setItem("editvmd.videoWindow.open", videoWindowOpen ? "1" : "0");
-    } catch {
-      /* 隐私模式：忽略 */
-    }
-    if (videoWindowOpen) void refreshVideos();
-  }, [videoWindowOpen, refreshVideos]);
-
-  /**
-   * 切换视频时停止一次性的同步播放：
-   * 旧视频的动作块起点（syncOffset）对新视频没有意义，继续播只会错位。
-   */
-  useEffect(() => {
-    setPlaying(false);
-    clearRange();
-  }, [selectedVideoId, setPlaying, clearRange]);
-
-  /** 有「待生成 / 生成中」的视频时，每 3s 轮询一次 */
-  useEffect(() => {
-    if (!videoWindowOpen) return;
-    const pending = videos.some((v) => v.status === "queued" || v.status === "converting");
-    if (!pending) return;
-    const id = window.setInterval(() => void refreshVideos(), 3000);
-    return () => window.clearInterval(id);
-  }, [videoWindowOpen, videos, refreshVideos]);
-
-
+  // ---------------------------------------------------------------- AI 视频捕捉结果导入
   /**
    * 某个视频转换完成（ready）→ 拉取它生成的 VMD **字节**加入动作库。
    *
@@ -2073,15 +2007,14 @@ function StudioShell() {
       const res = await fetch(videoVmdUrl(v.id));
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const buffer = await res.arrayBuffer();
-      const {library, videos: latest} = captureState.current;
-      if (!importedVideoRef.current.has(v.id) || !latest.some(item => item.id === v.id && item.status === 'ready') ||
-          library.some(entry => entry.sourceVideoId === v.id)) {
+      const {library} = captureState.current;
+      if (!importedVideoRef.current.has(v.id) || library.some(entry => entry.sourceVideoId === v.id)) {
         importedVideoRef.current.delete(v.id);
         throw Error("视频或动作已变化");
       }
       const parsed = parseVmd(buffer);
       const name = v.name?.trim() || "视频动作";
-      const legacy = latest.filter(item => item.name === v.name).length === 1 && v.name
+      const legacy = library.filter(item => item.name === v.name).length === 1 && v.name
         ? legacyCapture(library, name, parsed.clip) : undefined;
       if (legacy) {
         setLibraryClipSource(legacy.id, v.id);
@@ -2100,60 +2033,12 @@ function StudioShell() {
     return job;
   }, [importLibraryClip, setLibraryClipSource, setStatus]);
 
-  useEffect(() => {
-    for (const v of videos) {
-      if (v.status === 'ready') void ensureCapture(v).catch(err => console.warn('拉取视频动作失败', err));
-    }
-  }, [videos, project.library, ensureCapture]);
-
   const importCapture = useCallback(async (id: string) => {
     const list = await listVideos();
     const video = list.find(v => v.id === id && v.status === 'ready' && v.origin === 'uploaded');
     if (!video) throw Error('视频动捕结果已失效');
-    captureState.current.videos = list;
-    setVideos(list);
     return ensureCapture(video);
   }, [ensureCapture]);
-
-  /** 导入视频（外部文件 → 系统存储） */
-  const handleUploadVideo = useCallback(
-    async (file: File) => {
-      setBusy(true);
-      setStatus("loading", "上传参考视频…");
-      try {
-        const asset = await uploadReferenceVideo(file);
-        setVideos((prev) => [asset, ...prev]);
-        setSelectedVideoId(asset.id);
-        setSystemAvailable(true);
-        setStatus("ready", `已导入视频：${asset.name}（点「生成动作」开始动捕）`);
-      } catch (err) {
-        setStatus("error", err instanceof Error ? err.message : String(err));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [setStatus],
-  );
-
-  /** 生成动作（触发后台转换；即便 409 也如实提示） */
-  const handleConvertVideo = useCallback(
-    async (id: string) => {
-      try {
-        await convertVideo(id);
-        setVideos((prev) => prev.map((v) => (v.id === id ? { ...v, status: "converting" } : v)));
-        setStatus("loading", "正在把视频转成动作（动捕 + 转换，可能需要几分钟）…");
-      } catch (err) {
-        setStatus("error", err instanceof Error ? err.message : String(err));
-      }
-    },
-    [setStatus],
-  );
-
-  /** 视频 id → 动作库条目（来源字段持久化在 library 里，刷新后仍找得到） */
-  const findVideoClipEntry = useCallback(
-    (videoId: string) => project.library.find((c) => c.sourceVideoId === videoId) ?? null,
-    [project.library],
-  );
 
   /**
    * 从动作库删除条目（ClipLibrary 的删按钮 / Delete）。
@@ -2170,11 +2055,6 @@ function StudioShell() {
         setPlaying(false);
         clearRange();
         // 乐观 UI：先把视频置回「待生成」，失败也不阻塞库条目的删除
-        setVideos((prev) =>
-          prev.map((v) =>
-            v.id === videoId ? { ...v, status: "queued", frame_count: null, error: null } : v,
-          ),
-        );
         videoLibraryRef.current.delete(videoId);
         importedVideoRef.current.delete(videoId);
         try {
@@ -2196,106 +2076,7 @@ function StudioShell() {
     [project.library, removeLibraryClip, setPlaying, clearRange, setStatus],
   );
 
-  /**
-   * 删除视频：后端连带删除生成的动作文件，前端同步把该视频生成的动作**移出动作库**。
-   *
-   * ★ 直接从 library 按 `sourceVideoId` 找条目（不依赖只活在内存的 ref，
-   *   刷新后依然正确）。
-   */
-  const handleDeleteVideo = useCallback(
-    async (id: string) => {
-      try {
-        const r = await deleteVideo(id);
-        const entry = project.library.find((c) => c.sourceVideoId === id);
-        if (entry) {
-          setPlaying(false);
-          clearRange();
-          removeLibraryClip(entry.id);
-          void removeLibraryFromBackend(entry.id).catch(() => {
-            /* 后端不可用：本地已删 */
-          });
-        }
-        videoLibraryRef.current.delete(id);
-        importedVideoRef.current.delete(id);
-        setVideos((prev) => prev.filter((v) => v.id !== id));
-        if (selectedVideoId === id) setSelectedVideoId(null);
-        setStatus("ready", r.removed_vmd ? "已删除视频及其生成的动作" : "已删除视频");
-      } catch (err) {
-        setStatus("error", err instanceof Error ? err.message : String(err));
-      }
-    },
-    [project.library, removeLibraryClip, selectedVideoId, setPlaying, clearRange, setStatus],
-  );
-
-  /**
-   * 视频窗口「播放」（该视频已有动作）：
-   *
-   *   ① 动作未在编排里 → 追加到最下方轨道末尾；
-   *   ② 切到编排视图，播放头跳到该块起点；
-   *   ③ 一次性播到「块末帧」与「视频末帧」的较小者，播完自动停。
-   *
-   * 返回 true 表示已接管播放；false 表示没有可用动作（调用方应改为只播视频）。
-   */
-  const handleVideoActionPlay = useCallback(
-    (clipId: string, videoFrames: number | null): boolean => {
-      const entry = clipById(project, clipId);
-      if (!entry) return false;
-
-      let nextProject = project;
-      let placement: Placement | null = placementsUsing(project, clipId)[0] ?? null;
-      if (!placement) {
-        const trackId = project.tracks[project.tracks.length - 1]?.id;
-        if (!trackId) {
-          setStatus("error", "没有可用轨道，无法插入视频动作");
-          return false;
-        }
-        const r = appendPlacement(project, trackId, clipId);
-        if (!r.placementId) {
-          setStatus("error", "这条轨上没有能放下的空隙");
-          return false;
-        }
-        nextProject = r.project;
-        placement = placementsUsing(nextProject, clipId).find((p) => p.id === r.placementId) ?? null;
-      }
-      if (!placement) return false;
-
-      const start = placement.start;
-      // 块可能被裁过头（in > 0）：视频从 in 对应的时间开始，剩余长度也要扣掉 in
-      const videoRemaining =
-        videoFrames != null ? Math.max(1, videoFrames - placement.in) : null;
-      const end = oneShotEndFrame(
-        start,
-        placementEnd(placement, entry.clip),
-        videoRemaining,
-      );
-
-      applyProject(nextProject, "载入视频动作到编排");
-      setTimelineMode("arrange");
-      setSelectedPlacements([placement.id]);
-      seekTo(start);
-      playOnce(start, Math.max(start + 1, end));
-      setStatus("ready", `已插入编排，从第 ${start} 帧同步播放（播完自动停）`);
-      return true;
-    },
-    [project, applyProject, seekTo, playOnce, setStatus],
-  );
-
-  /**
-   * 当前选中视频对应动作 / 它在编排里的时间原点。
-   *
-   * ★ syncOffset 取 placement 的 `offsetOf`（= start - in），不是 start：
-   *   块被裁过头时，编排帧 start 对应的是 clip 的第 in 帧，
-   *   视频时间 =（编排帧 - offset）/ 30。拿 start 当原点会错位 in 帧。
-   */
-  const selectedVideoClipId = selectedVideoId
-    ? (findVideoClipEntry(selectedVideoId)?.id ?? null)
-    : null;
-  const videoSyncOffset = selectedVideoClipId
-    ? (() => {
-        const p = placementsUsing(project, selectedVideoClipId)[0];
-        return p ? offsetOf(p) : 0;
-      })()
-    : 0;
+  /** 视频捕捉动作由 AI 工具完成，结果直接导入动作库。 */
 
   duplicatePlacementRef.current = handlePlacementDuplicate;
 
@@ -2973,8 +2754,6 @@ function StudioShell() {
             setCameraVmdEnabled(next);
             engineHandleRef.current?.setCameraVmdEnabled(next);
           }}
-          videoWindowOpen={videoWindowOpen}
-          onToggleVideoWindow={() => setVideoWindowOpen((v) => !v)}
           onOpenSystemConfig={() => setSystemConfigOpen(true)}
         />
 
@@ -3192,22 +2971,6 @@ function StudioShell() {
         onClose={() => setSystemConfigOpen(false)}
       />
 
-      {/* 参考视频悬浮窗（能力2）：设置菜单里开关；一次只显示一个视频 */}
-      {videoWindowOpen && (
-        <VideoWindow
-          videos={videos}
-          selectedId={selectedVideoId}
-          onSelect={setSelectedVideoId}
-          onClose={() => setVideoWindowOpen(false)}
-          onUpload={handleUploadVideo}
-          onConvert={handleConvertVideo}
-          onDelete={handleDeleteVideo}
-          actionClipId={selectedVideoClipId}
-          onPlayWithAction={(clipId, videoFrames) => handleVideoActionPlay(clipId, videoFrames)}
-          syncOffset={videoSyncOffset}
-          busy={busy}
-        />
-      )}
 
       {/*
         ★ 启动动画覆盖层（不是提前 return —— EngineHost 挂在上面这棵树里，

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from ...db import SessionLocal
 from ...media import MediaError, face_capture
+from ...media.contact_sheet import create_contact_sheets
 from ...routers import media
 
 
@@ -113,3 +114,10 @@ def analyze(ref: str, images: bool, face: bool = False):
         raise MediaError('单人面部采样不足，请使用清晰的单人近景。原表情未修改')
     return {'channels': face_capture.CHANNELS,
             'samples': [[f / 1_000_000, *weights] for f, weights in sorted(samples.items())]}
+
+
+def analyze_for_capture(ref: str) -> dict:
+    """生成 Agent 用的媒体事实与最多三张十秒九宫格观察图。"""
+    with SessionLocal() as session:
+        _asset, path = _upload(session, ref)
+    return create_contact_sheets(path)
