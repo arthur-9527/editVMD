@@ -71,3 +71,6 @@ docs/
 
 # 本地测试/推理环境（脚本、compose、模型权重、mocap 产物，不入库）
 /test/
+
+# Local text2motion ONNX model weights (download/copy separately; too large for GitHub)
+backend/app/text2motion_runtime/data/model/onnx/bge-large-zh-v1.5/model_int8.onnx
