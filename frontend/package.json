@@ -87,7 +87,8 @@
       "maintainer": "dev@editvmd.local"
     },
     "win": {
-      "target": ["nsis"]
+      "target": ["nsis"],
+      "artifactName": "editVMD_Setup_${version}.${ext}"
     },
     "mac": {
       "target": ["dmg"]

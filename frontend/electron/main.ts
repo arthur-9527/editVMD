@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu } from "electron";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -9,6 +9,7 @@ const __dirname = dirname(__filename);
 const API_HOST = "127.0.0.1";
 const API_PORT = Number(process.env.EDITVMD_DESKTOP_PORT ?? 8200);
 let backend: ChildProcess | undefined;
+let mainWindow: BrowserWindow | undefined;
 
 function projectRoot(): string {
   return app.isPackaged ? process.resourcesPath : join(__dirname, "..", "..");
@@ -82,13 +83,28 @@ async function createWindow(): Promise<void> {
     height: 960,
     minWidth: 1024,
     minHeight: 700,
-    backgroundColor: "#111827",
+    frame: false,
+    backgroundColor: "#1b1b1d",
     webPreferences: {
-      preload: join(__dirname, "preload.js"),
+      preload: join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
     },
+  });
+  mainWindow = window;
+  window.webContents.on("preload-error", (_event, preloadPath, error) => {
+    console.error(`窗口 preload 加载失败（${preloadPath}）：`, error);
+  });
+  const syncMaximizedState = () => {
+    if (!window.isDestroyed()) {
+      window.webContents.send("window:maximized-changed", window.isMaximized());
+    }
+  };
+  window.on("maximize", syncMaximizedState);
+  window.on("unmaximize", syncMaximizedState);
+  window.on("closed", () => {
+    if (mainWindow === window) mainWindow = undefined;
   });
 
   const devUrl = process.env.ELECTRON_RENDERER_URL;
@@ -102,6 +118,23 @@ async function createWindow(): Promise<void> {
 }
 
 app.whenReady().then(async () => {
+  Menu.setApplicationMenu(null);
+  ipcMain.on("window:minimize", (event) => {
+    BrowserWindow.fromWebContents(event.sender)?.minimize();
+  });
+  ipcMain.on("window:toggle-maximize", (event) => {
+    const window = BrowserWindow.fromWebContents(event.sender);
+    if (!window) return;
+    if (window.isMaximized()) window.unmaximize();
+    else window.maximize();
+  });
+  ipcMain.on("window:close", (event) => {
+    BrowserWindow.fromWebContents(event.sender)?.close();
+  });
+  ipcMain.handle("window:is-maximized", (event) => {
+    return BrowserWindow.fromWebContents(event.sender)?.isMaximized() ?? false;
+  });
+
   startBackend();
   try {
     await createWindow();

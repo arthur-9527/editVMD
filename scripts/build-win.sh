@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# WSL -> Windows x64 免安装目录，不生成安装程序。
+set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/desktop-env.sh"
+desktop_env
+require bun pnpm python3 mountpoint sha256sum "$BIN/electron-builder"
+exec 8>"$STATE/build-win.lock"
+flock -n 8 || fail '已有 Windows 构建在运行'
+mountpoint -q /mnt/d || fail 'Windows D 盘没有挂载到 /mnt/d'
+out=/mnt/d/editvmd
+target="$out/win-unpacked"
+[[ ! -L $out && ! -L $target ]] || fail '输出目录不能是符号链接'
+mkdir -p "$out"
+[[ -w $out ]] || fail 'D 盘输出目录不可写'
+ps=(/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe)
+if [[ -x /init && -S ${WSL_INTEROP:-} ]]; then ps=(/init "${ps[@]}"); fi
+check_process() {
+  local result
+  result=$(EDITVMD_CLOSE="$1" WSLENV="${WSLENV:+$WSLENV:}EDITVMD_CLOSE" "${ps[@]}" -NoProfile -NonInteractive -Command '
+    $ErrorActionPreference="Stop"
+    $path="D:\editvmd\win-unpacked\editVMD.exe"
+    $me=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    function Targets {
+      foreach ($p in (Get-CimInstance Win32_Process | Where-Object { $_.Name -eq "editVMD.exe" })) {
+        if (!$p.ExecutablePath) { throw "Unresolved editVMD path" }
+        if ($p.ExecutablePath -ne $path) { continue }
+        if ((Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid).Sid -ne $me) { throw "Other user owns editVMD" }
+        $p
+      }
+    }
+    $apps=@(Targets)
+    if ($apps.Count -and $env:EDITVMD_CLOSE -eq "yes") {
+      foreach ($p in $apps) {
+        $proc=Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+        if ($proc -and $proc.Path -eq $path -and $proc.MainWindowHandle -ne 0) { [void]$proc.CloseMainWindow() }
+      }
+      for ($i=0; $i -lt 30 -and $apps.Count; $i++) { Start-Sleep -Milliseconds 500; $apps=@(Targets) }
+    }
+    if ($apps.Count) { throw "Target still running" }
+    Write-Output "TARGET_COUNT=0"
+  ') || fail 'Windows 进程查询或关闭失败，请保存工作并退出免安装版'
+  [[ ${result//$'\r'/} == TARGET_COUNT=0 ]] || fail '未确认目标进程已退出'
+  echo '[editVMD] Windows 目标进程数：0'
+}
+version=$(node -p 'require(process.argv[1]).version' "$FRONT/node_modules/electron/package.json")
+zip="electron-v$version-win32-x64.zip"
+digest=$(node -p 'require(process.argv[1])[process.argv[2]]' "$FRONT/node_modules/electron/checksums.json" "$zip")
+cache=${ELECTRON_CACHE:-${XDG_CACHE_HOME:-$USER_DIR/.cache}/electron}
+runtime=''
+for file in "$cache/$zip" "$cache"/*/"$zip"; do
+  [[ -f $file ]] || continue
+  if printf '%s  %s\n' "$digest" "$file" | sha256sum -c -; then runtime=$file; break; fi
+done
+[[ -n $runtime ]] || fail "缺少校验通过的 $zip，请设置 ELECTRON_CACHE 指向缓存目录"
+check_process yes
+export npm_config_offline=true COREPACK_ENABLE_NETWORK=0 CSC_IDENTITY_AUTO_DISCOVERY=false
+node -e 'require("node:child_process").execFileSync("bun",["run","build:desktop"],{cwd:process.argv[1],stdio:"inherit"})' "$FRONT"
+stage=$(mktemp -d "$out/.build-XXXXXXXX")
+echo "[editVMD] 临时目录：$stage"
+"$BIN/electron-builder" --projectDir "$FRONT" --win dir --x64 --publish never \
+  --config.directories.output="$stage" --config.electronDist="$runtime" \
+  --config.win.signAndEditExecutable=false --config.npmRebuild=false
+new="$stage/win-unpacked"
+python3 - "$new" "$FRONT" <<'PY'
+import json, struct, sys
+from pathlib import Path
+package, front = map(Path, sys.argv[1:])
+with (package / 'editVMD.exe').open('rb') as exe:
+    exe.seek(60)
+    exe.seek(int.from_bytes(exe.read(4), 'little'))
+    if exe.read(6) != b'PE\0\0\x64\x86':
+        sys.exit('Windows x64 PE 检查失败')
+with (package / 'resources/app.asar').open('rb') as f:
+    _, size, _, length = struct.unpack('<IIII', f.read(16))
+    root = json.loads(f.read(length))
+    for name in ('dist-electron/main.js', 'dist-electron/preload.cjs', 'dist/index.html'):
+        entry = root
+        for part in name.split('/'):
+            entry = entry['files'][part]
+        f.seek(8 + size + int(entry['offset']))
+        if f.read(entry['size']) != (front / name).read_bytes():
+            sys.exit('包内文件不一致：' + name)
+        print('MATCH', name)
+PY
+# 只切换打包目录，不动 D:\editvmd 下的其他文件。保留旧目录以便回退。
+check_process no
+if [[ -d $target/resources/python && ! -e $new/resources/python ]]; then
+  cp -a -- "$target/resources/python" "$new/resources/"
+fi
+if [[ -e $target ]]; then
+  mv -T -- "$target" "$stage/previous"
+  echo "[editVMD] 旧版备份：$stage/previous"
+fi
+if ! mv -T -- "$new" "$target"; then
+  if [[ -d $stage/previous && ! -e $target ]]; then mv -T -- "$stage/previous" "$target"; fi
+  fail '替换失败，请检查目录占用和备份'
+fi
+[[ -s $target/editVMD.exe && -s $target/resources/app.asar ]] || fail '最终产物不完整'
+echo '免安装版已更新：D:\editvmd\win-unpacked\editVMD.exe（必须保留整个 win-unpacked 目录）'
