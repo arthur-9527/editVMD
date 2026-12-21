@@ -361,8 +361,8 @@ function StudioShell() {
 
   type FloatingPanelKey = "props" | "camera" | "render" | "info";
   const [panelVisibility, setPanelVisibility] = useState<Record<FloatingPanelKey, boolean>>({
-    props: true,
-    camera: true,
+    props: false,
+    camera: false,
     render: false,
     info: false,
   });
