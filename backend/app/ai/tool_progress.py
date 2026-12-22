@@ -5,6 +5,8 @@ from typing import Any
 
 TOOL_LABELS = {
     'prepare_video': '正在标准化视频…',
+    'scan_video_people': '正在识别视频中的人物…',
+    'mask_video_person': '正在遮罩其他人物…',
     'segment_video': '正在切分视频…',
     'regenerate_video_for_capture': '正在提交重生任务…',
     'get_capture_job': '正在查询视频任务…',

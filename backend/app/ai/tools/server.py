@@ -472,6 +472,14 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
          'segment_durations': list, 'status': str},
     ),
     (
+        'scan_video_people', '分析标准化视频中的人物，返回 track_id、出现范围、检测质量和带编号预览路径。只做检测，不修改视频；必须先用 view_image 查看 preview_path。',
+        {'reference': str},
+    ),
+    (
+        'mask_video_person', '本地免费遮罩视频：保留指定 track_id，模糊、压暗或覆盖其他人物，返回可继续切片的 reference 和质量指标。必须先 scan_video_people，不会补全遮挡肢体。',
+        {'reference': str, 'track_id': int, 'bg_style': str},
+    ),
+    (
         'prepare_video', '将授权上传视频标准化至720p/30fps，返回可供观察和切片的临时 reference。', {'reference': str},
     ),
     (
@@ -659,7 +667,7 @@ _ADVANCED_WRITE_TOOLS = {
 }
 _ENABLED = _IMAGE_TOOLS | _POSE_REFINE_TOOLS | _ADVANCED_POSE_TOOLS | {
     'make_contact_sheet', 'extract_video_frames', 'view_image',
-    'update_video_context', 'prepare_video', 'segment_video', 'regenerate_video_for_capture', 'get_capture_job',
+    'update_video_context', 'prepare_video', 'scan_video_people', 'mask_video_person', 'segment_video', 'regenerate_video_for_capture', 'get_capture_job',
     'inspect_video', 'analyze_video_for_capture', 'capture_video_motion', 'capture_video_segments', 'transfer_video_face', 'generate_action_from_video',
     'get_model_info', 'list_bones', 'list_morphs', 'get_pose_at_frame', 'get_mmd_knowledge',
     'vision_status', 'vision_probe', 'vision_answer', 'schedule_motion', 'wrist_events',

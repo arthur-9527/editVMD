@@ -19,7 +19,8 @@ from . import uploaded_video
 
 log = logging.getLogger(__name__)
 _running: dict[Path, asyncio.Task] = {}
-TOOLS = {'prepare_video', 'segment_video', 'regenerate_video_for_capture', 'capture_video_segments', 'get_capture_job'}
+TOOLS = {'prepare_video', 'segment_video', 'regenerate_video_for_capture', 'capture_video_segments', 'get_capture_job',
+         'scan_video_people', 'mask_video_person'}
 
 
 def _save(path, data):
@@ -130,11 +131,43 @@ class Workspace:
         _save(cached, {'source': ref, **facts})
         return self.register(ref, path, facts, 'prepared')
 
-    def split(self, args):
+    def scan_people(self, ref):
+        from ...media import person_mask
+        video = self.video(ref)
+        return person_mask.scan(video, lambda image: self.images.save(ref, image))
+
+    def mask_person(self, args):
+        from ...media import person_mask
         ref = args['reference']
         video = self.read(ref, 'video')
         if video['role'] != 'prepared':
-            raise MediaError('请传 prepare_video 返回的引用')
+            raise MediaError('请传 prepare_video 返回的引用；不要重复遮罩')
+        track_id = args.get('track_id')
+        if type(track_id) is not int or track_id < 1:
+            raise MediaError('track_id 必须是 scan_video_people 返回的正整数')
+        bg_style = args.get('bg_style', 'blur')
+        key = hashlib.sha256(f'{ref}:{track_id}:{bg_style}'.encode()).hexdigest()[:32]
+        folder = self.fixed_root / 'masked' / key
+        output = folder / 'masked.mp4'
+        if output.is_file():
+            facts = media.verify(output, video['frames'], (video['width'], video['height']))
+            result = dict(facts, masked_file=str(output), track_id=track_id, background=bg_style,
+                          cached=True)
+        else:
+            result = person_mask.mask(video, output, track_id, bg_style,
+                                      lambda image: self.images.save(ref, image))
+        facts = {k: result[k] for k in ('width', 'height', 'fps', 'frames', 'seconds')}
+        return self.register(video['source'], output, facts, 'masked') | {
+            k: result[k] for k in ('track_id', 'background', 'target_coverage_ratio',
+                                   'removed_area_ratio_estimate', 'quality_hint', 'preview_path')
+            if k in result
+        }
+
+    def split(self, args):
+        ref = args['reference']
+        video = self.read(ref, 'video')
+        if video['role'] not in ('prepared', 'masked'):
+            raise MediaError('请传 prepare_video 或 mask_video_person 返回的引用')
         start = args.get('start_frame', 0)
         end = args.get('end_frame', video['frames'])
         paths = media.split_video(self.video(ref), self.fixed_root / 'segments', start, end)
@@ -142,10 +175,11 @@ class Workspace:
         for i, (path, duration) in enumerate(paths, 1):
             frames = round(duration * 30)
             facts = dict(width=video['width'], height=video['height'], fps=30, seconds=duration, frames=frames)
-            item = self.register(video['source'], path, facts, 'original')
+            role = 'masked' if video['role'] == 'masked' else 'original'
+            item = self.register(video['source'], path, facts, role)
             parts.append(dict(segment=i, start_frame=start, end_frame=start + frames, **item))
             start += frames
-        return self.publish(video['source'], ref, parts, 'original')
+        return self.publish(video['source'], ref, parts, video['role'])
 
     def publish(self, source, prepared, parts, role):
         ref = uuid4().hex
@@ -209,14 +243,23 @@ class Workspace:
                 self.launch(path, job, manifest, importer)
             return self.public(job)
 
+        if tool == 'scan_video_people':
+            ref = args.get('reference', '')
+            video = self.read(ref, 'video')
+            if video['role'] not in ('prepared', 'masked'):
+                raise MediaError('请传 prepare_video 或 mask_video_person 返回的视频引用')
+            return await asyncio.to_thread(self.scan_people, ref)
+        if tool == 'mask_video_person':
+            return await asyncio.to_thread(self.mask_person, args)
+
         manifest = self.read(args['segment_set_id'], 'set')
         self.validate(manifest)
         total = len(manifest['segments'])
         regen = tool == 'regenerate_video_for_capture'
         plan = {}
         if regen:
-            if manifest['role'] != 'original' or not args['instruction'].strip():
-                raise MediaError('需提供原片清单和全局约束')
+            if manifest['role'] not in ('original', 'masked') or not args['instruction'].strip():
+                raise MediaError('需提供原片或遮罩片清单和全局约束')
             for part in manifest['segments']:
                 _spec(part)
             plan = dict(target=args.get('target', ''), instruction=args['instruction'],

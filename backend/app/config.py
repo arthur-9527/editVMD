@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+import sys
 from pathlib import Path
 
 from pydantic import AliasChoices, Field, field_validator
@@ -21,6 +22,20 @@ _log = logging.getLogger("editvmd.config")
 
 # backend/app/config.py -> backend/app -> backend -> <repo>
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _bundled_person_seg_model() -> Path:
+    """人物分割模型默认路径。
+
+    ★ PyInstaller 打包（backend/desktop.spec）时模型落在 <_MEIPASS>/models/ 下，
+      仓库内路径解析不到，需优先检查；开发 / Docker 环境用仓库内 backend/models/。
+    """
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = Path(meipass) / "models" / "yolov8n-seg.onnx"
+        if bundled.is_file():
+            return bundled
+    return _REPO_ROOT / "backend" / "models" / "yolov8n-seg.onnx"
 
 
 class Settings(BaseSettings):
@@ -47,6 +62,13 @@ class Settings(BaseSettings):
     # 能力1（文本→动作）的固定首帧 pose.png，随仓库分发（AI 生成，可商用）。
     # 也可用 EDITVMD_POSE_PATH 覆盖（Docker / 自定义资产场景）。
     pose_path: Path = _REPO_ROOT / "backend" / "app" / "media" / "pose.png"
+
+    # ------------------------------------------------------------ 人物分割模型
+    # 多人扫描 / 遮罩管线（media/person_mask.py）用的 YOLOv8n-seg ONNX，
+    # 随仓库分发于 backend/models/yolov8n-seg.onnx（COCO person = 类别 0）。
+    # 用 EDITVMD_PERSON_SEG_MODEL 覆盖路径；模型缺失或 onnxruntime 不可用时
+    # person_mask 自动透明降级为 OpenCV HOG（只有框、无像素 mask）。
+    person_seg_model: Path = Field(default_factory=_bundled_person_seg_model)
 
     # ------------------------------------------------------------ 限制
     # 撤销栈最多保留多少步（需求：30 步，含导入 PMX / 导入 VMD）
