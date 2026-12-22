@@ -167,7 +167,7 @@ class Workspace:
             result = dict(facts, masked_file=str(output), track_id=track_id, background=bg_style,
                           cached=True)
         else:
-            result = person_mask.mask(video, output, track_id, bg_style,
+            result = person_mask.mask(self.video(ref), output, track_id, bg_style,
                                       lambda image: self.images.save(ref, image))
         facts = {k: result[k] for k in ('width', 'height', 'fps', 'frames', 'seconds')}
         return self.register(video['source'], output, facts, 'masked') | {

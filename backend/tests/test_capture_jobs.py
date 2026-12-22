@@ -113,8 +113,9 @@ class VideoJobs(unittest.IsolatedAsyncioTestCase):
             prepared = await call('prepare_video', reference=self.ref)
         with patch('app.media.person_mask.scan', return_value=scan_result):
             await call('scan_video_people', reference=prepared['reference'])
-        with patch('app.media.person_mask.mask', return_value=mask_result):
+        with patch('app.media.person_mask.mask', return_value=mask_result) as mask:
             masked = await call('mask_video_person', reference=prepared['reference'], track_id=2)
+        self.assertEqual(mask.call_args.args[0], self.ws.video(prepared['reference']))
         parts = await call('segment_video', reference=prepared['reference'], start_frame=0, end_frame=29)
         # 成功操作自动记笔记：含选定 track 与遮罩片引用；不含画面路径等敏感内容。
         self.assertTrue(any('prepare_video' in n and prepared['reference'] in n for n in notes()))
