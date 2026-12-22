@@ -34,7 +34,7 @@ from .db import engine
 log = logging.getLogger("editvmd.db.migrations")
 
 # 目标版本：改迁移时同步 +1
-CURRENT_SCHEMA_VERSION = 5
+CURRENT_SCHEMA_VERSION = 6
 
 # (版本号, 说明, SQL 列表)
 #   * 同一版本的 SQL 在一个事务里执行，失败整版回滚，不留半成品
@@ -82,6 +82,23 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             "ON history_steps (kind, seq)",
         ],
     ),
+    (
+        6,
+        "video_assets 补 warning：转换成功时记录非致命提示（如表情合并降级）",
+        # ★ 这里只放 PostgreSQL 语句；SQLite 的 ADD COLUMN 不支持
+        #   IF NOT EXISTS，桌面端走 _sqlite_add_missing_columns 用
+        #   PRAGMA table_info 幂等补同一列（见 migrate 里的 sqlite 分支）。
+        [
+            "ALTER TABLE video_assets ADD COLUMN IF NOT EXISTS warning TEXT",
+        ],
+    ),
+]
+
+# SQLite 专用增量补列：(表, 列, DDL)。
+#   create_all 只建缺失的表、永不 ALTER 已有表，老库的新列必须显式补；
+#   新增需要补列的迁移时，这里与 MIGRATIONS 同步追加一条。
+_SQLITE_ADD_COLUMNS: list[tuple[str, str, str]] = [
+    ("video_assets", "warning", "ALTER TABLE video_assets ADD COLUMN warning TEXT"),
 ]
 
 # Postgres 里「已存在」类错误的 SQLSTATE：
@@ -154,6 +171,31 @@ def _ensure_version_table() -> None:
         )
 
 
+def _sqlite_column_state(table: str, column: str) -> bool | None:
+    """表里是否已有该列；表不存在（空库）时返回 None。"""
+    with engine.connect() as conn:
+        rows = conn.execute(text(f"PRAGMA table_info({table})")).all()
+    if not rows:
+        return None
+    # PRAGMA table_info 的第 2 列（下标 1）是列名
+    return any(row[1] == column for row in rows)
+
+
+def _sqlite_add_missing_columns() -> None:
+    """给 SQLite 老库幂等补列（create_all 不会 ALTER 已有表）。
+
+    表不存在时跳过 —— 空库随后由 create_all 按最新模型建表，天然带新列；
+    补列失败则直接抛出（不更新版本号），避免带着缺列的结构继续跑。
+    """
+    for table, column, ddl in _SQLITE_ADD_COLUMNS:
+        state = _sqlite_column_state(table, column)
+        if state is not False:
+            continue
+        with engine.begin() as conn:
+            conn.execute(text(ddl))
+        log.info("[db] SQLite 补列 %s.%s", table, column)
+
+
 def migrate() -> int:
     """把数据库推进到 CURRENT_SCHEMA_VERSION，返回最终版本号。
 
@@ -164,10 +206,13 @@ def migrate() -> int:
 
     # Desktop 使用 SQLite。业务表由 SQLAlchemy create_all 创建，PostgreSQL
     # 专用的历史增量 DDL（to_regclass、USING、ADD COLUMN IF NOT EXISTS）
-    # 不适用于 SQLite；新数据库直接标记为当前版本即可。
+    # 不适用于 SQLite。但 create_all **永不 ALTER 已有表**，老库缺的新列
+    # （如 v6 的 video_assets.warning）必须先 PRAGMA table_info 幂等补上
+    # 再打版本号；表不存在（空库）时跳过，create_all 会按最新模型建表。
     if engine.dialect.name == "sqlite":
+        _sqlite_add_missing_columns()
         if current < CURRENT_SCHEMA_VERSION:
-            _record(CURRENT_SCHEMA_VERSION, "SQLite desktop schema（由 create_all 创建）")
+            _record(CURRENT_SCHEMA_VERSION, "SQLite desktop schema（create_all + PRAGMA 补列）")
         return CURRENT_SCHEMA_VERSION
 
     # ---- baseline：老库已有业务表，却没有任何版本记录 ----

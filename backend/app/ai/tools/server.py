@@ -500,6 +500,26 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         {'segment_set_id': str, 'name': str},
     ),
     (
+        'detect_video_cuts', '对已标准化或遮罩视频做本地候选切镜检测。结果是客观辅助证据，仍需用 contact sheet/view_image 复核；不要把帧差误判为确定切镜。',
+        {'reference': str, 'start_frame': int, 'end_frame': int, 'threshold': float, 'max_samples': int},
+    ),
+    (
+        'measure_video_quality', '对已标准化或遮罩视频测量清晰度、亮度、对比度和帧间变化，返回客观指标及风险提示；不能替代人物/关节视觉评估。',
+        {'reference': str, 'start_frame': int, 'end_frame': int, 'max_samples': int},
+    ),
+    (
+        'suggest_capture_segments', '根据标准化视频和用户区间规划满足 30fps、4-10 秒规则的动捕/H3 分段；只规划不切片、不付费。',
+        {'reference': str, 'start_frame': int, 'end_frame': int},
+    ),
+    (
+        'list_video_assets', '列出本会话当前视频已生成的 prepared、masked、segment_set 等服务端资产，供复用，不能把它当作画面观察。',
+        {'reference': str},
+    ),
+    (
+        'inspect_capture_quality', '汇总已完成视频任务状态、片段和后续 VMD 质检建议；不会虚构骨骼质量，须继续使用专用动作分析工具检查。',
+        {'job_id': str},
+    ),
+    (
         "transfer_video_face", "按本轮 @ 视频重建检查过的动作表情，保留骨骼并另存。",
         {"reference": str, "target": dict},
     ),
@@ -670,6 +690,7 @@ _ENABLED = _IMAGE_TOOLS | _POSE_REFINE_TOOLS | _ADVANCED_POSE_TOOLS | {
     'make_contact_sheet', 'extract_video_frames', 'view_image',
     'update_video_context', 'prepare_video', 'scan_video_people', 'mask_video_person', 'segment_video', 'regenerate_video_for_capture', 'get_capture_job',
     'inspect_video', 'analyze_video_for_capture', 'capture_video_motion', 'capture_video_segments', 'transfer_video_face', 'generate_action_from_video',
+    'detect_video_cuts', 'measure_video_quality', 'suggest_capture_segments', 'list_video_assets', 'inspect_capture_quality',
     'get_model_info', 'list_bones', 'list_morphs', 'get_pose_at_frame', 'get_mmd_knowledge',
     'vision_status', 'vision_probe', 'vision_answer', 'schedule_motion', 'wrist_events',
     'spatial_proposal', 'motion_report', 'inspect_motion', 'motion_page', 'refine_hands', 'preview_motion',
@@ -1474,6 +1495,9 @@ _REQUIRED = {
     'update_video_context': [],  # 仅回填已确认的字段，未知不等于 false。
     'prepare_video': ['reference'], 'segment_video': ['reference'], 'get_capture_job': ['job_id'],
     'regenerate_video_for_capture': ['segment_set_id', 'instruction'],
+    'detect_video_cuts': ['reference'], 'measure_video_quality': ['reference'],
+    'suggest_capture_segments': ['reference'], 'list_video_assets': [],
+    'inspect_capture_quality': ['job_id'],
     'make_contact_sheet': ['reference'], 'extract_video_frames': ['reference'], 'view_image': ['reference', 'path'],
     'generate_motion': ['keyposes'], 'generate_walk_cycle': [], 'generate_idle_breath': [],
     'inspect_motion': ['target'], 'refine_hands': ['target', 'operations'], 'preview_motion': ['target', 'operations'],

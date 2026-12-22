@@ -3,13 +3,13 @@ import base64
 import json
 import struct
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from app import gen_client
 from app.config import settings
 from app.ai.motion_scope import MotionScope, public_reply
-from app.ai.tools import expression_model, server
+from app.ai.tools import expression_model, motion_model, server
 from app.media.face_capture import append_expressions
 from app.media.pipeline import _finish_capture
 from app.vmd_meta import parse_vmd_meta
@@ -31,38 +31,32 @@ class ActionRouting(unittest.IsolatedAsyncioTestCase):
             'saved': True, 'name': '招手', 'target': {'kind': 'clip', 'id': 'new', 'version': 'v'},
         }}
         self.forward = server.make_forward(self.bridge)
-        self.enterContext(patch.object(settings, 'media_enabled', True))
-        self.enterContext(patch.object(settings, 'gen_enabled', True))
-        self.enterContext(patch.object(gen_client, '_base', return_value='http://test'))
-        self.post = self.enterContext(patch.object(gen_client.requests, 'post'))
-        self.response = self.post.return_value
-        self.response.status_code = 200
-        self.response.content = b'{}'
-        self.capture = self.enterContext(patch.object(server, '_video_action_bytes', return_value={
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.object(settings, 'media_enabled', True))
+        self.generate = self.stack.enter_context(patch.object(motion_model, 'generate', autospec=True))
+        self.capture = self.stack.enter_context(patch.object(server, '_video_action_bytes', return_value={
             'name': '招手', 'vmd_bytes': action(), 'frames': 30, 'bone_count': 1, 'morph_count': 0,
         }))
 
     async def test_short_command_goes_only_to_motion_model(self):
-        self.response.json.return_value = {'ok': True, 'operation': 'command', 'frames': 30}
-        with patch.object(gen_client, '_fetch_output', return_value=action()):
-            result = await self.forward('generate_action', {'text': '左手慢慢挥手两下', 'duration': 4})
+        self.generate.return_value = {'ok': True, 'name': '招手', 'vmd_bytes': action(),
+                                      'frames': 30, 'bone_count': 1, 'morph_count': 0}
+        result = await self.forward('generate_action', {'text': '左手慢慢挥手两下', 'duration': 4})
         self.assertFalse(result.get('is_error'), result)
-        self.post.assert_called_once_with('http://test/api/generate_vmd', json={
-            'text': '左手慢慢挥手两下', 'duration': 4, 'compose': 'auto',
-            'expression': False, 'include_frames': False,
-        }, timeout=gen_client._timeout())
+        self.generate.assert_called_once_with('左手慢慢挥手两下', name=None, duration=4.0)
+        self.assertEqual(json.loads(result['content'][0]['text'])['来源'], '本地模型')
         self.capture.assert_not_awaited()
         self.bridge.call.assert_awaited_once()
 
     async def test_empty_motion_requests_new_text_without_importing(self):
         empty_vmd = action()[:50] + bytes(24)
-        for response in (None, {}, {'ok': False, 'actions': []}, {'ok': False, 'operation': 'command'},
-                         {'ok': False, 'operation': 'unsupported'}, {'ok': True, 'files': {}},
-                         {'ok': True, 'job_id': 'test', 'files': {'motion_vmd': 'empty.vmd'}}):
-            with self.subTest(response=response), patch.object(gen_client.requests, 'get') as download:
-                self.response.content = b'' if response is None else json.dumps(response).encode()
-                self.response.json.return_value = response
-                download.return_value.content = empty_vmd
+        for response in (None, {}, {'ok': False, 'operation': 'no_output', 'actions': []},
+                         {'ok': False, 'operation': 'command'}, {'ok': False, 'operation': 'unsupported'},
+                         {'ok': True, 'vmd_bytes': b'', 'bone_count': 1},
+                         {'ok': True, 'vmd_bytes': empty_vmd, 'bone_count': 0}):
+            with self.subTest(response=response):
+                self.generate.return_value = response
                 result = await self.forward('generate_action', {'text': '招手', 'duration': 5})
                 step = json.loads(result['content'][0]['text'])
                 self.assertEqual(step['status'], 'needs_video')
@@ -76,12 +70,12 @@ class ActionRouting(unittest.IsolatedAsyncioTestCase):
         args = {'text': '向前走两步，双脚站稳后转身，抬起右手挥手'}
         result = await self.forward('generate_action_from_text', args)
         self.assertFalse(result.get('is_error'), result)
-        self.post.assert_not_called()
+        self.generate.assert_not_called()
         self.capture.assert_awaited_once_with(args, self.bridge)
         self.bridge.call.assert_awaited_once()
 
     async def test_combined_handoff_preserves_expression_and_imports_once(self):
-        self.response.json.return_value = {'ok': False, 'operation': 'command'}
+        self.generate.return_value = {'ok': False, 'operation': 'command'}
         options = {'expression': '微笑', 'blink': False, 'seed': 0, 'duration': 4, 'name': '招手'}
         with patch.object(expression_model, 'available', return_value=True), \
              patch.object(expression_model, 'render_records', return_value={'ok': True, 'records': [('笑い', 12, .5)]}) as render:
@@ -96,7 +90,7 @@ class ActionRouting(unittest.IsolatedAsyncioTestCase):
             description = '双脚留在原位，抬起右手到肩膀高度，手掌向前轻轻左右摆动'
             result = await self.forward(step['next_tool'], {**step['args'], 'text': description})
         self.assertFalse(result.get('is_error'), result)
-        self.post.assert_called_once()
+        self.generate.assert_called_once_with('右手轻轻挥手', name='招手', duration=4.0)
         self.capture.assert_awaited_once_with({'text': description, 'name': '招手', 'duration': 4}, self.bridge)
         render.assert_called_once_with('微笑', 30, blink=False, seed=0)
         self.bridge.call.assert_awaited_once()
@@ -108,7 +102,7 @@ class ActionRouting(unittest.IsolatedAsyncioTestCase):
                                          ('停下', 'release', True), ('招手', 'unsupported', False),
                                          ('点头', 'invalid_parameter', True)]:
             with self.subTest(text=text), patch.object(settings, 'media_enabled', enabled):
-                self.response.json.return_value = {'ok': False, 'operation': operation, 'actions': []}
+                self.generate.return_value = {'ok': False, 'operation': operation, 'actions': []}
                 result = await self.forward('generate_action', {'text': text})
                 self.assertTrue(result.get('is_error'), result)
                 self.assertNotIn('needs_video', str(result))

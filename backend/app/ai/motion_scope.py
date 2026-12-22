@@ -85,8 +85,11 @@ class MotionScope:
         if len(self.videos) == 1:
             block = content.partition('## options\n```json\n')[2].partition('\n```')[0]
             if block:
-                self._video_choices = {choice: self.videos.copy() for choice in json.loads(block)['choices']
-                                       if not re.search(r'取消|停止|放弃|不再|cancel', choice, re.I)}
+                self._video_choices = {
+                    choice: ({} if re.search(r'取消|停止|放弃|不再|cancel', choice, re.I)
+                             else self.videos.copy())
+                    for choice in json.loads(block)['choices']
+                }
 
     def begin(self, context: str, prompt: str) -> str:
         pending = getattr(self, '_video_choices', {})

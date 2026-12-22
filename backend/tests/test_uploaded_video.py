@@ -39,7 +39,8 @@ class VideoTools(unittest.IsolatedAsyncioTestCase):
             result = await self.forward('inspect_video', args)
             self.assertIn('seconds', result['content'][0]['text'])
             analyze.assert_called_once_with(REF, False)
-            self.scope.begin('', REF)
+            self.scope.bind_video_choices('## options\n```json\n{"choices":["继续","取消"]}\n```')
+            self.scope.begin('', '取消')
             for tool in ('inspect_video', 'capture_video_motion', 'transfer_video_face'):
                 self.assertTrue((await self.forward(tool, args))['is_error'])
             analyze.assert_called_once()
@@ -128,7 +129,8 @@ class VideoTools(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.calls), 1)
             self.assertEqual(self.calls[0]['args']['video_asset_id'], edited.id)
             self.assertEqual(self.calls[0]['args']['parent_video_id'], REF)
-            self.scope.begin('', '继续')
+            self.scope.bind_video_choices('## options\n```json\n{"choices":["继续","取消"]}\n```')
+            self.scope.begin('', '取消')
             self.assertTrue((await self.forward('generate_action_from_video', args))['is_error'])
             generate.assert_called_once()
 

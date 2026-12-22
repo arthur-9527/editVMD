@@ -181,6 +181,9 @@ class VideoAsset(Base):
     frame_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # ★ 转换成功的**非致命**提示（如表情合并降级原因），pipeline 产出、
+    #   随 VideoAssetOut 回传前端；失败 / 重转 / 丢弃 / 自愈重置时清空。
+    warning: Mapped[str | None] = mapped_column(Text, nullable=True)
     # 能力1 的原始文本（参考视频为空）
     source_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     # ★ 归属会话：AI 会话生成的视频记它；参考视频窗口上传的为空。

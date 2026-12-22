@@ -47,7 +47,7 @@ from .prompt import build_i2v_prompt, build_refine_prompt
 log = logging.getLogger("editvmd.media.pipeline")
 
 
-class VmdResult(TypedDict):
+class VmdResult(TypedDict, total=False):
     """生成产物的**字节**（而不是一份落盘的 VmdAsset）。"""
 
     vmd_bytes: bytes
@@ -55,6 +55,7 @@ class VmdResult(TypedDict):
     frame_count: int
     bone_count: int
     morph_count: int
+    warning: str
 
 
 def _session_alive(session_id: str | None) -> bool:
@@ -104,7 +105,8 @@ def _result(name: str, data: bytes) -> VmdResult:
     }
 
 
-def _video_to_vmd_bytes(session: Session, video_path: Path, *, session_id: str | None = None) -> bytes:
+def _video_to_vmd_bytes(session: Session, video_path: Path, *, session_id: str | None = None,
+                        warnings: list[str] | None = None) -> bytes:
     """动捕 → VMD 字节，按 `settings.mocap_mode` 分叉。
 
     offline（本地 motioncap / FlowHMR，需 GPU）
@@ -125,7 +127,7 @@ def _video_to_vmd_bytes(session: Session, video_path: Path, *, session_id: str |
     if settings.mocap_is_offline:
         log.info("[pipeline] 动捕模式 offline（motioncap）：%s", video_path.name)
         data = flowhmr_client.video_to_vmd(video_path, pmx=pmx)
-        return _finish_capture(data, video_path, pmx, session_id)
+        return _finish_capture(data, video_path, pmx, session_id, warnings)
 
     # ---- online：AnimChar → glb → glb2vmd ----
     if session_id:
@@ -152,15 +154,18 @@ def _video_to_vmd_bytes(session: Session, video_path: Path, *, session_id: str |
             p.unlink(missing_ok=True)
         except OSError:
             pass
-    return _finish_capture(data, video_path, pmx, session_id)
+    return _finish_capture(data, video_path, pmx, session_id, warnings)
 
 
-def _finish_capture(data: bytes, video: Path, pmx: Path, session_id: str | None) -> bytes:
+def _finish_capture(data: bytes, video: Path, pmx: Path, session_id: str | None,
+                    warnings: list[str] | None = None) -> bytes:
     # AI 生成的视频由 generate_vmd 按文字要求合并表情。这里只处理用户上传的视频。
     if session_id is not None:
         return data
     from .face_capture import add_video_expressions
-    return add_video_expressions(data, video, pmx)
+    if warnings is None:
+        return add_video_expressions(data, video, pmx)
+    return add_video_expressions(data, video, pmx, warnings=warnings)
 
 
 def video_file_to_vmd(
@@ -177,9 +182,12 @@ def video_file_to_vmd(
     ★ 产物旁挂到 `media/capture/actions/<video_id>.vmd`（不进 storage/vmd）。
       调用方（routers/media._run_convert）据此回填 VideoAsset 状态并 commit。
     """
-    data = _video_to_vmd_bytes(session, video_path)
+    warnings: list[str] = []
+    data = _video_to_vmd_bytes(session, video_path, warnings=warnings)
     write_capture_action(video_id, data)
     result = _result(name, data)
+    if warnings:
+        result['warning'] = '；'.join(dict.fromkeys(warnings))
     log.info("[pipeline] 视频→VMD（旁挂）video=%s frames=%s", video_id, result["frame_count"])
     return result
 

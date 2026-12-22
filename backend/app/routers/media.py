@@ -239,6 +239,7 @@ def list_videos(session: Session = Depends(get_session)) -> list[VideoAssetOut]:
             row.status = "queued"
             row.frame_count = None
             row.error = None
+            row.warning = None
             changed = True
     if changed:
         session.commit()
@@ -382,6 +383,7 @@ def _run_convert(video_id: str) -> None:
         if path is None:
             asset.status = "failed"
             asset.error = "视频文件已丢失"
+            asset.warning = None
             session.commit()
             return
         try:
@@ -390,12 +392,14 @@ def _run_convert(video_id: str) -> None:
         except MediaError as exc:
             asset.status = "failed"
             asset.error = str(exc)
+            asset.warning = None
             session.commit()
             log.warning("[media] 转换失败 %s: %s", video_id, exc)
             return
         except Exception as exc:  # noqa: BLE001
             asset.status = "failed"
             asset.error = f"转换异常：{exc}"
+            asset.warning = None
             session.commit()
             log.exception("[media] 转换异常 %s", video_id)
             return
@@ -405,6 +409,8 @@ def _run_convert(video_id: str) -> None:
 
         asset.status = "ready"
         asset.error = None
+        # ★ 转换成功的非致命提示（表情合并降级等）随产物落库，供前端展示
+        asset.warning = result.get("warning")
         asset.frame_count = result["frame_count"]
         # ★ vmd_asset_id 保持 null（生成物不落 storage/vmd，只旁挂字节）
         session.commit()
@@ -424,6 +430,7 @@ def convert_video(video_id: str, session: Session = Depends(get_session)) -> dic
 
     asset.status = "converting"
     asset.error = None
+    asset.warning = None
     session.commit()
 
     # 后台线程异步跑（动捕 1~3 分钟 + 转换十几秒），接口立即返回。
@@ -455,6 +462,7 @@ def discard_generated_action(video_id: str, session: Session = Depends(get_sessi
 
     asset.status = "queued"
     asset.error = None
+    asset.warning = None
     asset.frame_count = None
     asset.vmd_asset_id = None
     session.commit()

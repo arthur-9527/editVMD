@@ -266,6 +266,8 @@ class VideoAssetOut(BaseModel):
     frame_count: int | None = None
     status: VideoStatus
     error: str | None = None
+    # ★ 转换成功的非致命提示（如表情合并降级原因）；无则 None
+    warning: str | None = None
     source_text: str | None = None
     # ★ AI 会话归属：AI 生成的视频记它；参考视频窗口上传的为空。
     session_id: str | None = None

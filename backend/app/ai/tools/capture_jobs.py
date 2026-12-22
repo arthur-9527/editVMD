@@ -20,7 +20,8 @@ from . import uploaded_video
 log = logging.getLogger(__name__)
 _running: dict[Path, asyncio.Task] = {}
 TOOLS = {'prepare_video', 'segment_video', 'regenerate_video_for_capture', 'capture_video_segments', 'get_capture_job',
-         'scan_video_people', 'mask_video_person'}
+         'scan_video_people', 'mask_video_person', 'detect_video_cuts', 'measure_video_quality',
+         'suggest_capture_segments', 'list_video_assets', 'inspect_capture_quality'}
 
 
 def _save(path, data):
@@ -44,11 +45,12 @@ def cleanup(root):
         except OSError:
             log.warning('清理过期视频工作区失败', exc_info=True)
 
-
-def _capture(path):
+def _capture(path, warnings=None):
     from ...media import pipeline
     with SessionLocal() as db:
-        return pipeline._video_to_vmd_bytes(db, path)
+        if warnings is None:
+            return pipeline._video_to_vmd_bytes(db, path)
+        return pipeline._video_to_vmd_bytes(db, path, warnings=warnings)
 
 
 def _spec(part):
@@ -128,7 +130,18 @@ class Workspace:
             except (OSError, ValueError, KeyError, TypeError, MediaError):
                 pass
         path, facts = media.normalize_video(path, self.fixed_root / 'normalized')
-        _save(cached, {'source': ref, **facts})
+        # meta.json 同时承载视频事实和会话评分/备注；标准化重跑时只替换媒体事实，
+        # 保留已确认的 assessment_history、operation_notes 等上下文。
+        preserved = {}
+        if cached.is_file():
+            try:
+                old = json.loads(cached.read_text(encoding='utf8'))
+                if isinstance(old, dict) and old.get('source') == ref:
+                    preserved = {key: value for key, value in old.items()
+                                 if key not in {'source', 'width', 'height', 'fps', 'frames', 'seconds'}}
+            except (OSError, ValueError, TypeError, AttributeError):
+                preserved = {}
+        _save(cached, {'source': ref, **facts, **preserved})
         return self.register(ref, path, facts, 'prepared')
 
     def scan_people(self, ref):
@@ -171,15 +184,17 @@ class Workspace:
         start = args.get('start_frame', 0)
         end = args.get('end_frame', video['frames'])
         paths = media.split_video(self.video(ref), self.fixed_root / 'segments', start, end)
+        # 片段角色与清单角色必须一致：prepare_video 的切片是 original，遮罩片的切片是 masked；
+        # validate() 与重生入口都按 manifest['role'] 校验，不能写成来源视频的 'prepared'。
+        role = 'masked' if video['role'] == 'masked' else 'original'
         parts = []
         for i, (path, duration) in enumerate(paths, 1):
             frames = round(duration * 30)
             facts = dict(width=video['width'], height=video['height'], fps=30, seconds=duration, frames=frames)
-            role = 'masked' if video['role'] == 'masked' else 'original'
             item = self.register(video['source'], path, facts, role)
             parts.append(dict(segment=i, start_frame=start, end_frame=start + frames, **item))
             start += frames
-        return self.publish(video['source'], ref, parts, video['role'])
+        return self.publish(video['source'], ref, parts, role)
 
     def publish(self, source, prepared, parts, role):
         ref = uuid4().hex
@@ -272,6 +287,125 @@ class Workspace:
             self.note(f"mask_video_person：保留 track {data['track_id']}（{data['background']}）"
                       f"reference={data['reference']}{suffix}")
             return data
+        if tool in {'detect_video_cuts', 'measure_video_quality'}:
+            ref = args.get('reference', '')
+            video = self.read(ref, 'video')
+            if video['role'] not in ('prepared', 'masked'):
+                raise MediaError('请传 prepare_video 或 mask_video_person 返回的视频引用')
+            from ...media import video_diagnostics
+            keys = ('start_frame', 'end_frame', 'threshold', 'max_samples') if tool == 'detect_video_cuts' \
+                else ('start_frame', 'end_frame', 'max_samples')
+            kwargs = {key: args[key] for key in keys if key in args}
+            fn = video_diagnostics.detect_cuts if tool == 'detect_video_cuts' else video_diagnostics.measure_quality
+            data = await asyncio.to_thread(fn, self.video(ref), **kwargs)
+            self.note(f"{tool}：分析 reference={ref}")
+            return data
+        if tool == 'suggest_capture_segments':
+            ref = args.get('reference', '')
+            video = self.read(ref, 'video')
+            if video['role'] not in ('prepared', 'masked'):
+                raise MediaError('请传 prepare_video 或 mask_video_person 返回的视频引用')
+            from ...media import video_diagnostics
+            data = video_diagnostics.plan_segments(video['frames'],
+                                                   start_frame=args.get('start_frame', 0),
+                                                   end_frame=args.get('end_frame'), fps=video['fps'])
+            data['reference'] = ref
+            self.note(f"suggest_capture_segments：规划 {len(data['segments'])} 段 reference={ref}")
+            return data
+        if tool == 'list_video_assets':
+            requested = args.get('reference')
+            if requested:
+                if requested not in self.allowed:
+                    raise MediaError('请传本轮 @ 选择的视频引用')
+                sources = [requested]
+            else:
+                # 未指定引用时枚举本轮全部 allowed 来源，不能只取任意一个。
+                sources = sorted(self.allowed)
+            wanted = set(sources)
+            assets = []
+            for path in self.root.glob('*.json'):
+                try:
+                    item = json.loads(path.read_text(encoding='utf8'))
+                except (OSError, ValueError, TypeError):
+                    continue
+                source = item.get('source')
+                if source not in wanted:
+                    continue
+                if item.get('kind') == 'video':
+                    # 派生视频文件已删除时不得作为有效引用返回。
+                    file = item.get('file')
+                    if not isinstance(file, str):
+                        continue
+                    target = Path(file)
+                    if not target.is_absolute():
+                        target = self.root / target
+                    if not target.is_file() or target.is_symlink():
+                        continue
+                    assets.append({'source': source, **{key: item[key] for key in
+                               ('reference', 'role', 'width', 'height', 'fps', 'frames', 'seconds',
+                                'track_id', 'background', 'target_coverage_ratio', 'quality_hint')
+                               if key in item}})
+                elif item.get('kind') == 'set':
+                    assets.append({'source': source, 'segment_set_id': item.get('segment_set_id'),
+                                   'role': item.get('role'), 'segments': len(item.get('segments', [])),
+                                   'prepared': item.get('prepared')})
+            assets.sort(key=lambda entry: (entry.get('source', ''),
+                                           str(entry.get('reference') or entry.get('segment_set_id'))))
+            return {'sources': sources, 'assets': assets, 'count': len(assets)}
+        if tool == 'inspect_capture_quality':
+            jid = _id(args['job_id'])
+            job = self.read(jid, 'job')
+            result = {'job_id': jid, 'stage': job.get('stage'), 'status': job.get('status'),
+                      'warning': job.get('warning'), 'error': job.get('error'), 'segments': []}
+            if job.get('status') not in ('succeeded', 'failed', 'interrupted'):
+                result['checks'] = ['任务尚未完成，暂不评价 VMD 轨道']
+                return result
+            if job.get('plan'):
+                result['checks'] = ['重生片仍需用 compare_segment 对照原片',
+                                    '重生通过复查后才能进入动捕']
+                if job.get('result'):
+                    result['segments'] = [{'segment': item.get('segment'), 'frames': item.get('frames'),
+                                           'seconds': item.get('seconds'), 'reference': item.get('reference')}
+                                          for item in job['result'].get('segments', [])]
+                return result
+            for index in range(1, int(job.get('total') or 0) + 1):
+                path = self.root / jid / str(index) / 'part.vmd'
+                item = {'segment': index, 'path': str(path), 'valid': False}
+                result['segments'].append(item)
+                if not path.is_file():
+                    item['error'] = '缺少分段 VMD'
+                    continue
+                try:
+                    from ...vmd_meta import parse_vmd_meta
+                    meta = parse_vmd_meta(path.read_bytes())
+                except (OSError, ValueError, TypeError, KeyError):
+                    item['error'] = 'VMD 无法解析，分段文件可能已损坏'
+                    continue
+                # 统计只用 parse_vmd_meta 真实提供的字段；frame_count 是 VMD 内最大帧号
+                # （帧号从 0 起），不是帧总数，不能直接当作覆盖帧数使用。
+                item.update({key: meta.get(key) for key in ('frame_count', 'bone_count', 'morph_count')})
+                try:
+                    manifest = self.read(job.get('input'), 'set')
+                    expected_frames = manifest['segments'][index - 1]['frames']
+                    if type(expected_frames) is not int or expected_frames <= 0:
+                        raise MediaError('分段清单帧数无效')
+                except (MediaError, OSError, ValueError, TypeError, KeyError, IndexError):
+                    # 清单解析失败只影响该段，给出可读错误，不让整个工具抛异常。
+                    item['error'] = '分段清单缺失或损坏，无法核对时间轴'
+                    continue
+                item['expected_frames'] = expected_frames
+                # 合理的帧覆盖检查：完整段应覆盖 expected_frames 帧（最大帧号应到
+                # expected_frames - 1）；覆盖率低于 90% 视为严重截断，不能 valid；
+                # 帧号超出段长同样按时间轴不一致处理。
+                covered = meta.get('frame_count', 0) + 1
+                item['valid'] = (meta.get('bone_count', 0) > 0 and
+                                 meta.get('frame_count', 0) <= expected_frames and
+                                 covered * 10 >= (expected_frames - 1) * 9)
+            result['all_valid'] = bool(result['segments']) and all(item['valid'] for item in result['segments'])
+            result['checks'] = ['已回读每段 VMD 的骨骼/表情轨道和时间轴',
+                                '仍建议用 find_motion_artifacts 检查旋转突跳',
+                                '仍建议用 find_support_intervals 检查支撑与脚滑']
+            return result
 
         manifest = self.read(args['segment_set_id'], 'set')
         self.validate(manifest)
@@ -385,9 +519,13 @@ class Workspace:
                 if job['plan']:
                     done[k] = await asyncio.to_thread(self.generate, path, job, part, folder)
                 else:
-                    data = await asyncio.to_thread(_capture, self.video(part['reference']))
+                    warnings = []
+                    data = await asyncio.to_thread(_capture, self.video(part['reference']), warnings)
                     await asyncio.to_thread(media.merge_segment_vmds, [data], [part['frames']], folder)
                     (folder / 'part.vmd').write_bytes(data)
+                    if warnings:
+                        job.setdefault('warnings', []).extend(warnings)
+                        job['warning'] = '；'.join(dict.fromkeys(job['warnings']))
                     done[k] = True
                 _save(path, job)
             if job['plan']:

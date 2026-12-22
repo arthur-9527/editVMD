@@ -30,13 +30,20 @@ class MotionTools(unittest.IsolatedAsyncioTestCase):
             self.bridge_call.resolve(data['request_id'], True, {'frames': [0]})
         bridge = server.ToolBridge(lambda: 'session', broadcast=broadcast, timeout=0.1)
         self.bridge_call = bridge
-        self.assertEqual(await bridge.call('inspect_motion', {}), {'ok': True, 'data': {'frames': [0]}})
+        target = {'kind': 'clip', 'id': 'B'}
+        args = {'target': target}
+        self.assertFalse((await bridge.call('inspect_motion', args))['ok'])
+        bridge.scope.begin(json.dumps([target]), '查看动作')
+        self.assertFalse((await bridge.call('inspect_motion', {}))['ok'])
+        self.assertEqual(await bridge.call('inspect_motion', args), {'ok': True, 'data': {'frames': [0]}})
         self.assertEqual(EDITOR_PREFIX, 'editor_v2/')
 
     def test_registration_and_routing(self):
         schemas = {name: schema for name, _, schema in server.TOOL_SPECS}
         self.assertEqual(len(schemas), len(server.TOOL_SPECS))
-        for name in ('preview_motion', 'export_vmd', 'save_vmd_to_storage', 'inspect_motion',
+        self.assertNotIn('save_vmd_to_storage', schemas)
+        self.assertNotIn('finish_motion', schemas)
+        for name in ('preview_motion', 'export_vmd', 'inspect_motion',
                      'capture_motion_sheet', 'spatial_proposal', 'schedule_motion'):
             self.assertIs(schemas[name]['target'], dict)
         prefix = build_static_prefix()
@@ -48,31 +55,20 @@ class MotionTools(unittest.IsolatedAsyncioTestCase):
         descriptions = {name: text for name, text, _ in server.TOOL_SPECS}
         contracts = {name: server._tool_schema(name, fields)
                      for name, _, fields in server.TOOL_SPECS}
-        for name, kinds in {
-            'inspect_motion': {'clip', 'placement', 'composition', 'draft'},
-            'preview_motion': {'clip', 'placement', 'draft'},
-            'export_vmd': {'clip', 'placement', 'composition'},
-            'save_vmd_to_storage': {'clip', 'placement', 'composition'},
-            'spatial_proposal': {'clip', 'placement'},
-            'schedule_motion': {'clip', 'placement'},
-            'compare_motion': {'clip', 'placement'},
-        }.items():
+        for name in ('inspect_motion', 'preview_motion', 'export_vmd', 'spatial_proposal',
+                     'schedule_motion', 'compare_motion'):
             with self.subTest(tool=name):
                 schema = contracts[name]
                 self.assertIn('target', schema['required'])
                 target = schema['properties']['target']
-                self.assertEqual(set(target['properties']['kind']['enum']), kinds)
+                self.assertEqual(set(target['properties']['kind']['enum']), {'clip', 'placement'})
                 self.assertEqual(set(target['properties']['modelVersion']['type']), {'string', 'null'})
-                if name in ('preview_motion', 'export_vmd', 'save_vmd_to_storage'):
+                if name in ('preview_motion', 'export_vmd'):
                     self.assertIn('version', target['required'])
-        finish = contracts['finish_motion']
-        self.assertEqual(set(finish['required']), {'requestId', 'draftVersion', 'action'})
-        self.assertEqual(finish['properties']['draftVersion']['type'], 'string')
-        self.assertIn('draft.version', descriptions['finish_motion'])
-        self.assertIn('draftVersion', build_static_prefix())
+        self.assertNotIn('finish_motion', build_static_prefix())
         self.assertIn('export_vmd', descriptions['generate_vmd'])
         self.assertIn('preview_motion', descriptions['generate_emotion'])
-        self.assertIn('导出现有动作或编排的最终 VMD', build_static_prefix())
+        self.assertIn('导出现有动作必须有用户明确下载要求，用 export_vmd', build_static_prefix())
         self.assertNotIn('或用户要「最终 VMD」', build_static_prefix())
 
     def test_t09_movement_and_timing(self):

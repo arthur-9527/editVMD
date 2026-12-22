@@ -94,8 +94,9 @@ class PreviewTest(unittest.IsolatedAsyncioTestCase):
                                    (50, 'ask_before_regen'), (49, 'fix_source'), (0, 'fix_source')]:
                 result = await self.forward(tool, {'score': score, 'reasons': ['边界测试']})
                 self.assertFalse(result.get('is_error'), result)
-                self.assertEqual(result['verdict'], verdict)
-                self.assertEqual(result['stage'], 'original')
+                data = json.loads(result['content'][0]['text'])
+                self.assertEqual(data['verdict'], verdict)
+                self.assertEqual(data['stage'], 'original')
 
     async def test_score_history_notes_and_reload(self):
         tool = 'update_video_context'
@@ -104,13 +105,15 @@ class PreviewTest(unittest.IsolatedAsyncioTestCase):
             self.scope.begin(json.dumps([VIDEO]), '')
             result = await self.forward(tool, {'score': 60, 'reasons': ['目标跟踪断续'], 'stage': 'original'})
             self.assertFalse(result.get('is_error'), result)
-            self.assertEqual(result['verdict'], 'ask_before_regen')
+            data = json.loads(result['content'][0]['text'])
+            self.assertEqual(data['verdict'], 'ask_before_regen')
             result = await self.forward(tool, {'score': 85, 'reasons': ['单人', '固定机位'], 'stage': 'masked',
                                                'status': 'reviewed'})
             self.assertFalse(result.get('is_error'), result)
-            self.assertEqual(result['verdict'], 'direct_capture')
-            self.assertEqual(result['status'], 'reviewed')
-            history = result['assessment_history']
+            data = json.loads(result['content'][0]['text'])
+            self.assertEqual(data['verdict'], 'direct_capture')
+            self.assertEqual(data['status'], 'reviewed')
+            history = data['assessment_history']
             self.assertEqual([(h['stage'], h['score'], h['verdict']) for h in history],
                              [('original', 60, 'ask_before_regen'), ('masked', 85, 'direct_capture')])
             self.assertEqual(history[0]['reasons'], ['目标跟踪断续'])
