@@ -100,6 +100,7 @@ class AISession:
 
         # ★ 编辑器工具桥（MCP 工具 → 浏览器）。在 start() 里随 SDK 会话一起构造。
         self._bridge: Any = None
+        self._video_relay = None
         # MCP server 配置（构造后缓存，避免重复 build）
         self._mcp_servers: dict[str, Any] | None = None
 
@@ -181,14 +182,26 @@ class AISession:
             extra_allowed_tools=self._mcp_allowed_tools(),
             cwd=self.cwd,
         )
-        self._client = ClaudeSDKClient(opts)
-        await self._client.connect()
+        from .video_input import VideoRelay
+        if self._bridge is not None:
+            self._video_relay = VideoRelay(opts.env, self._bridge.scope)
+        try:
+            self._client = ClaudeSDKClient(opts)
+            await self._client.connect()
+        except BaseException:
+            await self._close_relay()
+            raise
         self._connected = True
         self._last_used = time.time()
         self._pump_task = asyncio.create_task(self._pump())
         log.info("[ai] session 已启动: %s (resume=%s)", self.session_id, bool(self._resume))
 
     # ------------------------------------------------ 编辑器工具（MCP）
+
+    async def _close_relay(self):
+        relay, self._video_relay = self._video_relay, None
+        if relay:
+            await asyncio.to_thread(relay.close)
 
     def _build_mcp_servers(self) -> dict[str, Any] | None:
         """构造「本会话专属」的编辑器工具 server。
@@ -250,6 +263,7 @@ class AISession:
                 await self._client.disconnect()
             except Exception as exc:  # noqa: BLE001
                 log.warning("[ai] disconnect 异常 session=%s: %s", self.session_id, exc)
+        await self._close_relay()
         self._client = None
         self._connected = False
         self._state = SessionState.IDLE
@@ -347,6 +361,7 @@ class AISession:
                     await self._client.disconnect()
             except Exception:  # noqa: BLE001
                 pass
+            await self._close_relay()
             self._client = None
             self._connected = False
             await self._broadcast("system:error", {"session_id": self.session_id, "error": f"AI 连接异常：{exc}"})

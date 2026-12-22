@@ -1,110 +1,106 @@
-"""为 AI 视频分析生成时间有序的九宫格观察图。"""
+"""视频采样。图片只交给调用方的缓存，不作为工具返回值。"""
 from __future__ import annotations
 
-import base64
 import math
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Callable
 
 from .errors import MediaError
 
 
-def create_contact_sheets(
-    path: Path,
-    *,
-    max_seconds: float = 30.0,
-    window_seconds: float = 10.0,
-    frames_per_window: int = 9,
-) -> dict[str, Any]:
-    """最多取前 30 秒，每 10 秒 9 帧，返回最多三张 3x3 PNG。"""
+@contextmanager
+def open_video(path: Path):
     try:
         import cv2
-        import numpy as np
-    except ImportError as exc:  # pragma: no cover - 环境依赖错误
-        raise MediaError("视频分析需要 OpenCV 依赖") from exc
-
+    except (ImportError, OSError) as exc:
+        raise MediaError('视频分析需要 OpenCV 依赖') from exc
     video = cv2.VideoCapture(str(path))
     try:
-        if not video.isOpened():
-            raise MediaError("视频无法解码")
-        fps = float(video.get(cv2.CAP_PROP_FPS))
+        fps = video.get(cv2.CAP_PROP_FPS)
         count = int(video.get(cv2.CAP_PROP_FRAME_COUNT))
-        width = int(video.get(cv2.CAP_PROP_FRAME_WIDTH))
-        height = int(video.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        if not math.isfinite(fps) or fps <= 0 or count < 1:
-            raise MediaError("视频帧率或帧数无效")
-        duration = count / fps
-        analyzed = min(duration, max_seconds)
-        sheet_count = max(1, min(3, math.ceil(analyzed / window_seconds)))
-        sheets: list[dict[str, Any]] = []
-
-        for sheet_index in range(sheet_count):
-            start = sheet_index * window_seconds
-            end = min(analyzed, (sheet_index + 1) * window_seconds)
-            if end <= start:
-                continue
-            # 取每个窗口内部的中心采样点，避免重复使用边界帧。
-            times = [
-                start + (end - start) * (i + 0.5) / frames_per_window
-                for i in range(frames_per_window)
-            ]
-            tiles = []
-            frame_times: list[float] = []
-            for timestamp in times:
-                frame_index = min(count - 1, max(0, round(timestamp * fps)))
-                video.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
-                ok, image = video.read()
-                if not ok:
-                    continue
-                ih, iw = image.shape[:2]
-                scale = min(320 / max(iw, 1), 180 / max(ih, 1))
-                tile_w = max(1, round(iw * scale))
-                tile_h = max(1, round(ih * scale))
-                tile = cv2.resize(image, (tile_w, tile_h))
-                box = np.zeros((216, 320, 3), dtype=np.uint8)
-                x = (320 - tile_w) // 2
-                y = 4 + (180 - tile_h) // 2
-                box[y:y + tile_h, x:x + tile_w] = tile
-                cv2.putText(
-                    box, f"{frame_index / fps:.2f}s", (6, 207),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1,
-                    cv2.LINE_AA,
-                )
-                tiles.append(box)
-                frame_times.append(round(frame_index / fps, 3))
-
-            if not tiles:
-                continue
-            blank = np.zeros_like(tiles[0])
-            tiles.extend([blank] * (frames_per_window - len(tiles)))
-            sheet = np.vstack([
-                np.hstack(tiles[i:i + 3])
-                for i in range(0, frames_per_window, 3)
-            ])
-            ok, encoded = cv2.imencode(".png", sheet)
-            if not ok:
-                raise MediaError("九宫格图片编码失败")
-            sheets.append({
-                "index": sheet_index,
-                "start_ms": round(start * 1000),
-                "end_ms": round(end * 1000),
-                "frame_times_ms": [round(t * 1000) for t in frame_times],
-                "image_base64": base64.b64encode(encoded).decode("ascii"),
-            })
+        if not video.isOpened() or not math.isfinite(fps) or fps <= 0 or count < 1:
+            raise MediaError('视频无法解码或帧率无效')
+        yield video, {'fps': fps, 'frame_count': count, 'duration_ms': round(count / fps * 1000),
+                      'width': int(video.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                      'height': int(video.get(cv2.CAP_PROP_FRAME_HEIGHT))}
     finally:
         video.release()
 
-    if not sheets:
-        raise MediaError("视频没有可读取的画面")
-    return {
-        "media": {
-            "width": width,
-            "height": height,
-            "fps": round(fps, 3),
-            "frame_count": count,
-            "duration_ms": round(duration * 1000),
-            "analyzed_seconds": round(analyzed, 3),
-        },
-        "sheets": sheets,
-        "sample_rule": "每10秒抽9帧，最多分析前30秒；图片按时间顺序排列",
-    }
+
+def _read(video, index):
+    import cv2
+    if not video.set(cv2.CAP_PROP_POS_FRAMES, index):
+        raise MediaError('视频不支持定位到指定帧')
+    ok, image = video.read()
+    if not ok or round(video.get(cv2.CAP_PROP_POS_FRAMES)) != index + 1:
+        raise MediaError('指定帧读取失败，请调整采样位置')
+    return image
+
+
+def _seconds(value):
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise MediaError('时间必须是非负秒数')
+    return value
+
+
+def extract_frames(path: Path, save: Callable, *, seconds=None, frames=None):
+    if (seconds is None) == (frames is None):
+        raise MediaError('请只指定 seconds 或 frames 之一')
+    positions = seconds if seconds is not None else frames
+    if not isinstance(positions, list) or not 1 <= len(positions) <= 6:
+        raise MediaError('每次指定 1 到 6 个位置')
+    with open_video(path) as (video, media):
+        fps, count = media['fps'], media['frame_count']
+        indices = [math.floor(_seconds(t) * fps) for t in positions] if seconds is not None else frames
+        if any(type(i) is not int or not 0 <= i < count for i in indices):
+            raise MediaError('采样位置超出视频范围或帧号不是整数')
+        return {'media': media, 'frames': [
+            {'frame': i, 'time_ms': round(i / fps * 1000), 'path': save(_read(video, i))}
+            for i in indices]}
+
+
+def create_contact_sheets(path: Path, *, save: Callable | None = None,
+                          start_seconds=0, end_seconds=None, overview=False) -> dict:
+    """默认兼容动捕预览（前三个十秒窗口）；overview 为指定范围的一张图。"""
+    with open_video(path) as (video, media):
+        import cv2
+        import numpy as np
+        fps, count = media['fps'], media['frame_count']
+        duration = count / fps
+        start = _seconds(start_seconds)
+        end = duration if end_seconds is None else min(duration, _seconds(end_seconds))
+        if not overview:
+            end = min(end, start + 30)
+        if start >= end:
+            raise MediaError('请指定视频内有效的起止时间')
+        media['analyzed_seconds'] = round(end - start, 3)
+        sheets = []
+        while start < end:
+            stop = end if overview else min(start + 10, end)
+            first, last = math.ceil(start * fps), min(count, math.ceil(stop * fps)) - 1
+            if first > last:
+                if not sheets:
+                    raise MediaError('指定区间内没有采样帧')
+                break
+            sheet = np.zeros((648, 960, 3), dtype=np.uint8)
+            times = []
+            for i in range(9):
+                index = min(last, max(first, round((start + (stop - start) * (i + .5) / 9) * fps)))
+                image = _read(video, index)
+                h, w = image.shape[:2]
+                scale = min(320 / w, 180 / h)
+                tw, th = max(1, round(w * scale)), max(1, round(h * scale))
+                x, y = i % 3 * 320, i // 3 * 216
+                left, top = x + (320 - tw) // 2, y + 4 + (180 - th) // 2
+                sheet[top:top+th, left:left+tw] = cv2.resize(image, (tw, th))
+                cv2.putText(sheet, f'{index / fps:.2f}s', (x + 6, y + 207),
+                            cv2.FONT_HERSHEY_SIMPLEX, .48, (255, 255, 255), 1, cv2.LINE_AA)
+                times.append(round(index / fps * 1000))
+            item = {'index': len(sheets), 'start_ms': round(start * 1000),
+                    'end_ms': round(stop * 1000), 'frame_times_ms': times}
+            if save is not None:
+                item['path'] = save(sheet)
+            sheets.append(item)
+            start = stop
+        return {'media': media, 'sheets': sheets, 'sample_rule': '每张图按行从左到右，时间按源帧率估算'}

@@ -19,7 +19,7 @@
 * `/raw` 支持 HTTP Range（206），否则浏览器 `<video>` 无法 seek，
   历史视频会出现长时间黑屏 / 卡顿。
 
-上传用 JSON + base64（沿用项目惯例，本机无 python-multipart）。
+上传优先使用二进制流，兼容旧版 JSON + base64。
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Iterator
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -46,6 +47,7 @@ from ..schemas import VideoAssetOut, VideoUploadIn
 from ..storage import (
     PathEscapeError,
     capture_action_path,
+    capture_video_path,
     capture_video_rel_path,
     delete_capture_action,
     delete_capture_video,
@@ -291,34 +293,78 @@ def upload_video(payload: VideoUploadIn, session: Session = Depends(get_session)
     if not data:
         raise HTTPException(400, "空视频")
 
-    size_mb = len(data) / (1024 * 1024)
-    if size_mb > settings.video_max_mb:
-        raise HTTPException(400, f"视频过大（{size_mb:.0f}MB > {settings.video_max_mb}MB）")
-    if payload.duration_ms and payload.duration_ms > settings.video_max_seconds * 1000:
-        raise HTTPException(400, f"视频过长（超过 {settings.video_max_seconds}s）")
+    _check_limits(len(data), payload.duration_ms)
+    return _store_video(session, payload.name, payload.duration_ms, len(data), hashlib.sha256(data).hexdigest(), data)
 
-    digest = hashlib.sha256(data).hexdigest()
+
+def _check_limits(size: int, duration_ms: int | None) -> None:
+    if size > settings.video_max_mb * 1024 * 1024:
+        raise HTTPException(400, f"视频大小不能超过 {settings.video_max_mb} MiB")
+    if duration_ms is not None and duration_ms > settings.video_max_seconds * 1000:
+        raise HTTPException(400, f"视频时长不能超过 {settings.video_max_seconds} 秒")
+
+
+@router.post("/capture/videos/upload-binary", response_model=VideoAssetOut)
+async def upload_binary(request: Request, name: str = "", duration_ms: int | None = None,
+                        session: Session = Depends(get_session)) -> VideoAssetOut:
+    _check_limits(int(request.headers.get("content-length", "0")), duration_ms)
+    folder = settings.capture_videos_dir
+    folder.mkdir(parents=True, exist_ok=True)
+    temp = folder / f"{uuid.uuid4().hex}.part"
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with temp.open("xb") as stream:
+            async for chunk in request.stream():
+                size += len(chunk)
+                _check_limits(size, duration_ms)
+                digest.update(chunk)
+                await run_in_threadpool(stream.write, chunk)
+        if not size:
+            raise HTTPException(400, "空视频")
+        return await run_in_threadpool(_store_video, session, name, duration_ms, size, digest.hexdigest(), temp)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _store_video(session: Session, name: str | None, duration_ms: int | None, size: int,
+                 digest: str, data: bytes | Path) -> VideoAssetOut:
+    if isinstance(data, Path) and not (duration_ms and duration_ms > 0):
+        from ..media.contact_sheet import open_video
+        try:
+            with open_video(data) as (_, info):
+                duration_ms = info['duration_ms']
+        except Exception as exc:
+            raise HTTPException(400, "无法读取视频时长，请检查视频格式") from exc
+        _check_limits(size, duration_ms)
     lock_upload(session, digest)
     existing = lookup_video(digest, session)
     if existing:
         return existing
     asset_id = uuid.uuid4().hex
-    write_capture_video(asset_id, data)
-    name = (payload.name or "").strip() or f"参考视频 {asset_id[:6]}"
+    name = (name or "").strip() or f"参考视频 {asset_id[:6]}"
 
     asset = VideoAsset(
         id=asset_id,
         name=name,
         origin="uploaded",
         rel_path=capture_video_rel_path(asset_id),
-        size_bytes=len(data),
-        duration_ms=payload.duration_ms,
+        size_bytes=size,
+        duration_ms=duration_ms,
         status="queued",
         sha256=digest,
     )
-    session.add(asset)
-    session.commit()
-    log.info("[media] 上传参考视频 %s (%d KB)", asset_id, len(data) // 1024)
+    if isinstance(data, Path):
+        data.replace(capture_video_path(asset_id))
+    else:
+        write_capture_video(asset_id, data)
+    try:
+        session.add(asset)
+        session.commit()
+    except Exception:
+        capture_video_path(asset_id).unlink(missing_ok=True)
+        raise
+    log.info("[media] 上传参考视频 %s (%d KB)", asset_id, size // 1024)
     return _out(asset)
 
 

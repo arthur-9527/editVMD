@@ -5,6 +5,8 @@ import json
 import re
 from typing import Any
 
+from .video_input import VideoImages
+
 TARGET_TOOLS = frozenset({
     'inspect_motion', 'refine_hands', 'preview_motion', 'get_pose_at_frame', 'schedule_motion',
     'spatial_proposal', 'wrist_events', 'motion_report', 'capture_pose_image',
@@ -49,6 +51,7 @@ class MotionScope:
     def __init__(self) -> None:
         self.refs: dict[tuple[str, str], dict] = {}
         self.videos: dict[str, dict] = {}
+        self.images = VideoImages()
         self.saved: dict[tuple[str, str], dict] = {}
         self.checked: dict[tuple[str, str], dict] = {}
         self.sampled = set()
@@ -57,6 +60,7 @@ class MotionScope:
 
     def begin(self, context: str, prompt: str) -> str:
         self.videos = {}
+        self.images = VideoImages()
         if context:
             self.refs = {}
             try:
@@ -68,7 +72,15 @@ class MotionScope:
                         ref = t.get('id')
                         if not isinstance(ref, str) or not re.fullmatch('[0-9a-f]{32}', ref):
                             raise ValueError
-                        self.videos[ref] = {'kind': 'video', 'id': ref, 'label': str(t.get('label', ''))[:256]}
+                        from ..storage import capture_video_rel_path
+                        video = {'kind': 'video', 'id': ref, 'label': str(t.get('label', ''))[:256],
+                                 'path': capture_video_rel_path(ref)}
+                        duration = t.get('duration_ms')
+                        if type(duration) is int and 0 < duration < 2**53:
+                            video['duration_ms'] = duration
+                        if t.get('status') in ('queued', 'converting', 'ready', 'failed'):
+                            video['status'] = t['status']
+                        self.videos[ref] = video
                     else:
                         self.refs[_key(t)] = {k: t[k] for k in ('kind', 'id', 'from', 'to', 'version') if k in t}
             except (TypeError, ValueError):

@@ -85,6 +85,10 @@ export function getJson<T>(path: string): Promise<T> {
   return request<T>(path);
 }
 
+export function postBinary<T>(path: string, body: Blob): Promise<T> {
+  return request<T>(path, { method: "POST", body, headers: { "Content-Type": "application/octet-stream" } });
+}
+
 export function postJson<T>(path: string, body: unknown): Promise<T> {
   return request<T>(path, { method: "POST", body: JSON.stringify(body) });
 }

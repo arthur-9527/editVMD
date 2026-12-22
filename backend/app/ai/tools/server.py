@@ -442,11 +442,23 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         },
     ),
     (
-        "inspect_video", "只读分析本轮 @ 上传视频的采样时间和姿态，图集验证通过时附关键帧。", {"reference": str},
+        "inspect_video", "仅查询本轮 @ 视频的尺寸、时长、帧率和动捕状态，不抽帧。", {"reference": str},
+    ),
+    (
+        'make_contact_sheet', '本轮 @ 视频指定区间生成一张九宫格，仅返回路径和时间戳。起止秒可选，默认全片。',
+        {'reference': str, 'start_seconds': float, 'end_seconds': float},
+    ),
+    (
+        'extract_video_frames', '按秒数 seconds 或从0开始的源帧号 frames 提取1至6帧，二选一。仅返回路径和时间戳。',
+        {'reference': str, 'seconds': list, 'frames': list},
+    ),
+    (
+        'view_image', '查看本轮指定视频生成的一张预览图，path 使用预览工具返回的路径。每批最多三张。',
+        {'reference': str, 'path': str},
     ),
     (
         "analyze_video_for_capture",
-        "分析本轮 @ 上传视频：读取分辨率、时长、帧率，并生成最多前30秒、每10秒9帧的九宫格供你判断单人和固定镜头。",
+        "动捕预览：前30秒每10秒生成一张九宫格，仅返回路径和时间戳，查看需调用 view_image。",
         {"reference": str},
     ),
     (
@@ -625,6 +637,7 @@ _ADVANCED_WRITE_TOOLS = {
     'follow_body_point', 'repair_motion_artifacts', 'transfer_body_part', 'contact_hands', 'stabilize_contact',
 }
 _ENABLED = _IMAGE_TOOLS | _POSE_REFINE_TOOLS | _ADVANCED_POSE_TOOLS | {
+    'make_contact_sheet', 'extract_video_frames', 'view_image',
     'inspect_video', 'analyze_video_for_capture', 'capture_video_motion', 'capture_video_segments', 'transfer_video_face', 'generate_action_from_video',
     'get_model_info', 'list_bones', 'list_morphs', 'get_pose_at_frame', 'get_mmd_knowledge',
     'vision_status', 'vision_probe', 'vision_answer', 'schedule_motion', 'wrist_events',
@@ -656,6 +669,11 @@ def _to_content(tool: str, data: Any) -> dict[str, Any]:
         data.pop('video_path', None)
         if tool == 'generate_vmd' and receipt.get('morph_tracks') == 0:
             data['表情'] = {'enabled': False, 'reason': '已保存身体动作，未能添加可用的表情轨道'}
+    if tool in ('inspect_video', 'analyze_video_for_capture', 'make_contact_sheet', 'extract_video_frames', 'view_image'):
+        text = json.dumps(data, ensure_ascii=False, allow_nan=False)
+        if len(text.encode()) > 16384 or 'image_base64' in text or 'data:image' in text:
+            return _err('视频结果只能包含路径和元数据')
+        return _ok([{'type': 'text', 'text': text}])
     if isinstance(data, dict) and isinstance(data.get("image_base64"), str):
         text = str(data.get("note") or "已生成骨架图")
         if data.get("path"):
@@ -666,17 +684,6 @@ def _to_content(tool: str, data: Any) -> dict[str, Any]:
                 {"type": "text", "text": text},
             ]
         )
-    if isinstance(data, dict) and isinstance(data.get("sheets"), list):
-        images = []
-        summary = {key: value for key, value in data.items() if key != "sheets"}
-        for sheet in data["sheets"]:
-            if isinstance(sheet, dict) and isinstance(sheet.get("image_base64"), str):
-                images.append({"type": "image", "data": sheet["image_base64"], "mimeType": "image/png"})
-        summary["sheets"] = [
-            {key: value for key, value in sheet.items() if key != "image_base64"}
-            for sheet in data["sheets"] if isinstance(sheet, dict)
-        ]
-        return _ok(images + [{"type": "text", "text": json.dumps(summary, ensure_ascii=False, indent=2)}])
     # 普通结果：序列化成文本（模型可读 JSON）
     try:
         text = json.dumps(data, ensure_ascii=False, indent=2, default=str)
@@ -1296,7 +1303,8 @@ def make_forward(bridge: ToolBridge):
     async def forward(tool: str, args: dict[str, Any]) -> dict[str, Any]:
         if tool not in _ENABLED:
             return _err('仅支持 VMD 专用工具')
-        if tool in ('inspect_video', 'analyze_video_for_capture', 'capture_video_motion', 'capture_video_segments', 'transfer_video_face'):
+        if tool in ('inspect_video', 'analyze_video_for_capture', 'make_contact_sheet', 'extract_video_frames',
+                    'view_image', 'capture_video_motion', 'capture_video_segments', 'transfer_video_face'):
             ref = args.get('reference')
             if not isinstance(ref, str) or ref not in bridge.scope.videos:
                 return _err('请在本轮用 @ 选择上传视频')
@@ -1305,10 +1313,14 @@ def make_forward(bridge: ToolBridge):
             from ...media import MediaError
             try:
                 if tool == 'inspect_video':
-                    data = await asyncio.to_thread(uploaded_video.analyze, ref, vision.status()['sheet'])
+                    data = await asyncio.to_thread(uploaded_video.analyze, ref, False)
                     return _to_content(tool, data)
-                if tool == 'analyze_video_for_capture':
-                    data = await asyncio.to_thread(uploaded_video.analyze_for_capture, ref)
+                if tool == 'view_image':
+                    if not bridge.scope.images.lookup(ref, args.get('path')):
+                        return _err('预览无效或已过期，请重新生成')
+                    return _to_content(tool, {'path': args['path'], 'reference': ref})
+                if tool in ('analyze_video_for_capture', 'make_contact_sheet', 'extract_video_frames'):
+                    data = await asyncio.to_thread(uploaded_video.preview, ref, tool, args, bridge.scope.images)
                     return _to_content(tool, data)
                 if tool == 'capture_video_motion':
                     await uploaded_video.capture(ref)
@@ -1403,6 +1415,7 @@ _REQUIRED = {
     'generate_action': ['text'], 'generate_motion_model': ['text'],
     'generate_action_from_text': ['text'], 'generate_action_from_video': ['text', 'reference'],
     'analyze_video_for_capture': ['reference'], 'capture_video_segments': ['reference'],
+    'make_contact_sheet': ['reference'], 'extract_video_frames': ['reference'], 'view_image': ['reference', 'path'],
     'generate_motion': ['keyposes'], 'generate_walk_cycle': [], 'generate_idle_breath': [],
     'inspect_motion': ['target'], 'refine_hands': ['target', 'operations'], 'preview_motion': ['target', 'operations'],
     'export_vmd': ['target'], 'save_vmd_to_storage': ['target', 'name'],
@@ -1438,6 +1451,9 @@ _REQUIRED = {
 def _tool_schema(name: str, fields: dict[str, type]) -> dict[str, Any]:
     types = {str: 'string', int: 'integer', float: 'number', bool: 'boolean', dict: 'object', list: 'array'}
     properties = {key: {'type': types[t]} for key, t in fields.items()}
+    if name == 'extract_video_frames':
+        for field, kind in [('seconds', 'number'), ('frames', 'integer')]:
+            properties[field].update(minItems=1, maxItems=6, items={'type': kind, 'minimum': 0})
     if name == 'set_hand_shape':
         properties['preset']['enum'] = ['open', 'fist', 'victory', 'thumbs_up', 'custom']
         weights = {

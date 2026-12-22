@@ -4,7 +4,12 @@ import time
 from typing import Any
 
 TOOL_LABELS = {
-    "inspect_video": "正在分析视频画面和姿态…",
+    "inspect_video": "正在读取视频信息…",
+    "make_contact_sheet": "正在生成视频九宫格…",
+    "analyze_video_for_capture": "正在生成动捕预览…",
+    "extract_video_frames": "正在提取指定视频帧…",
+    "view_image": "正在查看所选视频画面…",
+    "capture_video_segments": "正在分段提取动作…",
     "capture_video_motion": "正在提取视频动作并入库…",
     "generate_action_from_video": "正在生成修改版视频并动捕入库…",
     "transfer_video_face": "正在提取表情并对齐动作…",

@@ -114,9 +114,9 @@ class Settings(BaseSettings):
     animchar_api_key: str = ""
     # ★ glb2vmd 已内嵌（backend/app/media/glb2vmd_core/），不再依赖外部目录/venv。
     #   目标 PMX 用「当前系统正在用的模型」，也不作为配置项。
-    # 参考视频时长 / 大小上限（超限拒绝上传，避免几十秒以上的动捕跑太久）
-    video_max_seconds: int = 30
-    video_max_mb: int = 200
+    # 上传参考视频的时长（秒）和文件大小（MiB）上限，含边界。
+    video_max_seconds: int = 300
+    video_max_mb: int = 800
 
     @property
     def mocap_is_offline(self) -> bool:

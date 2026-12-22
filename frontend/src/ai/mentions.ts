@@ -11,7 +11,7 @@ export function videoMentions(videos: VideoAsset[]): MentionCandidate[] {
     used.add(label);
     const duration = v.duration_ms ? `${(v.duration_ms / 1000).toFixed(1)}s · ` : '';
     return {kind:'video', key:`video:${v.id}`, label, hint:duration + status[v.status],
-      detail:JSON.stringify({kind:'video', id:v.id, label})};
+      detail:JSON.stringify({kind:'video', id:v.id, label, duration_ms:v.duration_ms, status:v.status})};
   });
 }
 
@@ -43,7 +43,8 @@ export function referenceContext(text: string, items: Binding[], choices: Mentio
   for (const item of [...items].sort((a, b) => a.start - b.start)) {
     const choice = choices.find(c => c.key === item.key);
     const end = item.start + item.token.length;
-    if (!choice || choice.detail !== item.detail || `@${choice.label}` !== item.token ||
+    // 视频的时长和动捕状态可能在输入期间更新，绑定只校验稳定的资源 key 和名称。
+    if (!choice || (choice.kind !== 'video' && choice.detail !== item.detail) || `@${choice.label}` !== item.token ||
         !text.startsWith(item.token, item.start) || /\S/.test(text[end] ?? '') ||
         text.slice(cursor, item.start).includes('@')) {
       throw Error('动作或视频引用已变化，请用 @ 重新选择。');
