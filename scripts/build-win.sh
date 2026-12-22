@@ -84,10 +84,10 @@ stage=$(mktemp -d "$out/.build-XXXXXXXX")
 echo "[editVMD] 临时目录：$stage"
 "$BIN/electron-builder" --projectDir "$FRONT" --win dir nsis --x64 --publish never \
   --config.directories.output="$stage" --config.electronDist="$runtime" \
-  --config.win.signAndEditExecutable=false --config.npmRebuild=false
+  --config.npmRebuild=false
 new="$stage/win-unpacked"
 python3 - "$new" "$FRONT" <<'PY'
-import json, struct, sys
+import json, mmap, struct, sys
 from pathlib import Path
 package, front = map(Path, sys.argv[1:])
 with (package / 'editVMD.exe').open('rb') as exe:
@@ -95,6 +95,17 @@ with (package / 'editVMD.exe').open('rb') as exe:
     exe.seek(int.from_bytes(exe.read(4), 'little'))
     if exe.read(6) != b'PE\0\0\x64\x86':
         sys.exit('Windows x64 PE 检查失败')
+    # rcedit 将 ICO 目录中的各尺寸图像原样写入 EXE。
+    ico = (front / 'build/icon.ico').read_bytes()
+    reserved, kind, count = struct.unpack_from('<HHH', ico)
+    if (reserved, kind) != (0, 1) or not count:
+        sys.exit('无效的 Windows 图标')
+    with mmap.mmap(exe.fileno(), 0, access=mmap.ACCESS_READ) as image:
+        for i in range(count):
+            size, offset = struct.unpack_from('<II', ico, 6 + i * 16 + 8)
+            if not size or offset + size > len(ico) or image.find(ico[offset:offset + size]) < 0:
+                sys.exit('editVMD.exe 未嵌入项目图标')
+    print('MATCH build/icon.ico')
 with (package / 'resources/app.asar').open('rb') as f:
     _, size, _, length = struct.unpack('<IIII', f.read(16))
     root = json.loads(f.read(length))
