@@ -573,6 +573,7 @@ class AISession:
         )
 
         success = (not is_error) or max_turns_reached
+        log.info('ai_result_ok' if success else 'ai_result_error')
         await self._broadcast(
             "message:complete",
             {

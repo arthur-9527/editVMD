@@ -93,6 +93,7 @@ class AIChannel {
         const type = msg.type ?? "";
         const data = msg.data ?? {};
         debug("recv", type, data);
+        if (type === 'system:error') console.error('[ai-channel] system:error');
         this.dispatch(type, data);
       } catch (err) {
         // 心跳注释行不会进 onmessage；这里只可能是坏帧
@@ -104,6 +105,7 @@ class AIChannel {
     // 重连成功后服务端握手会重发 system:status，前端据此重新拉消息对齐。
     source.onerror = () => {
       debug("error");
+      console.warn('[ai-channel] SSE disconnected');
       this.emitStatus("error");
     };
   }
@@ -153,7 +155,8 @@ class AIChannel {
           });
         } catch (err) {
           // 409（上一轮未结束）/ 503（AI 不可用）：把错误交给 UI
-          const text = err instanceof Error ? err.message : String(err);
+          const status = err instanceof Error && 'status' in err ? Number(err.status) : 0;
+          const text = status ? `HTTP ${status}` : err instanceof Error ? err.message : String(err);
           this.dispatch("system:error", { error: text });
           this.dispatch("session:status", {
             session_id: sessionId ?? "",

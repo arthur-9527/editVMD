@@ -17,11 +17,11 @@
  * Web 版保持同源相对路径；Electron 的 file:// 页面使用本地 FastAPI。
  * VITE_DESKTOP_API_BASE 只包含 origin，例如 http://127.0.0.1:8200。
  */
-const configuredOrigin = (import.meta.env.VITE_DESKTOP_API_BASE as string | undefined)
+const configuredOrigin = (import.meta.env?.VITE_DESKTOP_API_BASE as string | undefined)
   ?.trim()
   .replace(/\/$/, "");
 const API_ORIGIN = configuredOrigin ||
-  (import.meta.env.MODE === "desktop" ? "http://127.0.0.1:8200" : undefined);
+  (import.meta.env?.MODE === "desktop" ? "http://127.0.0.1:8200" : undefined);
 const PREFIX = API_ORIGIN ? `${API_ORIGIN}/api` : "/api";
 
 export function apiUrl(path: string): string {

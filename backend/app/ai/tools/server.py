@@ -765,7 +765,10 @@ async def _import_vmd_bytes(
             return True, "", data_out
         return False, f"（未能自动加入动作片段库：{resp.get('error')}）", {}
     except Exception as exc:  # noqa: BLE001
-        return False, f"（加入动作库失败：{exc}）", {}
+        # ★ 不把原始异常文本回传给模型 / 用户（可能含路径、内部细节），
+        #   详细原因进日志，用户侧只给可读提示。
+        log.warning('加入动作库异常：%s', exc)
+        return False, '（加入动作库失败，请检查动作库窗口后重试）', {}
 
 
 async def _video_action_bytes(args: dict[str, Any], bridge: ToolBridge) -> dict[str, Any]:

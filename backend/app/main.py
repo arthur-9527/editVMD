@@ -158,6 +158,7 @@ def health() -> dict:
         "status": "ok",
         "app": APP_NAME,
         "version": VERSION,
+        **({"instance": os.environ["EDITVMD_INSTANCE"]} if os.getenv("EDITVMD_INSTANCE") else {}),
         # 远端推理服务状态（去内嵌化后不再有本地 assets 概念）
         "services": services,
         # 侧边栏 AI 是否可用（需要装 claude-agent-sdk 且启用）

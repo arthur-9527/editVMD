@@ -54,10 +54,7 @@ export interface LeftPanelProps {
   onPickPmx: () => void;
   onPickVmd: () => void;
   // ---- 导入 / 保存（系统存储）----
-  /** 打开系统资源弹窗并停在「模型」页（导入模型） */
-  onOpenAssetsModels?: () => void;
-  /** 打开系统资源弹窗并停在「VMD」页（导入 VMD） */
-  onOpenAssetsVmd?: () => void;
+  onOpenAssets: () => void;
   /** 把动作库里所有动作保存进系统存储（origin=generated） */
   onSaveActions?: () => void;
   /** 后端是否可用（不可用时系统相关菜单置灰） */
@@ -112,8 +109,7 @@ export default function LeftPanel({
   onSelect,
   onPickPmx,
   onPickVmd,
-  onOpenAssetsModels,
-  onOpenAssetsVmd,
+  onOpenAssets,
   onSaveActions,
   systemAvailable = true,
   onExportVmd,
@@ -254,17 +250,10 @@ export default function LeftPanel({
             <div className="my-1 h-px bg-line" />
             <MenuItem
               icon={<Box size={12} />}
-              onClick={onOpenAssetsModels}
+              onClick={onOpenAssets}
               disabled={busy || !systemAvailable}
             >
-              载入模型
-            </MenuItem>
-            <MenuItem
-              icon={<Box size={12} />}
-              onClick={onOpenAssetsVmd}
-              disabled={busy || !systemAvailable}
-            >
-              导入 VMD
+              资源管理
             </MenuItem>
 
             {/* ---- 保存动作：编排块 → 动作库（不落盘，落盘用动作库每行的存盘）---- */}

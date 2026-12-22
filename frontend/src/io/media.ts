@@ -17,11 +17,14 @@
 
 import { apiUrl, blobToBase64, del, getJson, postJson } from "./api.ts";
 
+import { fileDigest } from "./fingerprints.ts";
+
 const CAPTURE = "/media/capture/videos";
 
 export type VideoStatus = "queued" | "converting" | "ready" | "failed";
 
 export interface VideoAsset {
+  reused?: boolean;
   id: string;
   name: string;
   origin: "uploaded" | "generated";
@@ -45,6 +48,9 @@ export interface VideoAsset {
 
 /** 上传参考视频（外部文件 → 系统存储）。 */
 export async function uploadReferenceVideo(file: File): Promise<VideoAsset> {
+  const digest = await fileDigest(file);
+  const existing = await getJson<VideoAsset | null>(`${CAPTURE}/lookup?sha256=${digest}`);
+  if (existing) return existing;
   const data_base64 = await blobToBase64(file);
   const name = file.name.replace(/\.mp4$/i, "");
   // 尽量读一下时长（给后端做上限校验；读不到就不传）

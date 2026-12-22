@@ -134,9 +134,16 @@ def _video_to_vmd_bytes(session: Session, video_path: Path, *, session_id: str |
         work = settings.media_glb_dir
     work.mkdir(parents=True, exist_ok=True)
 
+    # ★ 依赖预检：在上传动捕（AnimChar）之前先确认 glb2vmd 转换器可用，
+    #   缺依赖时如实回传 MediaError，而不是上传完才失败、浪费一次远端调用。
+    log.info('capture_preflight')
+    glb2vmd.require_converter()
+
     glb = work / f"{video_path.stem}.glb"
+    log.info('capture_upload')
     animchar.capture_motion(video_path, glb)
     vmd_tmp = glb.with_suffix(".vmd")
+    log.info('glb_to_vmd')
     glb2vmd.convert(glb, vmd_tmp, pmx)
     data = vmd_tmp.read_bytes()
     # 清理临时产物（glb + vmd 中间文件）；最终字节由调用方旁挂到视频旁

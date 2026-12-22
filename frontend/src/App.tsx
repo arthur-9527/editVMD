@@ -80,7 +80,6 @@ import {
 } from "./io/assets.ts";
 import { clipFingerprint } from "./lib/clip-hash.ts";
 import { legacyCapture } from "./doc/motion-source.ts";
-import { bytesToBase64 } from "./io/api.ts";
 import { loadWorkspace, saveWorkspace, seedRevision, WorkspaceBodyError, type LoadedWorkspace } from "./io/workspace.ts";
 import {
   removeLibraryFromBackend,
@@ -895,7 +894,7 @@ function StudioShell() {
       // 上传成功后拿到资源 id：一起交给动作库，记下「这份来自硬盘哪个文件」
       let diskRef: { assetId: string; savedName: string } | undefined;
       try {
-        const asset = await uploadVmd(name, buffer, { dataBase64: bytesToBase64(buffer) });
+        const asset = await uploadVmd(name, buffer);
         setSystemAvailable(true);
         diskRef = { assetId: asset.id, savedName: asset.name };
       } catch (err) {
@@ -2750,13 +2749,9 @@ function StudioShell() {
           onSelect={handleSelect}
           onPickPmx={() => pmxInputRef.current?.click()}
           onPickVmd={() => vmdInputRef.current?.click()}
-          onOpenAssetsModels={() => {
-            setAssetsTab("models");
-            setAssetsOpen(true);
-          }}
-          onOpenAssetsVmd={() => {
+          onOpenAssets={() => {
             setVmdPickMode("open");
-            setAssetsTab("vmd");
+            setAssetsTab("models");
             setAssetsOpen(true);
           }}
           onSaveActions={handleSaveActions}
@@ -2984,14 +2979,6 @@ function StudioShell() {
         open={assetsOpen}
         initialTab={assetsTab}
         onClose={() => setAssetsOpen(false)}
-        onUploadModel={() => {
-          setAssetsOpen(false);
-          pmxInputRef.current?.click();
-        }}
-        onUploadVmd={() => {
-          setAssetsOpen(false);
-          vmdInputRef.current?.click();
-        }}
         onImportModel={(id) => {
           setAssetsOpen(false);
           void handleImportModel(id);

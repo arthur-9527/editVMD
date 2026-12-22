@@ -443,11 +443,17 @@ async def _llm_json(prompt: str, timeout: float = LLM_TIMEOUT_SECONDS) -> str | 
     except Exception:  # noqa: BLE001 - 建不出就用进程 cwd
         cwd = Path.cwd()
 
+    try:
+        cli_settings = opt.cli_settings()
+    except RuntimeError:
+        return None
     opts = ClaudeAgentOptions(
         max_turns=1,
         allowed_tools=[],
         disallowed_tools=["Task", "Agent", "Bash", "Write", "Edit", "Read"],
         setting_sources=[],
+        settings=cli_settings,
+        stderr=opt._log_cli,
         permission_mode="dontAsk",
         cwd=str(cwd),
         env=opt.cli_env(),

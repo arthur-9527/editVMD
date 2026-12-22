@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WSL -> Windows x64 免安装目录，不生成安装程序。
+# WSL -> Windows x64 免安装目录和 NSIS 安装包，共用经自检的独立后端。
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/desktop-env.sh"
 desktop_env
@@ -53,11 +53,36 @@ for file in "$cache/$zip" "$cache"/*/"$zip"; do
 done
 [[ -n $runtime ]] || fail "缺少校验通过的 $zip，请设置 ELECTRON_CACHE 指向缓存目录"
 check_process yes
+require wslpath
+build_path=$("${ps[@]}" -NoProfile -NonInteractive -Command 'Write-Output "$env:LOCALAPPDATA\editvmd-build"')
+build_path=$(wslpath -u "${build_path//$'\r'/}")
+backend="$build_path/dist/editvmd-backend"
+WSLENV="${WSLENV:+$WSLENV:}EDITVMD_SOURCE/p" EDITVMD_SOURCE="$ROOT/backend" "${ps[@]}" -NoProfile -NonInteractive -Command '
+  $ErrorActionPreference="Stop"
+  $b="$env:LOCALAPPDATA\editvmd-build"
+  $src=$env:EDITVMD_SOURCE
+  if (!(Test-Path "$src\desktop.spec")) { throw "Missing backend source" }
+  $py="$b\cp311\Scripts\python.exe"
+  if (!(Test-Path $py)) { uv venv --python 3.11 "$b\cp311"; if ($LASTEXITCODE) {exit $LASTEXITCODE} }
+  uv pip install --python $py -r "$src\requirements-windows.txt"
+  if ($LASTEXITCODE) {exit $LASTEXITCODE}
+  & $py -I -m PyInstaller --log-level WARN --noconfirm --workpath "$b\work" --distpath "$b\dist" "$src\desktop.spec"
+  if ($LASTEXITCODE) {exit $LASTEXITCODE}
+  $env:PATH="$env:SystemRoot\System32;$env:SystemRoot"
+  & "$b\dist\editvmd-backend\editvmd-backend.exe" --self-test
+  exit $LASTEXITCODE
+' || fail 'Windows 独立后端构建或自检失败'
+[[ -s $backend/editvmd-backend.exe ]] || fail '找不到独立后端'
+mkdir -p "$STATE/windows"
+if [[ -e $STATE/windows/editvmd-backend ]]; then
+  mv -T "$STATE/windows/editvmd-backend" "$(mktemp -d "$STATE/previous-XXXXXXXX")/editvmd-backend"
+fi
+cp -r -- "$backend" "$STATE/windows/"
 export npm_config_offline=true COREPACK_ENABLE_NETWORK=0 CSC_IDENTITY_AUTO_DISCOVERY=false
 node -e 'require("node:child_process").execFileSync("bun",["run","build:desktop"],{cwd:process.argv[1],stdio:"inherit"})' "$FRONT"
 stage=$(mktemp -d "$out/.build-XXXXXXXX")
 echo "[editVMD] 临时目录：$stage"
-"$BIN/electron-builder" --projectDir "$FRONT" --win dir --x64 --publish never \
+"$BIN/electron-builder" --projectDir "$FRONT" --win dir nsis --x64 --publish never \
   --config.directories.output="$stage" --config.electronDist="$runtime" \
   --config.win.signAndEditExecutable=false --config.npmRebuild=false
 new="$stage/win-unpacked"
@@ -73,7 +98,7 @@ with (package / 'editVMD.exe').open('rb') as exe:
 with (package / 'resources/app.asar').open('rb') as f:
     _, size, _, length = struct.unpack('<IIII', f.read(16))
     root = json.loads(f.read(length))
-    for name in ('dist-electron/main.js', 'dist-electron/preload.cjs', 'dist/index.html'):
+    for name in ('dist-electron/main.js', 'dist-electron/runtime-log.js', 'dist-electron/preload.cjs', 'dist/index.html'):
         entry = root
         for part in name.split('/'):
             entry = entry['files'][part]
@@ -82,12 +107,25 @@ with (package / 'resources/app.asar').open('rb') as f:
             sys.exit('包内文件不一致：' + name)
         print('MATCH', name)
 PY
+setup="editVMD_Setup_$(node -p 'require(process.argv[1]).version' "$FRONT/package.json").exe"
+[[ -s $stage/$setup ]] || fail '缺少 NSIS 安装包'
+diff -qr "$STATE/windows/editvmd-backend" "$new/resources/editvmd-backend" || fail '后端资源不完整'
+WSLENV="${WSLENV:+$WSLENV:}EDITVMD_TEST_EXE/p" EDITVMD_TEST_EXE="$new/resources/editvmd-backend/editvmd-backend.exe" "${ps[@]}" -NoProfile -NonInteractive -Command '
+  $ErrorActionPreference="Stop"
+  $env:PATH="$env:SystemRoot\System32;$env:SystemRoot"
+  & $env:EDITVMD_TEST_EXE --self-test
+  exit $LASTEXITCODE
+' || fail '发布包自检失败'
 # 只切换打包目录，不动 D:\editvmd 下的其他文件。保留旧目录以便回退。
 check_process no
-if [[ -d $target/resources/python && ! -e $new/resources/python ]]; then
-  cp -a -- "$target/resources/python" "$new/resources/"
-fi
 if [[ -e $target ]]; then
+  # Only carry diagnostics into the portable build after the installer is sealed.
+  if [[ -d $target/log && ! -L $target/log ]]; then
+    mkdir -p "$new/log"
+    for logfile in "$target"/log/{desktop,backend,renderer}.log{,.1,.2,.3}; do
+      if [[ -f $logfile && ! -L $logfile ]]; then cp -- "$logfile" "$new/log/"; fi
+    done
+  fi
   mv -T -- "$target" "$stage/previous"
   echo "[editVMD] 旧版备份：$stage/previous"
 fi
@@ -95,5 +133,13 @@ if ! mv -T -- "$new" "$target"; then
   if [[ -d $stage/previous && ! -e $target ]]; then mv -T -- "$stage/previous" "$target"; fi
   fail '替换失败，请检查目录占用和备份'
 fi
-[[ -s $target/editVMD.exe && -s $target/resources/app.asar ]] || fail '最终产物不完整'
+[[ -s $target/editVMD.exe && -s $target/resources/app.asar && -s $target/resources/editvmd-backend/editvmd-backend.exe ]] || fail '最终产物不完整'
+mkdir -p "$FRONT/release"
+for file in "$setup" "$setup.blockmap"; do
+  [[ -s $stage/$file ]] || continue
+  if [[ -e $FRONT/release/$file ]]; then cp -- "$FRONT/release/$file" "$stage/previous-$file"; fi
+  cp -- "$stage/$file" "$FRONT/release/$file.tmp"
+  mv -T -- "$FRONT/release/$file.tmp" "$FRONT/release/$file"
+done
+echo "安装包：$FRONT/release/$setup"
 echo '免安装版已更新：D:\editvmd\win-unpacked\editVMD.exe（必须保留整个 win-unpacked 目录）'

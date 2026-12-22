@@ -52,6 +52,7 @@ from ..storage import (
     vmd_rel_path,
     write_vmd,
 )
+from ..upload_identity import lock_upload, package_digest
 from ..vmd_meta import parse_vmd_meta
 
 router = APIRouter(prefix="/api", tags=["assets"])
@@ -95,6 +96,44 @@ def storage_info() -> StorageInfo:
 # ---------------------------------------------------------------- 模型
 
 
+@router.get("/models/lookup")
+def lookup_model(sha256: str, pmx_sha256: str, session: Session = Depends(get_session)) -> ModelAssetOut | None:
+    result = _find_model(session, pmx_sha256, sha256)
+    if session.dirty:
+        session.commit()
+    return result
+
+
+def _find_model(session: Session, pmx_sha256: str, sha256: str) -> ModelAssetOut | None:
+    candidates = session.scalars(select(ModelAsset).where(ModelAsset.sha256 == pmx_sha256)).all()
+    result = None
+    for asset in candidates:
+        root = model_dir(asset.id)
+        entries = []
+        try:
+            for item in asset.manifest or []:
+                path = resolve_under(root, item['rel_path'])
+                stat = path.stat()
+                if not path.is_file() or stat.st_size != item['size']:
+                    break
+                # 缓存每个文件的摘要，旧清单或磁盘修改后按需补算。
+                if item.get('mtime_ns') != stat.st_mtime_ns or not item.get('digest'):
+                    item = dict(item, mtime_ns=stat.st_mtime_ns, digest=sha256_of(path))
+                entries.append(item)
+            else:
+                if not entries:
+                    continue
+                digest = package_digest(asset.pmx_file, ((e['rel_path'], e['digest']) for e in entries))
+                if entries != asset.manifest:
+                    asset.manifest = entries
+                if digest == sha256:
+                    result = _model_out(asset, reused=True)
+                    break
+        except OSError:
+            continue
+    return result
+
+
 @router.post("/models/upload", response_model=ModelAssetOut)
 def upload_model(payload: ModelUploadIn, session: Session = Depends(get_session)) -> ModelAssetOut:
     """上传 PMX 文件夹（保留相对目录结构）。"""
@@ -111,30 +150,19 @@ def upload_model(payload: ModelUploadIn, session: Session = Depends(get_session)
     if not pmx_rel:
         raise HTTPException(400, "所选文件夹里没有 .pmx 文件")
 
-    # ---------------------------------------------------------------- 查重
-    # 前端在发送前算好主 PMX 的 SHA-256，并带上总体积与文件数。
-    # 三者全部相同才认定为同一份模型 —— 只比 sha256 会误伤「同 PMX 换了贴图」
-    # 的情况，只比体积又太容易撞车。
-    # 命中则直接复用已有记录：不写盘、不插新行，省掉几十 MB 的传输。
-    if payload.pmx_sha256:
-        candidates = session.scalars(
-            select(ModelAsset).where(ModelAsset.sha256 == payload.pmx_sha256)
-        ).all()
-        for candidate in candidates:
-            if (
-                payload.size_bytes is not None
-                and candidate.size_bytes == payload.size_bytes
-                and payload.file_count is not None
-                and len(candidate.manifest or []) == payload.file_count
-            ):
-                # 校验磁盘还在（用户可能手工删过 storage 目录）
-                if model_dir(candidate.id).is_dir():
-                    return _model_out(candidate, reused=True)
+    pmx_rel = pmx_rel.replace('\\', '/')
+    files = [(f.rel_path.replace('\\', '/'), _decode_b64(f.data_base64, f.rel_path)) for f in payload.files]
+    hashes = {name: hashlib.sha256(data).hexdigest() for name, data in files}
+    if len(hashes) != len(files) or pmx_rel not in hashes:
+        raise HTTPException(400, '文件路径重复或主 PMX 缺失')
+    digest = package_digest(pmx_rel, hashes.items())
+    lock_upload(session, digest)
+    existing = _find_model(session, hashes[pmx_rel], digest)
+    if existing:
+        session.commit()
+        return existing
 
     model_id = uuid.uuid4().hex
-    files: list[tuple[str, bytes]] = [
-        (f.rel_path, _decode_b64(f.data_base64, f.rel_path)) for f in payload.files
-    ]
 
     target, manifest, total = save_model_files(model_id, files)
     try:
@@ -146,6 +174,9 @@ def upload_model(payload: ModelUploadIn, session: Session = Depends(get_session)
         delete_model_dir(model_id)
         raise HTTPException(400, f"主 PMX 不在上传文件中：{pmx_rel}")
 
+    for item in manifest:
+        path = resolve_under(target, item['rel_path'])
+        item.update(digest=hashes[item['rel_path']], mtime_ns=path.stat().st_mtime_ns)
     asset = ModelAsset(
         id=model_id,
         name=payload.name or pmx_abs.stem,
@@ -155,7 +186,7 @@ def upload_model(payload: ModelUploadIn, session: Session = Depends(get_session)
         bone_count=payload.bone_count,
         morph_count=payload.morph_count,
         size_bytes=total,
-        sha256=sha256_of(pmx_abs),
+        sha256=hashes[pmx_rel],
     )
     session.add(asset)
     session.commit()
@@ -217,21 +248,26 @@ def _vmd_out(asset: VmdAsset) -> VmdAssetOut:
     return VmdAssetOut.model_validate(asset)
 
 
+@router.get("/vmd/lookup")
+def lookup_vmd(sha256: str, session: Session = Depends(get_session)) -> VmdAssetOut | None:
+    for asset in session.scalars(select(VmdAsset).where(VmdAsset.sha256 == sha256)):
+        path = resolve_under(settings.storage_root, asset.rel_path)
+        if path.is_file() and sha256_of(path) == sha256:
+            return _vmd_out(asset).model_copy(update={'reused': True})
+    return None
+
+
 @router.post("/vmd/upload", response_model=VmdAssetOut)
 def upload_vmd(payload: VmdUploadIn, session: Session = Depends(get_session)) -> VmdAssetOut:
     data = _decode_b64(payload.data_base64, "VMD")
     if not data:
         raise HTTPException(400, "空文件")
 
-    # ---------------------------------------------------------------- 查重
-    # VMD 是单文件，直接用内容 SHA-256 判定即可（客户端可预先算好传来，
-    # 省掉一次落盘后再读一遍）。命中则复用已有记录、不写盘。
-    digest = payload.sha256 or hashlib.sha256(data).hexdigest()
-    existing = session.scalars(
-        select(VmdAsset).where(VmdAsset.sha256 == digest)
-    ).first()
-    if existing is not None and resolve_under(settings.storage_root, existing.rel_path).is_file():
-        return VmdAssetOut.model_validate(existing).model_copy(update={"reused": True})
+    digest = hashlib.sha256(data).hexdigest()
+    lock_upload(session, digest)
+    existing = lookup_vmd(digest, session)
+    if existing:
+        return existing
 
     asset_id = uuid.uuid4().hex
     path = write_vmd(asset_id, data)

@@ -40,6 +40,8 @@ from sqlalchemy.orm import Session
 from ..config import settings
 from ..db import SessionLocal, get_session
 from ..models import VideoAsset
+from ..upload_identity import lock_upload
+from ..storage import sha256_of
 from ..schemas import VideoAssetOut, VideoUploadIn
 from ..storage import (
     PathEscapeError,
@@ -200,6 +202,24 @@ def ranged_video_response(path: Path, request: Request) -> Response:
 # ---------------------------------------------------------------- 列表 / 预览
 
 
+@router.get("/capture/videos/lookup")
+def lookup_video(sha256: str, session: Session = Depends(get_session)) -> VideoAssetOut | None:
+    rows = session.scalars(select(VideoAsset).where(
+        VideoAsset.session_id.is_(None), VideoAsset.origin == 'uploaded', VideoAsset.sha256 == sha256,
+    ).order_by(VideoAsset.created_at.desc())).all()
+    # 历史重复项优先选有动作的，其次选转换中的，不改已有引用。
+    def priority(row: VideoAsset) -> int:
+        if row.status == 'ready' and _capture_action_file(row.id):
+            return 0
+        return 1 if row.status == 'converting' else 2
+
+    for row in sorted(rows, key=priority):
+        path = _capture_video_file(row)
+        if path and sha256_of(path) == sha256:
+            return _out(row).model_copy(update={'reused': True})
+    return None
+
+
 @router.get("/capture/videos", response_model=list[VideoAssetOut])
 def list_videos(session: Session = Depends(get_session)) -> list[VideoAssetOut]:
     """只列**参考视频窗口上传**的视频；AI 生成的视频不在此列。"""
@@ -277,9 +297,13 @@ def upload_video(payload: VideoUploadIn, session: Session = Depends(get_session)
     if payload.duration_ms and payload.duration_ms > settings.video_max_seconds * 1000:
         raise HTTPException(400, f"视频过长（超过 {settings.video_max_seconds}s）")
 
+    digest = hashlib.sha256(data).hexdigest()
+    lock_upload(session, digest)
+    existing = lookup_video(digest, session)
+    if existing:
+        return existing
     asset_id = uuid.uuid4().hex
     write_capture_video(asset_id, data)
-    digest = hashlib.sha256(data).hexdigest()
     name = (payload.name or "").strip() or f"参考视频 {asset_id[:6]}"
 
     asset = VideoAsset(
@@ -400,6 +424,8 @@ def delete_video_asset(video_id: str, session: Session = Depends(get_session)) -
     """删除视频，并**连带删除**它生成的动作文件。"""
     asset = _get_capture_video(session, video_id)
 
+    if asset.status == 'converting':
+        raise HTTPException(409, '视频正在转换，完成后才能删除')
     rel_video = asset.rel_path
     had_action = _capture_action_file(video_id) is not None
 

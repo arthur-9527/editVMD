@@ -30,6 +30,12 @@ def _status(ref: str, start: bool) -> str:
             media.convert_video(ref, session)
             return 'converting'
         if asset.status != 'converting':
+            # ★ 区分「结果丢失」与「转换失败」：失败时把后端记录的
+            #   安全原因（asset.error，如依赖缺失）透传给用户；无记录
+            #   （资源被移除 / 状态异常）才回落到通用文案。
+            reason = (getattr(asset, 'error', None) or '').strip()
+            if asset.status == 'failed' and reason:
+                raise MediaError(f'动捕失败：{reason}')
             raise MediaError('视频动捕失败或结果已移除，请检查视频窗口')
         return asset.status
 
@@ -45,8 +51,11 @@ async def capture(ref: str):
 
 
 def _frames(path: Path, images: bool):
-    import cv2
-    import numpy as np
+    try:
+        import cv2
+        import numpy as np
+    except (ImportError, OSError):
+        raise MediaError('视频分析需要 OpenCV 依赖（未安装或加载失败），请检查后端依赖安装后重试') from None
 
     video = cv2.VideoCapture(str(path))
     tiles, frames = [], []

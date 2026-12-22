@@ -17,6 +17,7 @@
  */
 
 import { blobToBase64, bytesToBase64, del, getBytes, getJson, patchJson, postJson, putJson } from "./api.ts";
+import { contentDigest, modelFingerprint } from "./fingerprints.ts";
 
 // ---------------------------------------------------------------- 类型
 
@@ -98,17 +99,14 @@ export async function uploadModelFolder(
   const pmx = files.find((f) => f.name.toLowerCase().endsWith(".pmx"));
   if (!pmx) throw new Error("所选文件夹里没有 .pmx 文件");
 
-  const payloadFiles = await Promise.all(
-    files.map(async (f) => ({
-      rel_path: relativePathOf(f),
-      data_base64: await blobToBase64(f),
-    })),
-  );
-
-  // ★ 查重指纹：只对主 PMX 算 SHA-256（几十 MB 的模型也算得动），
-  //   再配合总体积与文件数，避免「同 PMX 换贴图」被误判成同一份。
-  const pmx_sha256 = await sha256Hex(await pmx.arrayBuffer());
-  const size_bytes = files.reduce((n, f) => n + f.size, 0);
+  const entries = files.map(file => ({ file, path: relativePathOf(file) }));
+  const query = new URLSearchParams(await modelFingerprint(relativePathOf(pmx), entries));
+  const existing = await getJson<ModelAsset | null>(`/models/lookup?${query}`);
+  if (existing) return existing;
+  const payloadFiles = [];
+  for (const { file, path } of entries) {
+    payloadFiles.push({ rel_path: path, data_base64: await blobToBase64(file) });
+  }
 
   return postJson<ModelAsset>("/models/upload", {
     name: meta?.name,
@@ -116,9 +114,6 @@ export async function uploadModelFolder(
     bone_count: meta?.boneCount,
     morph_count: meta?.morphCount,
     files: payloadFiles,
-    pmx_sha256,
-    size_bytes,
-    file_count: files.length,
   });
 }
 
@@ -179,9 +174,10 @@ export async function uploadVmd(
   bytes: Uint8Array | ArrayBuffer,
   opts?: { modelId?: string; dataBase64?: string },
 ): Promise<VmdAsset> {
+  const sha256 = contentDigest(bytes);
+  const existing = await getJson<VmdAsset | null>(`/vmd/lookup?sha256=${sha256}`);
+  if (existing) return existing;
   const data_base64 = opts?.dataBase64 ?? bytesToBase64(bytes);
-  // ★ 先在本地算内容哈希，服务端据此查重（相同就不必再存一份）
-  const sha256 = await sha256Hex(toArrayBuffer(bytes));
   return postJson<VmdAsset>("/vmd/upload", { name, data_base64, model_id: opts?.modelId, sha256 });
 }
 

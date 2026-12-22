@@ -126,6 +126,12 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
   const [boundMentions, setBoundMentions] = useState<Binding[]>([]);
   const [mentionError, setMentionError] = useState('');
   const [uploadingVideo, setUploadingVideo] = useState(false);
+  const [reusedVideo, setReusedVideo] = useState('');
+  useEffect(() => {
+    if (!reusedVideo) return;
+    const timer = window.setTimeout(() => setReusedVideo(''), 3500);
+    return () => window.clearTimeout(timer);
+  }, [reusedVideo]);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
   /** 键盘当前高亮项（在过滤后的候选数组里的下标） */
   const [activeIndex, setActiveIndex] = useState(0);
@@ -341,9 +347,11 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
   const handleVideoUpload = useCallback(async (file: File) => {
     if (uploadingVideo) return;
     setUploadingVideo(true);
+    setReusedVideo('');
     setMentionError('');
     try {
       const asset = await uploadReferenceVideo(file);
+      if (asset.reused) setReusedVideo(asset.name);
       const candidate = videoMentions([asset])[0];
       if (candidate) {
         const token = `@${candidate.label} `;
@@ -490,7 +498,14 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
       {/* 错误条 */}
       {state.error && (
         <div className="flex shrink-0 items-start gap-1.5 border-t border-danger/30 bg-danger/10 px-2 py-1 text-[10.5px] leading-snug text-danger">
-          <span className="min-w-0 flex-1">请求未完成，请检查连接后重试。</span>
+          <span className="min-w-0 flex-1">
+            {state.error === 'HTTP 409' ? '上一轮 AI 请求尚未结束，请稍后重试。'
+              : state.error === 'HTTP 503' ? 'AI 服务不可用（503），请检查 AI 配置。'
+              : /^HTTP [45]\d\d$/.test(state.error) ? `AI 请求失败（${state.error}）。`
+              : /Failed to fetch|NetworkError/.test(state.error) ? '无法连接应用后端，请检查服务是否运行。'
+              : state.error.startsWith('AI 连接异常') ? 'AI 会话连接异常，请查看后端日志。'
+              : 'AI 请求未完成，请查看后端日志。'}
+          </span>
           <button type="button" onClick={clearError} className="shrink-0 hover:text-fg">
             ✕
           </button>
@@ -503,6 +518,8 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
           打开历史面板时不显示（让位给列表）。 */}
       {!showHistory && (
         <div className="shrink-0 border-t border-line p-2">
+          {uploadingVideo && <div role="status" className="mb-1 text-xs text-dim">正在检查视频，未找到时将自动上传…</div>}
+          {reusedVideo && <div role="status" className="mb-1 truncate text-xs text-accent">已复用「{reusedVideo}」</div>}
           {mentionError && <div role="alert" className="mb-1 text-xs text-warn">{mentionError}</div>}
           {/* ★ 浮层定位在输入框上方：容器 relative，浮层 absolute bottom-full */}
           <div className="relative">

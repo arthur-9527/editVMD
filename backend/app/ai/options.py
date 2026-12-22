@@ -10,12 +10,7 @@
     - 0.2.93 自带 bundled CLI（_bundled/claude = 2.1.167），没有这段校验，
       且无需本机再装 claude；SDK 会优先使用 bundled（见 subprocess_cli._find_cli）。
 
-★ 字段说明（0.2.93 实测）：
-  0.2.93 的 `ClaudeAgentOptions` **已经**有 `setting_sources` / `effort`，
-  但为了与旧写法/旧版本兼容，这里仍用等价写法：
-
-    setting_sources=["project"]  →  extra_args={"setting-sources": ""}
-    effort="medium"              →  （暂不使用，走 CLI 默认）
+桌面版只从应用专属 settings.json 提取允许的字段，不继承用户或工作区的工具权限。
 
 侧边栏和骨骼映射通过 LiteLLM Proxy 的 /v1/messages 接口调用模型。
 网关地址、模型别名与认证信息只传给 CLI 子进程。
@@ -23,7 +18,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import tempfile
 import os
 import re
 from pathlib import Path
@@ -60,13 +57,56 @@ def configuration_error() -> str | None:
     return None
 
 
+# 模板随 Python 模块打包，不依赖安装目录可写，也不保存模型或凭据。
+_DEFAULT_SETTINGS = {"autoMemoryEnabled": False}
+
+
+def desktop_settings() -> dict[str, bool]:
+    directory = Path(os.environ["CLAUDE_CONFIG_DIR"])
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "settings.json"
+    # 即使已有配置，CLI 仍需在此目录写会话状态。
+    with tempfile.TemporaryFile(dir=directory):
+        pass
+    try:
+        with path.open("x", encoding="utf-8") as f:
+            json.dump(_DEFAULT_SETTINGS, f, indent=2)
+    except FileExistsError:
+        pass
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError("Claude settings.json 必须是 JSON 对象")
+    result = _DEFAULT_SETTINGS.copy()
+    for key in result:
+        if key in data:
+            if not isinstance(data[key], bool):
+                raise ValueError(f"Claude settings.json 的 {key} 必须是布尔值")
+            result[key] = data[key]
+    return result
+
+
+def cli_settings() -> str | None:
+    if os.getenv("EDITVMD_DESKTOP") == "1" and os.getenv("CLAUDE_CONFIG_DIR"):
+        try:
+            return json.dumps(desktop_settings())
+        except (OSError, ValueError) as exc:
+            _log.warning("cli_config_error", exc_info=True)
+            raise RuntimeError("请检查应用 .claude/settings.json 格式和目录读写权限") from exc
+    return None
+
+
 def cli_env() -> dict[str, str]:
     """覆盖 CLI 继承的认证和模型设置，避免使用其他服务的密钥。"""
     if error := configuration_error():
         raise RuntimeError(error)
-    _CLAUDE_DIR.mkdir(parents=True, exist_ok=True)
+    # ★ 尊重外部指定的 CLAUDE_CONFIG_DIR（desktop 自检 / 容器部署会先设置它），
+    #   仅在未设置时才创建并使用仓库内默认目录，避免污染用户配置目录。
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if not config_dir:
+        _CLAUDE_DIR.mkdir(parents=True, exist_ok=True)
+        config_dir = str(_CLAUDE_DIR)
     return {
-        "CLAUDE_CONFIG_DIR": os.environ.get("CLAUDE_CONFIG_DIR", str(_CLAUDE_DIR)),
+        "CLAUDE_CONFIG_DIR": config_dir,
         "ANTHROPIC_BASE_URL": settings.ai_base_url,
         "ANTHROPIC_MODEL": settings.ai_model,
         "ANTHROPIC_SMALL_FAST_MODEL": settings.ai_model,
@@ -98,7 +138,22 @@ def build_system_append(workdir: Path | None = None) -> str:
 
 def _log_cli(line: str) -> None:
     """CLI 的 stderr 统一走 logging，便于排查认证 / 网关问题。"""
-    _log.warning("[ClaudeCLI] %s", line)
+    if os.getenv("EDITVMD_DESKTOP") != "1":
+        _log.warning("[ClaudeCLI] %s", line)
+        return
+    text = line.lower()
+    for phrase, category in (("no conversation found", "missing_session"),
+                             ("git bash", "git_bash"), ("git-bash", "git_bash"),
+                             ("option", "cli_option"), ("settings.json", "settings"),
+                             ("eacces", "permission"), ("eperm", "permission"),
+                             ("enoent", "missing_file"), ("invalid model", "model"),
+                             ("authentication", "auth")):
+        if phrase in text:
+            break
+    else:
+        category = "unknown"
+    from ..desktop_log import event
+    event("cli_stderr", code=category)
 
 
 # 禁止派生的工具（后台子 agent 入口）
@@ -318,8 +373,9 @@ def build_options(
         "cwd": Path(cwd) if cwd is not None else Path(settings.ai_workdir),
         # 只加载我们显式给的 MCP，不让 CLI 自行读 .mcp.json
         "strict_mcp_config": True,
-        # 不加载 project / user 的 settings（等价参考项目的 setting_sources）
-        "extra_args": {"setting-sources": ""},
+        # 会话目录可能包含外部文件，不从中加载项目级 hooks / 权限。
+        "setting_sources": [],
+        "settings": cli_settings(),
         "stderr": _log_cli,
         # ★ append 必须是**会话无关的常量**（见 prompts.build_static_prefix），
         #   否则供应商的前缀缓存跨会话失效。当前模型 / 片段 / 帧 / 工作目录

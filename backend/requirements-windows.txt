@@ -1,0 +1,20 @@
+# Windows x64 desktop build only (CPython 3.11). SQLite, no PostgreSQL server.
+# MCP needs a newer Uvicorn/Starlette than the server's pinned stack.
+pyinstaller==6.16.0
+fastapi==0.115.14
+uvicorn==0.34.3
+sqlalchemy==2.0.50
+pydantic-settings==2.12.0
+python-dotenv==1.2.1
+Pillow==12.0.0
+claude-agent-sdk==0.2.93
+mcp>=1.23,<2
+requests>=2.31,<3
+numpy==1.26.4
+onnxruntime==1.22.1
+tokenizers==0.21.4
+pygltflib==1.16.5
+pymeshio==3.0.1
+# Required even though platform.machine() returns AMD64 on Windows.
+mediapipe==0.10.21
+opencv-contrib-python==4.11.0.86

@@ -257,6 +257,7 @@ class VideoUploadIn(BaseModel):
 
 
 class VideoAssetOut(BaseModel):
+    reused: bool = False
     id: str
     name: str
     origin: Literal["uploaded", "generated"]

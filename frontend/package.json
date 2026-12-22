@@ -19,7 +19,7 @@
     "build:desktop": "tsc -b && vite build --mode desktop && pnpm electron:compile",
     "package:desktop": "pnpm build:desktop && electron-builder",
     "package:desktop:linux": "pnpm build:desktop && electron-builder --linux AppImage deb",
-    "package:desktop:win": "pnpm build:desktop && electron-builder --win nsis",
+    "package:desktop:win": "bash ../scripts/build-win.sh",
     "package:desktop:mac": "pnpm build:desktop && electron-builder --mac dmg",
     "test:vmd": "node --experimental-strip-types --test tests/vmd-roundtrip.test.mts",
     "test:ops": "node --experimental-strip-types --test tests/clip-ops.test.mts",
@@ -33,6 +33,7 @@
     "test:ai": "node --experimental-strip-types --test tests/ai-*.test.mts tests/motion-*.test.mts"
   },
   "dependencies": {
+    "@noble/hashes": "1.8.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "lucide-react": "^1.77.0",
@@ -74,20 +75,35 @@
       "dist-electron/**/*",
       "package.json"
     ],
-    "extraResources": [
-      {
-        "from": "../backend",
-        "to": "backend",
-        "filter": ["**/*", "!**/.venv/**", "!**/__pycache__/**", "!**/.env"]
-      }
-    ],
     "linux": {
-      "target": ["AppImage", "deb"],
+      "extraResources": [
+        {
+          "from": "../backend/app",
+          "to": "backend/app",
+          "filter": [
+            "**/*",
+            "!**/__pycache__/**",
+            "!**/.env"
+          ]
+        }
+      ],
+      "target": [
+        "AppImage",
+        "deb"
+      ],
       "category": "Utility",
       "maintainer": "dev@editvmd.local"
     },
     "win": {
-      "target": ["nsis"],
+      "extraResources": [
+        {
+          "from": "../.run/windows/editvmd-backend",
+          "to": "editvmd-backend"
+        }
+      ],
+      "target": [
+        "nsis"
+      ],
       "icon": "build/icon.ico",
       "artifactName": "editVMD_Setup_${version}.${ext}"
     },
@@ -99,7 +115,20 @@
       "shortcutName": "editVMD"
     },
     "mac": {
-      "target": ["dmg"]
+      "extraResources": [
+        {
+          "from": "../backend/app",
+          "to": "backend/app",
+          "filter": [
+            "**/*",
+            "!**/__pycache__/**",
+            "!**/.env"
+          ]
+        }
+      ],
+      "target": [
+        "dmg"
+      ]
     }
   }
 }
