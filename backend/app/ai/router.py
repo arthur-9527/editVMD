@@ -45,6 +45,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 
 from ..config import settings
+from . import model_check
 from . import options as opt
 from . import store
 from .manager import AISessionManager
@@ -165,6 +166,26 @@ async def shutdown_manager() -> None:
         _manager = None
 
 
+# ---------------------------------------------------------------- 模型自检推送
+
+# 记录最近一条 SSE 所在的事件循环，供后台自检线程把状态变化调度回循环内广播。
+_stream_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _publish_model_check(check: dict[str, Any]) -> None:
+    """自检状态变化时经 SSE 推给所有在线客户端（无循环连接时静默跳过）。"""
+    loop = _stream_loop
+    if loop is None or loop.is_closed():
+        return
+    try:
+        asyncio.run_coroutine_threadsafe(_hub("system:model_check", {"model_check": check}), loop)
+    except RuntimeError:
+        pass
+
+
+model_check.set_notifier(_publish_model_check)
+
+
 def _db_diagnostics() -> dict[str, Any]:
     """镜像库诊断信息：schema 版本 + 最近一次写/读失败。
 
@@ -186,18 +207,23 @@ def _db_diagnostics() -> dict[str, Any]:
 def availability() -> dict[str, Any]:
     """统一的可用性判断（REST 与 SSE 共用）。"""
     diag = _db_diagnostics()
+    # 模型视觉自检状态（公开视图，不含指纹 / 密钥 / 上游内容）。
+    check = model_check.state(settings)
 
     if not settings.ai_enabled:
-        return {"enabled": False, "available": False, "error": "AI 已在配置中禁用", **diag}
+        return {"enabled": False, "available": False, "error": "AI 已在配置中禁用",
+                "model_check": check, **diag}
     if not opt.sdk_available():
         return {
             "enabled": True,
             "available": False,
             "error": "未安装 claude-agent-sdk，请执行 scripts/setup-ai.sh",
+            "model_check": check,
             **diag,
         }
     if error := opt.configuration_error():
-        return {"enabled": True, "available": False, "error": error, **diag}
+        return {"enabled": True, "available": False, "error": error,
+                "model_check": check, **diag}
     return {
         "enabled": True,
         "available": True,
@@ -207,6 +233,7 @@ def availability() -> dict[str, Any]:
         "workdir": str(settings.ai_workdir),
         "permission_mode": settings.ai_permission_mode,
         "max_turns": settings.ai_max_turns,
+        "model_check": check,
         **diag,
     }
 
@@ -443,6 +470,10 @@ async def ai_stream(client_id: str) -> StreamingResponse:
     """
     if not client_id:
         raise HTTPException(400, "client_id 不能为空")
+
+    # 记录事件循环：模型自检后台线程完成后经它把状态推给客户端。
+    global _stream_loop
+    _stream_loop = asyncio.get_running_loop()
 
     manager = get_manager()
 

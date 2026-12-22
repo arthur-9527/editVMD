@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
 from .. import system_config
+from ..ai import model_check
 from ..config import settings
 
 
@@ -42,8 +43,21 @@ async def put_system_config(request: Request) -> dict[str, Any]:
     except ValueError:
         raise HTTPException(400, "需要有效的 JSON 对象") from None
     try:
-        return await run_in_threadpool(system_config.apply_updates, settings, body)
+        snapshot, ai_changed = await run_in_threadpool(system_config.apply_updates_ex, settings, body)
     except system_config.SystemConfigError as exc:
         raise HTTPException(400, str(exc)) from None
     except (OSError, UnicodeError):
         raise HTTPException(500, "保存配置失败，请检查存储目录权限") from None
+    if ai_changed:
+        # AI 连接项确实变化：后台自动做一次视觉自检（网络请求不占配置锁）。
+        model_check.start_check(settings)
+    return snapshot
+
+
+@router.post("/config/check")
+async def post_check_system_config() -> dict[str, Any]:
+    """手动重测**已保存**的配置；不接受请求体，沿用路由级来源校验。"""
+    try:
+        return await run_in_threadpool(model_check.perform_check, settings)
+    except (OSError, UnicodeError):
+        raise HTTPException(500, "自检结果保存失败，请检查存储目录权限") from None

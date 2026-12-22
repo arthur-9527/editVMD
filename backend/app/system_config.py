@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 
 SECRET_KEYS = ('ai_api_key', 'metaso_api_key', 'animchar_api_key')
 CONFIG_KEYS = ('ai_base_url', 'ai_model', *SECRET_KEYS)
+# AI 连接三要素：其中任何一项「实际变化」才需要重新做模型视觉自检。
+AI_CHECK_KEYS = ('ai_base_url', 'ai_model', 'ai_api_key')
 _lock = threading.Lock()
 
 
@@ -89,10 +91,50 @@ def public_snapshot(settings: Any) -> dict[str, Any]:
 
 def apply_updates(settings: Any, body: Any) -> dict[str, Any]:
     """在同一锁内校验并合并。先原子替换文件，成功后才更新运行时设置。"""
+    snapshot, _ = _apply(settings, body)
+    return snapshot
+
+
+def apply_updates_ex(settings: Any, body: Any) -> tuple[dict[str, Any], bool]:
+    """同 apply_updates，额外返回「AI 连接项是否实际变化」。
+
+    ★ 只有 ai_base_url / ai_model / ai_api_key 的**真实**变化才算（提交与当前
+      相同的值、或只改秘塔 / AnimChar 等无关 Key 都不算），调用方据此决定是否
+      触发模型视觉自检；自检的网络请求不在本模块、也不在配置锁内执行。
+    """
+    return _apply(settings, body)
+
+
+def ai_config_snapshot(settings: Any) -> tuple[str, str, str]:
+    """在同一把锁内取出 AI 连接三要素，保证自检不会拿到混搭配置。"""
+    with _lock:
+        return (str(getattr(settings, 'ai_base_url', '') or ''),
+                str(getattr(settings, 'ai_model', '') or ''),
+                str(getattr(settings, 'ai_api_key', '') or ''))
+
+
+def _ai_changed(settings: Any, changes: dict[str, str]) -> bool:
+    return any(key in changes and changes[key] != getattr(settings, key, '')
+               for key in AI_CHECK_KEYS)
+
+
+def _invalidate_model_check(settings: Any) -> None:
+    """AI 连接项变化即作废旧自检结果；失败只记日志，不影响本次保存。"""
+    try:
+        # 延迟导入：config 模块末尾会 import 本模块，顶层互相引用会成环。
+        from .ai import model_check
+
+        model_check.invalidate(settings)
+    except Exception:  # noqa: BLE001
+        logging.getLogger(__name__).warning('模型自检结果作废失败', exc_info=True)
+
+
+def _apply(settings: Any, body: Any) -> tuple[dict[str, Any], bool]:
     with _lock:
         changes = plan_update(settings, body)
         if not changes:
-            return public_snapshot(settings)
+            return public_snapshot(settings), False
+        ai_changed = _ai_changed(settings, changes)
         path = config_file_path(settings.storage_root)
         merged = {**_read(path), **changes}
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -107,4 +149,6 @@ def apply_updates(settings: Any, body: Any) -> dict[str, Any]:
             raise
         for name, value in changes.items():
             setattr(settings, name, value)
-        return public_snapshot(settings)
+        if ai_changed:
+            _invalidate_model_check(settings)
+        return public_snapshot(settings), ai_changed

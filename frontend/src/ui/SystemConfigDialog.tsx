@@ -1,7 +1,8 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Dialog } from "radix-ui";
 import { useAI } from "../ai/store.tsx";
-import { ApiError, getJson, putJson } from "../io/api.ts";
+import type { AIModelCheck } from "../ai/types.ts";
+import { ApiError, getJson, postJson, putJson } from "../io/api.ts";
 import { Button } from "./primitives/Button.tsx";
 import { Field } from "./primitives/Field.tsx";
 
@@ -28,12 +29,39 @@ function SecretField({ name, label, config }: { name: Secret; label: string; con
   );
 }
 
+/** 自检结果块：与「配置已保存」分开呈现；失败用 role=alert。 */
+function ModelCheckView({ check }: { check: AIModelCheck }) {
+  if (check.status === "checking") {
+    return <p role="status" className="mt-3 text-dim">视觉自检进行中…</p>;
+  }
+  if (check.status === "ok") {
+    return (
+      <p role="status" className="mt-3 text-emerald-400">
+        视觉自检通过{typeof check.duration_ms === "number" ? `（${check.duration_ms} ms）` : ""}。
+      </p>
+    );
+  }
+  if (check.status === "failed") {
+    return (
+      <p role="alert" className="mt-3 text-danger">
+        视觉自检失败：{check.error || "模型响应异常"}
+      </p>
+    );
+  }
+  return null;
+}
+
 function ConfigForm({ onClose }: { onClose: () => void }) {
-  const { refreshStatus } = useAI();
+  const { state, refreshStatus } = useAI();
   const [config, setConfig] = useState<SystemConfig | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
+  /** 表单被编辑过：已保存配置对应的自检结果对当前输入不再可信，先隐藏 */
+  const [edited, setEdited] = useState(false);
+  const [retesting, setRetesting] = useState(false);
+  const complete = Boolean(config?.ai_base_url && config.ai_model && config.ai_api_key_set);
+  const checking = retesting || state.status.model_check?.status === "checking";
 
   useEffect(() => {
     let alive = true;
@@ -65,13 +93,34 @@ function ConfigForm({ onClose }: { onClose: () => void }) {
       setConfig(result);
       form.reset();
       setSaved(true);
-      void refreshStatus().catch(() => setError("AI 状态刷新失败，请重新加载编辑器。"));
+      // AI 连接项变化时后端已作废旧自检并自动重测：本地结果清空，改看 store 推送。
+      await refreshStatus().catch(() => setError("AI 状态刷新失败，请重新加载编辑器。"));
+      setEdited(false);
     } catch (reason) {
       setError(reason instanceof ApiError ? reason.message : "保存失败，请检查后端连接。");
     } finally {
       setSaving(false);
     }
   }
+
+  /** 手动重测**已保存**的配置（POST /system/config/check，不带请求体）。 */
+  async function retest() {
+    if (!complete || edited || saving || checking) return;
+    setRetesting(true);
+    setError("");
+    setSaved(false);
+    try {
+      await postJson<AIModelCheck>("/system/config/check", {});
+      await refreshStatus();
+    } catch (reason) {
+      setError(reason instanceof ApiError ? reason.message : "自检失败，请检查后端连接。");
+    } finally {
+      setRetesting(false);
+    }
+  }
+
+  const check: AIModelCheck | null = edited || !complete ? null
+    : checking ? { status: "checking" } : state.status.model_check ?? null;
 
   return (
     <Dialog.Root open onOpenChange={(next) => { if (!next && !saving) onClose(); }}>
@@ -85,7 +134,13 @@ function ConfigForm({ onClose }: { onClose: () => void }) {
           <Dialog.Description className="mb-4 mt-1 text-dim">
             配置保存在后端，对新会话和新任务生效。已保存的密钥不会回显。
           </Dialog.Description>
-          <form onSubmit={save} onChange={() => { setSaved(false); setError(""); }} autoComplete="off">
+          <form onSubmit={save}
+            onChange={(event) => {
+              setSaved(false);
+              setError("");
+              if (event.target instanceof HTMLInputElement && event.target.name.startsWith("ai_")) setEdited(true);
+            }}
+            autoComplete="off">
             {config ? (
               <fieldset key={JSON.stringify(config)} disabled={saving} className="space-y-3 text-dim">
                 <label className="block space-y-1.5">
@@ -97,15 +152,19 @@ function ConfigForm({ onClose }: { onClose: () => void }) {
                   <Field name="ai_model" defaultValue={config.ai_model} placeholder="输入网关中的模型名称" />
                 </label>
                 <SecretField name="ai_api_key" label="AI API Key" config={config} />
-                <p className="text-[11px]">更换接口地址时，请重新填写对应的 AI API Key。</p>
+                <p className="text-[11px]">更换接口地址时，请重新填写对应的 AI API Key。保存新的 AI 配置后会发送一张测试图，检测连接和视觉能力。</p>
                 <div className="h-px bg-line" />
                 <SecretField name="metaso_api_key" label="秘塔（Metaso）API Key" config={config} />
                 <SecretField name="animchar_api_key" label="AnimChar API Key" config={config} />
               </fieldset>
             ) : !error && <p role="status">正在读取配置…</p>}
             {saved && <p role="status" className="mt-3 text-emerald-400">配置已保存。</p>}
+            {check && <ModelCheckView check={check} />}
             {error && <p role="alert" className="mt-3 text-danger">{error}</p>}
             <footer className="mt-5 flex justify-end gap-2 border-t border-line pt-3">
+              <Button onClick={() => void retest()} disabled={!complete || edited || saving || checking}>
+                {checking ? "检测中…" : "检测模型"}
+              </Button>
               <Button onClick={onClose} disabled={saving}>关闭</Button>
               <Button type="submit" variant="primary" disabled={!config || saving}>
                 {saving ? "保存中…" : "保存配置"}

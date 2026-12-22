@@ -434,10 +434,17 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
         </div>
       </div>
 
-      {/* 不可用提示 */}
+      {/* 不可用提示：优先展示后端给出的安全原因（不含密钥 / 上游原文），并按 alert 播报 */}
       {!available && (
-        <div className="shrink-0 border-b border-warn/30 bg-warn/10 px-2 py-1.5 text-[10.5px] leading-relaxed text-warn">
-          AI 暂不可用，请检查服务配置。
+        <div role="alert" className="shrink-0 border-b border-warn/30 bg-warn/10 px-2 py-1.5 text-[10.5px] leading-relaxed text-warn">
+          {state.status.error?.trim() || "AI 暂不可用，请检查服务配置。"}
+        </div>
+      )}
+
+      {/* 模型视觉自检未通过：复用「未配置」警示样式；仅提示，不拦截对话、不改变可用性 */}
+      {state.status.model_check?.status === "failed" && (
+        <div role="alert" className="shrink-0 border-b border-warn/30 bg-warn/10 px-2 py-1.5 text-[10.5px] leading-relaxed text-warn">
+          视觉自检未通过：{state.status.model_check.error || "模型响应异常"}
         </div>
       )}
 
@@ -497,7 +504,7 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
 
       {/* 错误条 */}
       {state.error && (
-        <div className="flex shrink-0 items-start gap-1.5 border-t border-danger/30 bg-danger/10 px-2 py-1 text-[10.5px] leading-snug text-danger">
+        <div role="alert" className="flex shrink-0 items-start gap-1.5 border-t border-danger/30 bg-danger/10 px-2 py-1 text-[10.5px] leading-snug text-danger">
           <span className="min-w-0 flex-1">
             {state.error === 'HTTP 409' ? '上一轮 AI 请求尚未结束，请稍后重试。'
               : state.error === 'HTTP 503' ? 'AI 服务不可用（503），请检查 AI 配置。'

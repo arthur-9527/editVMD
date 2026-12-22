@@ -97,8 +97,24 @@ export interface AISessionMeta {
   is_running?: boolean;
 }
 
-/** /api/ai/status + WS 握手返回 */
+/**
+ * 模型视觉自检状态（GET /api/ai/status 与 SSE `system:model_check` 推送）。
+ *
+ * ★ 与「已保存配置」分开：后端只在 AI 连接项实际变化时作废旧结果并重新自检；
+ *   失败原因是后端固定的安全文案，不含上游响应原文或密钥。
+ */
+export interface AIModelCheck {
+  status: "unchecked" | "checking" | "ok" | "failed";
+  /** 本次自检耗时（毫秒）；未完成时为 null */
+  duration_ms?: number | null;
+  /** 最近一次完成自检的时间（Unix 秒）；从未完成时为 null */
+  checked_at?: number | null;
+  /** 失败时的安全提示；成功时为 null */
+  error?: string | null;
+  error_code?: string | null;
+}
 
+/** /api/ai/status + WS 握手返回 */
 export interface AIStatus {
   enabled: boolean;
   available: boolean;
@@ -111,6 +127,8 @@ export interface AIStatus {
   schema_version?: number | null;
   /** 镜像库最近一次读写失败原因（为空表示正常） */
   db_error?: string | null;
+  /** 模型视觉自检状态（未自检过为 unchecked / null） */
+  model_check?: AIModelCheck | null;
 }
 
 /** 传输通道状态。名字不再含 WS：底层已从 WebSocket 换成 SSE。 */
