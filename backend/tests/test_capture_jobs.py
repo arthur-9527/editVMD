@@ -84,6 +84,56 @@ class VideoJobs(unittest.IsolatedAsyncioTestCase):
         self.scope.begin('', '其他问题')
         self.assertTrue((await forward('inspect_video', {'reference': ref}))['is_error'])
 
+    async def test_operation_notes_record_successes(self):
+        import cv2
+        import numpy as np
+        source = self.root / 'notes-source.mp4'
+        writer = cv2.VideoWriter(str(source), cv2.VideoWriter_fourcc(*'mp4v'), 24, (128, 72))
+        for i in range(24):
+            writer.write(np.full((72, 128, 3), i * 10, np.uint8))
+        writer.release()
+        forward = server.make_forward(self.bridge)
+
+        async def call(tool, **args):
+            response = await forward(tool, args)
+            self.assertFalse(response.get('is_error'), response)
+            return json.loads(response['content'][0]['text'])
+
+        def notes():
+            return self.scope.video_context.get('operation_notes', [])
+
+        scan_result = {'people_count': 2, 'detector': 'yolov8n_seg_onnx', 'preview_path': None,
+                       'people': [{'track_id': 1}, {'track_id': 2}]}
+        mask_result = {'width': 1280, 'height': 720, 'fps': 30.0, 'frames': 30, 'seconds': 1.0,
+                       'track_id': 2, 'background': 'blur', 'target_coverage_ratio': 0.9,
+                       'quality_hint': '遮罩完成', 'preview_path': None}
+        with patch.object(jobs.uploaded_video, '_upload', return_value=(None, source)):
+            prepared = await call('prepare_video', reference=self.ref)
+        with patch('app.media.person_mask.scan', return_value=scan_result):
+            await call('scan_video_people', reference=prepared['reference'])
+        with patch('app.media.person_mask.mask', return_value=mask_result):
+            masked = await call('mask_video_person', reference=prepared['reference'], track_id=2)
+        parts = await call('segment_video', reference=prepared['reference'], start_frame=0, end_frame=29)
+        # 成功操作自动记笔记：含选定 track 与遮罩片引用；不含画面路径等敏感内容。
+        self.assertTrue(any('prepare_video' in n and prepared['reference'] in n for n in notes()))
+        self.assertTrue(any('scan_video_people' in n and '2 人' in n for n in notes()))
+        self.assertTrue(any('track 2' in n and 'blur' in n and masked['reference'] in n for n in notes()))
+        self.assertTrue(any('segment_video' in n and parts['segment_set_id'] in n for n in notes()))
+        self.assertFalse(any(str(source) in n for n in notes()))
+        # 操作工具本身不产生评估历史；评估笔记只来自显式 score 回填。
+        self.assertNotIn('assessment_history', self.scope.video_context)
+
+        # 动捕任务：提交与完成各记一条；重复轮询同一最终状态去重。
+        with patch.object(jobs, '_capture', side_effect=lambda path: self.motion()):
+            job = await call('capture_video_segments', segment_set_id=parts['segment_set_id'])
+            self.assertTrue(any('动捕任务' in n and job['job_id'] in n for n in notes()))
+            done = await call('get_capture_job', job_id=job['job_id'], wait=True)
+            self.assertEqual(done['status'], 'succeeded', done)
+        finals = lambda: [n for n in notes() if job['job_id'] in n and 'succeeded' in n]
+        self.assertEqual(len(finals()), 1)
+        await call('get_capture_job', job_id=job['job_id'])
+        self.assertEqual(len(finals()), 1)
+
     def manifest(self):
         items = []
         start = 0

@@ -39,6 +39,25 @@ SAVE_TOOLS = frozenset({
     'generate_motion', 'generate_walk_cycle', 'generate_idle_breath',
 })
 
+# 视频→动作适合度评分（AI 视觉启发式，不是客观计算机视觉测量）。
+# 阈值：score≥80 直接动捕；50-79 先征得用户同意再付费重生；<50 建议先修复素材。
+ASSESSMENT_STAGES = ('original', 'masked')
+_ASSESSMENT_FIELDS = ('score', 'reasons', 'verdict', 'stage')
+_MAX_ASSESSMENT_HISTORY = 8
+_MAX_REASONS = 6
+_MAX_REASON_LEN = 60
+_MAX_OPERATION_NOTES = 12
+_MAX_NOTE_LEN = 160
+
+
+def verdict_for_score(score: int) -> str:
+    """按适合度阈值推导结论：direct_capture / ask_before_regen / fix_source。"""
+    if score >= 80:
+        return 'direct_capture'
+    if score >= 50:
+        return 'ask_before_regen'
+    return 'fix_source'
+
 
 def _key(target: Any) -> tuple[str, str]:
     if isinstance(target, dict) and target.get('kind') in ('clip', 'placement'):
@@ -133,21 +152,77 @@ class MotionScope:
         return label + json.dumps(values, ensure_ascii=False)
 
     def update_video_context(self, values: dict[str, Any]) -> dict[str, Any]:
-        """由视频工具根据实际结果回填当前视频信息；只接受白名单字段。"""
+        """由视频工具根据实际结果回填当前视频信息；只接受白名单字段。
+        评估字段（score/reasons/verdict/stage）会整体校验：verdict 由服务端按
+        阈值从 score 推导，校验通过才写入，并追加有界的分阶段评估历史和一条操作笔记。"""
         if not self.video_context:
             raise ValueError('当前会话没有视频，请先 @ 视频')
+        values = {k: v for k, v in (values or {}).items() if v is not None}
+        assessment = {k: values.pop(k) for k in _ASSESSMENT_FIELDS if k in values}
+        validated = self._check_assessment(assessment) if assessment else None
         allowed = {
             'label', 'name', 'path', 'width', 'height', 'fps', 'frames', 'seconds',
             'is_single_person', 'is_single_shot', 'has_occlusion', 'regenerated',
             'segments_path', 'regenerated_path', 'segment_durations', 'status',
         }
         for key, value in values.items():
-            if key in allowed and value is not None:
+            if key in allowed:
                 self.video_context[key] = value
+        if validated:
+            score, stage, verdict, reasons = validated
+            self.video_context.update(score=score, verdict=verdict, stage=stage, reasons=reasons)
+            history = self.video_context.setdefault('assessment_history', [])
+            entry = {'stage': stage, 'score': score, 'verdict': verdict, 'reasons': reasons}
+            if not history or history[-1] != entry:  # 连续重复的同一评估不重复入史。
+                history.append(entry)
+            if len(history) > _MAX_ASSESSMENT_HISTORY:
+                del history[:len(history) - _MAX_ASSESSMENT_HISTORY]
+            self._append_note(f'评估 {stage} 视频 {score} 分（{verdict}）')
         if self.video_context.get('name') is None:
             self.video_context['name'] = self.video_context.get('label', '')
         self._save_video_cache()
         return dict(self.video_context)
+
+    @staticmethod
+    def _check_assessment(assessment: dict[str, Any]) -> tuple[int, str, str, list[str]]:
+        """纯校验，不改动上下文；返回 (score, stage, verdict, reasons)，不合法直接报错。"""
+        score = assessment.get('score')
+        if type(score) is not int or not 0 <= score <= 100:
+            raise ValueError('score 必须是 0-100 的整数')
+        stage = assessment.get('stage') or 'original'
+        if stage not in ASSESSMENT_STAGES:
+            raise ValueError('stage 只能是 original 或 masked')
+        verdict = verdict_for_score(score)
+        given = assessment.get('verdict')
+        if given is not None and given != verdict:
+            raise ValueError(f'verdict 与 score 不符：{score} 分应为 {verdict}')
+        reasons = assessment.get('reasons') or []
+        if not isinstance(reasons, list) or not 1 <= len(reasons) <= _MAX_REASONS:
+            raise ValueError(f'reasons 须为 1-{_MAX_REASONS} 项的列表')
+        for reason in reasons:
+            if not isinstance(reason, str) or not reason.strip() or len(reason) > _MAX_REASON_LEN:
+                raise ValueError(f'reasons 每项须为非空文本且不超过 {_MAX_REASON_LEN} 字')
+        return score, stage, verdict, [r.strip() for r in reasons]
+
+    def _append_note(self, text: str) -> None:
+        """追加一条简短操作笔记：去掉首尾空白、限长、窗口内去重、总量有界。
+        只记录服务端标识与事实（引用、track、尺寸、状态），不写画面内容或路径。"""
+        if not self.video_context:
+            return
+        text = str(text).strip()[:_MAX_NOTE_LEN]
+        if not text:
+            return
+        notes = self.video_context.setdefault('operation_notes', [])
+        if text in notes:
+            return
+        notes.append(text)
+        if len(notes) > _MAX_OPERATION_NOTES:
+            del notes[:len(notes) - _MAX_OPERATION_NOTES]
+
+    def record_operation(self, note: str) -> None:
+        """记录一次成功操作（prepare/scan/mask/segment/重生/动捕/评估），随视频上下文持久化。"""
+        self._append_note(note)
+        self._save_video_cache()
 
     def _cache_path(self):
         from ..storage import capture_video_path

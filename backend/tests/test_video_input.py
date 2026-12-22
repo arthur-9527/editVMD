@@ -50,6 +50,113 @@ class PreviewTest(unittest.IsolatedAsyncioTestCase):
                 other.begin(json.dumps([VIDEO]), '')
                 self.assertIs(other.video_context['has_occlusion'], value)
 
+    async def test_assessment_schema(self):
+        tool = 'update_video_context'
+        fields = next(fields for name, _, fields in server.TOOL_SPECS if name == tool)
+        schema = server._tool_schema(tool, fields)
+        props = schema['properties']
+        self.assertEqual(schema['required'], [])
+        self.assertEqual(props['score']['type'], 'integer')
+        self.assertEqual((props['score']['minimum'], props['score']['maximum']), (0, 100))
+        self.assertEqual(props['verdict']['enum'], ['direct_capture', 'ask_before_regen', 'fix_source'])
+        self.assertEqual(props['stage']['enum'], ['original', 'masked'])
+        self.assertEqual(props['reasons']['type'], 'array')
+        self.assertEqual(props['reasons']['items']['type'], 'string')
+        self.assertEqual(props['reasons']['items']['maxLength'], 60)
+        self.assertEqual(props['reasons']['maxItems'], 6)
+
+    async def test_assessment_validation(self):
+        tool = 'update_video_context'
+        with TemporaryDirectory() as root, patch('app.storage.capture_video_path',
+                                                  return_value=Path(root) / 'clip.mp4'):
+            self.scope.begin(json.dumps([VIDEO]), '')
+            invalid = [
+                {'score': 101}, {'score': -1}, {'score': 85.5}, {'score': True}, {'score': '85'},
+                {'score': 85, 'verdict': 'fix_source'},
+                {'score': 40, 'verdict': 'direct_capture'},
+                {'score': 60, 'stage': 'both'},
+                {'score': 60, 'reasons': '单人'},
+                {'score': 60, 'reasons': ['']},
+                {'score': 60, 'reasons': ['字' * 61]},
+                {'score': 60, 'reasons': ['理由'] * 7},
+                {'verdict': 'fix_source'},
+                {'stage': 'masked'},
+            ]
+            for args in invalid:
+                result = await self.forward(tool, args)
+                self.assertTrue(result.get('is_error'), args)
+            # 校验失败不写入评估字段，也不记笔记。
+            self.assertNotIn('score', self.scope.video_context)
+            self.assertNotIn('assessment_history', self.scope.video_context)
+            self.assertNotIn('operation_notes', self.scope.video_context)
+            # 阈值边界：≥80 直接动捕，50-79 先征得同意，<50 先修复素材。
+            for score, verdict in [(100, 'direct_capture'), (80, 'direct_capture'), (79, 'ask_before_regen'),
+                                   (50, 'ask_before_regen'), (49, 'fix_source'), (0, 'fix_source')]:
+                result = await self.forward(tool, {'score': score, 'reasons': ['边界测试']})
+                self.assertFalse(result.get('is_error'), result)
+                self.assertEqual(result['verdict'], verdict)
+                self.assertEqual(result['stage'], 'original')
+
+    async def test_score_history_notes_and_reload(self):
+        tool = 'update_video_context'
+        with TemporaryDirectory() as root, patch('app.storage.capture_video_path',
+                                                  return_value=Path(root) / 'clip.mp4'):
+            self.scope.begin(json.dumps([VIDEO]), '')
+            result = await self.forward(tool, {'score': 60, 'reasons': ['目标跟踪断续'], 'stage': 'original'})
+            self.assertFalse(result.get('is_error'), result)
+            self.assertEqual(result['verdict'], 'ask_before_regen')
+            result = await self.forward(tool, {'score': 85, 'reasons': ['单人', '固定机位'], 'stage': 'masked',
+                                               'status': 'reviewed'})
+            self.assertFalse(result.get('is_error'), result)
+            self.assertEqual(result['verdict'], 'direct_capture')
+            self.assertEqual(result['status'], 'reviewed')
+            history = result['assessment_history']
+            self.assertEqual([(h['stage'], h['score'], h['verdict']) for h in history],
+                             [('original', 60, 'ask_before_regen'), ('masked', 85, 'direct_capture')])
+            self.assertEqual(history[0]['reasons'], ['目标跟踪断续'])
+            self.assertEqual(history[1]['reasons'], ['单人', '固定机位'])
+            # 评估写入操作笔记；完全相同的评估重复回填时笔记与历史都不重复。
+            self.assertEqual(self.scope.video_context['operation_notes'],
+                             ['评估 original 视频 60 分（ask_before_regen）',
+                              '评估 masked 视频 85 分（direct_capture）'])
+            await self.forward(tool, {'score': 85, 'reasons': ['单人', '固定机位'], 'stage': 'masked'})
+            self.assertEqual(len(self.scope.video_context['operation_notes']), 2)
+            self.assertEqual(len(self.scope.video_context['assessment_history']), 2)
+            # 笔记与评估历史随视频缓存持久化，重新加载会话视频后仍可见。
+            other = ToolBridge(lambda: 'other-session', broadcast=None).scope
+            other.begin(json.dumps([VIDEO]), '')
+            prompt = json.loads(other.video_prompt().removeprefix('[视频上下文] '))
+            self.assertEqual(prompt['score'], 85)
+            self.assertEqual(prompt['verdict'], 'direct_capture')
+            self.assertEqual(prompt['stage'], 'masked')
+            self.assertEqual(prompt['reasons'], ['单人', '固定机位'])
+            self.assertEqual([h['stage'] for h in prompt['assessment_history']], ['original', 'masked'])
+            self.assertEqual(prompt['operation_notes'],
+                             ['评估 original 视频 60 分（ask_before_regen）',
+                              '评估 masked 视频 85 分（direct_capture）'])
+
+    def test_history_and_notes_bounded(self):
+        with TemporaryDirectory() as root, patch('app.storage.capture_video_path',
+                                                  return_value=Path(root) / 'clip.mp4'):
+            self.scope.begin(json.dumps([VIDEO]), '')
+            for score in range(100):
+                context = self.scope.update_video_context({'score': score, 'reasons': ['边界测试']})
+            self.assertEqual(len(context['assessment_history']), 8)
+            self.assertEqual([h['score'] for h in context['assessment_history']], list(range(92, 100)))
+            self.assertEqual(len(context['operation_notes']), 12)
+            self.assertTrue(all(len(note) <= 160 for note in context['operation_notes']))
+            # 超长笔记限长，超出窗口的旧笔记被淘汰。
+            self.scope.record_operation('x' * 400)
+            notes = self.scope.video_context['operation_notes']
+            self.assertEqual(len(notes), 12)
+            self.assertEqual(len(notes[-1]), 160)
+
+    async def test_assessment_requires_video(self):
+        fresh = ToolBridge(lambda: 'fresh-session', broadcast=None)
+        result = await server.make_forward(fresh)('update_video_context', {'score': 80})
+        self.assertTrue(result['is_error'])
+        self.assertIn('视频', result['content'][0]['text'])
+
     async def test_frames(self):
         import cv2
         import numpy as np

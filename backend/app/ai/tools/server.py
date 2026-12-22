@@ -465,18 +465,19 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         "capture_video_motion", "提取本轮 @ 上传视频的原始动作，复用已有结果并入库。", {"reference": str},
     ),
     (
-        'update_video_context', '将 inspect、分析、准备、分割或重生成工具得到的事实回填到当前会话视频上下文及跨会话缓存。只能填写工具实际返回或观察到的事实；未知字段省略。',
+        'update_video_context', '将 inspect、分析、准备、分割或重生成工具得到的事实回填到当前会话视频上下文及跨会话缓存。只能填写工具实际返回或观察到的事实；未知字段省略。适合度评估传 score（0-100 整数）、reasons（逐项简短依据）、stage（original=原片 / masked=遮罩片）；verdict 由服务端按阈值从 score 推导（≥80 direct_capture 直接动捕，50-79 ask_before_regen 先征得用户同意再付费重生，<50 fix_source 建议先修复素材），与 score 不符会被拒绝。评分是 AI 视觉启发式判断，不是客观计算机视觉测量，向用户如实表述。',
         {'name': str, 'path': str, 'width': int, 'height': int, 'fps': float, 'is_single_person': bool,
          'is_single_shot': bool, 'has_occlusion': bool, 'regenerated': bool,
          'segments_path': str, 'regenerated_path': str,
-         'segment_durations': list, 'status': str},
+         'segment_durations': list, 'status': str,
+         'score': int, 'reasons': list, 'verdict': str, 'stage': str},
     ),
     (
         'scan_video_people', '分析标准化视频中的人物，返回 track_id、出现范围、检测质量和带编号预览路径。只做检测，不修改视频；必须先用 view_image 查看 preview_path。',
         {'reference': str},
     ),
     (
-        'mask_video_person', '本地免费遮罩视频：保留指定 track_id，模糊、压暗或覆盖其他人物，返回可继续切片的 reference 和质量指标。必须先 scan_video_people，不会补全遮挡肢体。',
+        'mask_video_person', '本地免费遮罩视频：保留指定 track_id，模糊、压暗或覆盖其他人物，返回可继续切片的 reference 和质量指标。必须先 scan_video_people，不会补全遮挡肢体。遮罩基于 prepare_video 返回的引用；相同引用、人物和背景风格重复调用会直接复用已有遮罩结果，换人或重遮罩需回到原准备引用。',
         {'reference': str, 'track_id': int, 'bg_style': str},
     ),
     (
@@ -1509,6 +1510,12 @@ _REQUIRED = {
 def _tool_schema(name: str, fields: dict[str, type]) -> dict[str, Any]:
     types = {str: 'string', int: 'integer', float: 'number', bool: 'boolean', dict: 'object', list: 'array'}
     properties = {key: {'type': types[t]} for key, t in fields.items()}
+    if name == 'update_video_context':
+        # 评估字段：score 限幅，verdict/stage 用枚举固定，reasons 限量；required 仍为空。
+        properties['score'].update(minimum=0, maximum=100)
+        properties['verdict']['enum'] = ['direct_capture', 'ask_before_regen', 'fix_source']
+        properties['stage']['enum'] = ['original', 'masked']
+        properties['reasons'].update(items={'type': 'string', 'maxLength': 60}, minItems=1, maxItems=6)
     if name == 'regenerate_video_for_capture':
         properties['overrides']['items'] = {'type': 'object', 'additionalProperties': False,
             'required': ['segment', 'instruction'], 'properties': {

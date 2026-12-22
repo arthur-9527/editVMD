@@ -198,6 +198,12 @@ class Workspace:
                 raise MediaError(f'第 {i} 段缺失、来源或时间轴不一致')
             start = part['end_frame']
 
+    def note(self, text):
+        """成功操作写入会话视频上下文的有界操作笔记；只含服务端标识与事实。"""
+        record = getattr(self.bridge.scope, 'record_operation', None)
+        if callable(record):
+            record(text)
+
     def compare(self, part):
         import cv2
         import numpy as np
@@ -220,9 +226,14 @@ class Workspace:
 
     async def dispatch(self, tool, args, importer):
         if tool == 'prepare_video':
-            return await asyncio.to_thread(self.prepare, args['reference'])
+            data = await asyncio.to_thread(self.prepare, args['reference'])
+            self.note(f"prepare_video：{data['width']}x{data['height']}@{data['fps']:g}fps {data['frames']}帧"
+                      f" reference={data['reference']}")
+            return data
         if tool == 'segment_video':
-            return await asyncio.to_thread(self.split, args)
+            data = await asyncio.to_thread(self.split, args)
+            self.note(f"segment_video：切为 {len(data['segments'])} 段 segment_set_id={data['segment_set_id']}")
+            return data
         if tool == 'get_capture_job':
             jid = _id(args['job_id'])
             job = self.read(jid, 'job')
@@ -241,6 +252,9 @@ class Workspace:
                 manifest = self.read(job['input'], 'set')
                 self.validate(manifest)
                 self.launch(path, job, manifest, importer)
+            # 只在最终状态记笔记；重复轮询同一状态会被去重，续跑重启后状态变为 running 不记录。
+            if job['status'] in ('succeeded', 'failed', 'interrupted'):
+                self.note(f"视频任务 {jid}（{job['stage']}）{job['status']}")
             return self.public(job)
 
         if tool == 'scan_video_people':
@@ -248,9 +262,16 @@ class Workspace:
             video = self.read(ref, 'video')
             if video['role'] not in ('prepared', 'masked'):
                 raise MediaError('请传 prepare_video 或 mask_video_person 返回的视频引用')
-            return await asyncio.to_thread(self.scan_people, ref)
+            data = await asyncio.to_thread(self.scan_people, ref)
+            self.note(f"scan_video_people：检测到 {data['people_count']} 人（{data['detector']}）reference={ref}")
+            return data
         if tool == 'mask_video_person':
-            return await asyncio.to_thread(self.mask_person, args)
+            data = await asyncio.to_thread(self.mask_person, args)
+            coverage = data.get('target_coverage_ratio')
+            suffix = f" 覆盖 {coverage:.2f}" if isinstance(coverage, (int, float)) else ''
+            self.note(f"mask_video_person：保留 track {data['track_id']}（{data['background']}）"
+                      f"reference={data['reference']}{suffix}")
+            return data
 
         manifest = self.read(args['segment_set_id'], 'set')
         self.validate(manifest)
@@ -290,6 +311,8 @@ class Workspace:
                     raise MediaError('请使用标准化视频的本轮截图')
                 dest.write_bytes(image)
         self.launch(path, job, manifest, importer)
+        self.note(f"regenerate_video_for_capture：付费重生任务 {jid} 已提交（{total} 段）" if regen
+                  else f"capture_video_segments：动捕任务 {jid} 已提交（{total} 段）")
         return self.public(job)
 
     @staticmethod
