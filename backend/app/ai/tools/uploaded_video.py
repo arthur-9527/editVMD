@@ -65,9 +65,10 @@ def analyze(ref: str, images: bool, face: bool = False):
             'samples': [[f / 1_000_000, *weights] for f, weights in sorted(samples.items())]}
 
 
-def preview(ref, tool, args, images):
-    with SessionLocal() as session:
-        _, path = _upload(session, ref)
+def preview(ref, tool, args, images, path=None):
+    if path is None:
+        with SessionLocal() as session:
+            _, path = _upload(session, ref)
 
     def save(image):
         return images.save(ref, image)

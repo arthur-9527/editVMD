@@ -4,6 +4,10 @@ import time
 from typing import Any
 
 TOOL_LABELS = {
+    'prepare_video': '正在标准化视频…',
+    'segment_video': '正在切分视频…',
+    'regenerate_video_for_capture': '正在提交重生任务…',
+    'get_capture_job': '正在查询视频任务…',
     "inspect_video": "正在读取视频信息…",
     "make_contact_sheet": "正在生成视频九宫格…",
     "analyze_video_for_capture": "正在生成动捕预览…",
@@ -92,6 +96,7 @@ class ToolProgress:
         self._active: dict[str, dict[str, Any]] = {}
         self._finished: list[dict[str, Any]] = []
         self._sequence = 0
+        self.capture_label = ''
         self._dirty = False
         self._since = time.monotonic()
 
@@ -121,4 +126,7 @@ class ToolProgress:
 
     def snapshot(self) -> dict[str, Any]:
         steps = [*self._finished, *self._active.values()]
+        if self.capture_label:
+            steps = [{**s, 'label': self.capture_label} if s['state'] == 'running' and
+                     s['label'] == '查询视频任务' else s for s in steps]
         return {"steps": steps[-5:], "elapsed_ms": int((time.monotonic() - self._since) * 1000)}

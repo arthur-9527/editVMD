@@ -51,6 +51,9 @@ class MotionScope:
     def __init__(self) -> None:
         self.refs: dict[tuple[str, str], dict] = {}
         self.videos: dict[str, dict] = {}
+        # 当前会话的视频上下文。视频引用由 @ 设置，后续轮次不带 @ 时保留；
+        # 新会话会创建新的 MotionScope，因此不会跨会话泄漏。
+        self.video_context: dict[str, Any] | None = None
         self.images = VideoImages()
         self.saved: dict[tuple[str, str], dict] = {}
         self.checked: dict[tuple[str, str], dict] = {}
@@ -58,8 +61,38 @@ class MotionScope:
         self.without_candidate: set[tuple[str, str]] = set()
         self.download = False
 
+    def bind_video_choices(self, content: str) -> None:
+        self._video_choices = {}
+        if len(self.videos) == 1:
+            block = content.partition('## options\n```json\n')[2].partition('\n```')[0]
+            if block:
+                self._video_choices = {choice: self.videos.copy() for choice in json.loads(block)['choices']
+                                       if not re.search(r'取消|停止|放弃|不再|cancel', choice, re.I)}
+
     def begin(self, context: str, prompt: str) -> str:
-        self.videos = {}
+        pending = getattr(self, '_video_choices', {})
+        self._video_choices = {}
+        # 有新的 @ 视频时切换当前视频；普通追问/续改不清空会话级视频上下文。
+        incoming_videos: dict[str, dict] = {}
+        if context:
+            try:
+                items = json.loads(context)
+                incoming_videos = {
+                    str(item['id']): item for item in items
+                    if isinstance(item, dict) and item.get('kind') == 'video'
+                    and isinstance(item.get('id'), str)
+                }
+            except (TypeError, ValueError, KeyError):
+                incoming_videos = {}
+        self.videos = incoming_videos or ({} if context else pending.get(prompt.strip(), self.videos))
+        if self.videos:
+            selected = next(iter(self.videos.values()))
+            if self.video_context is None or context:
+                self.video_context = dict(selected)
+                self._load_video_cache()
+        elif context:
+            self.video_context = None
+        self.images.close()
         self.images = VideoImages()
         if context:
             self.refs = {}
@@ -93,10 +126,63 @@ class MotionScope:
         self.sampled.clear()
         self.without_candidate.clear()
         self.download = bool(re.search(r'下载|导出|download|export', prompt, re.I))
-        if not self.refs and not self.videos:
-            return '无可用动作引用。修改已有动作时请用户用 @ 选择。'
-        label = '本次 @ 引用' if context else '仅供明确续改、追问或回答澄清时使用'
-        return label + json.dumps([*self.refs.values(), *self.videos.values()], ensure_ascii=False)
+        if not self.refs and not self.videos and not self.video_context:
+            return '无可用动作引用。修改已有动作或处理视频时请用户用 @ 选择。'
+        label = '本次 @ 引用' if context else '本会话当前视频（无需重复 @）及引用'
+        values = [*self.refs.values(), *self.videos.values()]
+        return label + json.dumps(values, ensure_ascii=False)
+
+    def update_video_context(self, values: dict[str, Any]) -> dict[str, Any]:
+        """由视频工具根据实际结果回填当前视频信息；只接受白名单字段。"""
+        if not self.video_context:
+            raise ValueError('当前会话没有视频，请先 @ 视频')
+        allowed = {
+            'label', 'name', 'path', 'width', 'height', 'fps', 'frames', 'seconds',
+            'is_single_person', 'is_single_shot', 'has_occlusion', 'regenerated',
+            'segments_path', 'regenerated_path', 'segment_durations', 'status',
+        }
+        for key, value in values.items():
+            if key in allowed and value is not None:
+                self.video_context[key] = value
+        if self.video_context.get('name') is None:
+            self.video_context['name'] = self.video_context.get('label', '')
+        self._save_video_cache()
+        return dict(self.video_context)
+
+    def _cache_path(self):
+        from ..storage import capture_video_path
+        video_id = self.video_context.get('id') if self.video_context else None
+        return capture_video_path(video_id).parent / video_id / 'meta.json' if isinstance(video_id, str) else None
+
+    def _load_video_cache(self) -> None:
+        path = self._cache_path()
+        if not path or not path.is_file():
+            return
+        try:
+            cached = json.loads(path.read_text(encoding='utf8'))
+            if cached.get('source') not in (None, self.video_context.get('id')):
+                return
+            self.video_context.update({k: v for k, v in cached.items() if k != 'source' and v is not None})
+        except (OSError, TypeError, ValueError):
+            return
+
+    def _save_video_cache(self) -> None:
+        path = self._cache_path()
+        if not path:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = path.with_suffix('.tmp')
+            temp.write_text(json.dumps({'source': self.video_context['id'], **self.video_context},
+                                       ensure_ascii=False, allow_nan=False), encoding='utf8')
+            temp.replace(path)
+        except (OSError, TypeError, ValueError):
+            return
+
+    def video_prompt(self) -> str:
+        if not self.video_context:
+            return '[视频上下文] 当前会话未绑定视频；若用户要处理视频，请提示其使用 @ 选择视频。'
+        return '[视频上下文] ' + json.dumps(self.video_context, ensure_ascii=False, separators=(',', ':'))
 
     def authorize(self, tool: str, args: dict) -> None:
         if tool not in TARGET_TOOLS:

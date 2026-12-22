@@ -442,7 +442,7 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         },
     ),
     (
-        "inspect_video", "仅查询本轮 @ 视频的尺寸、时长、帧率和动捕状态，不抽帧。", {"reference": str},
+        "inspect_video", "查询授权上传或会话临时视频的尺寸、时长和帧率，不抽帧。", {"reference": str},
     ),
     (
         'make_contact_sheet', '本轮 @ 视频指定区间生成一张九宫格，仅返回路径和时间戳。起止秒可选，默认全片。',
@@ -453,8 +453,8 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         {'reference': str, 'seconds': list, 'frames': list},
     ),
     (
-        'view_image', '查看本轮指定视频生成的一张预览图，path 使用预览工具返回的路径。每批最多三张。',
-        {'reference': str, 'path': str},
+        'view_image', '按本轮授权路径独立读取预览，只返回文字观察。question 可指定观察重点或上下排对照要求。',
+        {'reference': str, 'path': str, 'question': str},
     ),
     (
         "analyze_video_for_capture",
@@ -465,9 +465,30 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         "capture_video_motion", "提取本轮 @ 上传视频的原始动作，复用已有结果并入库。", {"reference": str},
     ),
     (
-        "capture_video_segments",
-        "将本轮 @ 视频标准化为 30fps、720p，并按 10 秒切片；逐段动捕后按帧偏移合并为一个动作并入库。片段仅作后端过程文件，不会显示给用户。",
-        {"reference": str, "name": str},
+        'update_video_context', '将 inspect、分析、准备、分割或重生成工具得到的事实回填到当前会话视频上下文及跨会话缓存。只能填写工具实际返回或观察到的事实；未知字段省略。',
+        {'name': str, 'path': str, 'width': int, 'height': int, 'fps': float, 'is_single_person': bool,
+         'is_single_shot': bool, 'has_occlusion': bool, 'regenerated': bool,
+         'segments_path': str, 'regenerated_path': str,
+         'segment_durations': list, 'status': str},
+    ),
+    (
+        'prepare_video', '将授权上传视频标准化至720p/30fps，返回可供观察和切片的临时 reference。', {'reference': str},
+    ),
+    (
+        'segment_video', '按标准化帧区间 [start_frame,end_frame) 裁剪并切片，默认全片。返回 segment_set_id 和片段引用。',
+        {'reference': str, 'start_frame': int, 'end_frame': int},
+    ),
+    (
+        'regenerate_video_for_capture', '付费 H3：按全局 instruction 串行尝试重生原片清单全部片段，不动捕、不入库。target 为人物描述，image 可用标准化视频截图路径或 pose.png。overrides 为从1开始的分段补充；仅局部重做时传 previous_job_id 和原全局参数。不能保证精准复现。',
+        {'segment_set_id': str, 'instruction': str, 'target': str, 'image': str, 'overrides': list, 'previous_job_id': str},
+    ),
+    (
+        'get_capture_job', '查询会话任务；wait=true 等待完成，resume=true 续跑中断或失败任务。重生成功后传 compare_segment（从1开始）生成同帧对照图，再用 view_image 查看。动捕成功返回最终入库回执。',
+        {'job_id': str, 'wait': bool, 'resume': bool, 'compare_segment': int},
+    ),
+    (
+        'capture_video_segments', '对已检查的原片或重生片整套清单分段动捕，合并骨骼表情后入库一次。返回 job_id。',
+        {'segment_set_id': str, 'name': str},
     ),
     (
         "transfer_video_face", "按本轮 @ 视频重建检查过的动作表情，保留骨骼并另存。",
@@ -638,6 +659,7 @@ _ADVANCED_WRITE_TOOLS = {
 }
 _ENABLED = _IMAGE_TOOLS | _POSE_REFINE_TOOLS | _ADVANCED_POSE_TOOLS | {
     'make_contact_sheet', 'extract_video_frames', 'view_image',
+    'update_video_context', 'prepare_video', 'segment_video', 'regenerate_video_for_capture', 'get_capture_job',
     'inspect_video', 'analyze_video_for_capture', 'capture_video_motion', 'capture_video_segments', 'transfer_video_face', 'generate_action_from_video',
     'get_model_info', 'list_bones', 'list_morphs', 'get_pose_at_frame', 'get_mmd_knowledge',
     'vision_status', 'vision_probe', 'vision_answer', 'schedule_motion', 'wrist_events',
@@ -678,12 +700,7 @@ def _to_content(tool: str, data: Any) -> dict[str, Any]:
         text = str(data.get("note") or "已生成骨架图")
         if data.get("path"):
             text += f"（同时落盘：{data['path']}）"
-        return _ok(
-            [
-                {"type": "image", "data": data["image_base64"], "mimeType": "image/png"},
-                {"type": "text", "text": text},
-            ]
-        )
+        return _ok([{'type': 'text', 'text': text}])
     # 普通结果：序列化成文本（模型可读 JSON）
     try:
         text = json.dumps(data, ensure_ascii=False, indent=2, default=str)
@@ -1300,51 +1317,78 @@ def make_forward(bridge: ToolBridge):
             pages[cursor] = text[6000:]
         return _to_content("motion_page", {"jsonPart": text[:6000], "cursor": cursor})
 
+    async def describe_sheet(tool, data):
+        from ..video_input import describe_preview
+        from ...media import MediaError
+        try:
+            image = base64.b64decode(data['image_base64'], validate=True)
+            note = data.get('note') or '描述骨架各帧的姿势与动作方向'
+            observation = await asyncio.to_thread(describe_preview, image, note)
+            return _to_content(tool, {'note': note, 'observation': observation})
+        except (MediaError, ValueError, TypeError):
+            return _err('骨架读图失败，请改用数值工具')
+
     async def forward(tool: str, args: dict[str, Any]) -> dict[str, Any]:
         if tool not in _ENABLED:
             return _err('仅支持 VMD 专用工具')
-        if tool in ('inspect_video', 'analyze_video_for_capture', 'make_contact_sheet', 'extract_video_frames',
-                    'view_image', 'capture_video_motion', 'capture_video_segments', 'transfer_video_face'):
+        if tool == 'update_video_context':
+            try:
+                return _to_content(tool, bridge.scope.update_video_context(args))
+            except ValueError as exc:
+                return _err(str(exc))
+        from . import capture_jobs
+        if tool in capture_jobs.TOOLS or tool in ('inspect_video', 'analyze_video_for_capture', 'make_contact_sheet',
+                    'extract_video_frames', 'view_image', 'capture_video_motion', 'transfer_video_face'):
             ref = args.get('reference')
-            if not isinstance(ref, str) or ref not in bridge.scope.videos:
-                return _err('请在本轮用 @ 选择上传视频')
             from . import uploaded_video
             from fastapi import HTTPException
             from ...media import MediaError
             try:
+                if tool in capture_jobs.TOOLS:
+                    data = await capture_jobs.Workspace(bridge).dispatch(tool, args, _import_vmd_bytes)
+                    if tool == 'prepare_video' and isinstance(data, dict):
+                        bridge.scope.update_video_context({
+                            'width': data.get('width'), 'height': data.get('height'),
+                            'fps': data.get('fps'), 'frames': data.get('frames'),
+                            'seconds': data.get('seconds'), 'path': str(data.get('file', '')),
+                            'status': 'prepared',
+                        })
+                    elif tool == 'segment_video' and isinstance(data, dict):
+                        bridge.scope.update_video_context({
+                            'segments_path': str(capture_jobs.Workspace(bridge).fixed_root / 'segments'),
+                            'segment_durations': [part.get('seconds') for part in data.get('segments', [])],
+                        })
+                    elif tool == 'get_capture_job' and isinstance(data, dict) and data.get('status') == 'succeeded':
+                        workspace = capture_jobs.Workspace(bridge)
+                        bridge.scope.update_video_context({
+                            'regenerated': data.get('stage') == '重生',
+                            'regenerated_path': str(workspace.fixed_root / 'regenerated') if data.get('stage') == '重生' else None,
+                        })
+                    return _to_content(tool, data)
+                path = None
+                if not isinstance(ref, str) or ref not in bridge.scope.videos:
+                    if not bridge.scope.videos or tool in ('capture_video_motion', 'transfer_video_face'):
+                        return _err('请在本轮用 @ 选择上传视频')
+                    path = capture_jobs.Workspace(bridge).video(ref)
                 if tool == 'inspect_video':
+                    if path:
+                        with uploaded_video.open_video(path) as (_, facts):
+                            return _to_content(tool, {'reference': ref, 'media': facts})
                     data = await asyncio.to_thread(uploaded_video.analyze, ref, False)
                     return _to_content(tool, data)
                 if tool == 'view_image':
-                    if not bridge.scope.images.lookup(ref, args.get('path')):
+                    from ..video_input import describe_preview
+                    image = bridge.scope.images.lookup(ref, args.get('path'))
+                    if not image:
                         return _err('预览无效或已过期，请重新生成')
-                    return _to_content(tool, {'path': args['path'], 'reference': ref})
+                    observation = await asyncio.to_thread(describe_preview, image, args.get('question', ''))
+                    return _to_content(tool, {'path': args['path'], 'reference': ref, 'observation': observation})
                 if tool in ('analyze_video_for_capture', 'make_contact_sheet', 'extract_video_frames'):
-                    data = await asyncio.to_thread(uploaded_video.preview, ref, tool, args, bridge.scope.images)
+                    data = await asyncio.to_thread(uploaded_video.preview, ref, tool, args, bridge.scope.images, path)
                     return _to_content(tool, data)
                 if tool == 'capture_video_motion':
                     await uploaded_video.capture(ref)
                     result = await bridge.call('import_capture', {'reference': ref})
-                elif tool == 'capture_video_segments':
-                    from ...db import SessionLocal
-                    from ...media.video_capture import capture_segments
-                    name = str(args.get('name') or '视频分段动作').strip() or '视频分段动作'
-                    def _capture_segments():
-                        with SessionLocal() as db:
-                            asset, path = uploaded_video._upload(db, ref)
-                            return capture_segments(db, path, ref, name)
-                    captured = await asyncio.to_thread(_capture_segments)
-                    ok, note, imported = await _import_vmd_bytes(
-                        bridge, name, captured['vmd_bytes'], tool='import_vmd_bytes',
-                    )
-                    if not ok:
-                        return _err(note)
-                    result = {'ok': True, 'data': {
-                        'name': name, 'segments': captured['segments'],
-                        'frames': captured['frames'], 'bones': captured['bones'],
-                        'media': captured['media'], 'importReceipt': imported,
-                        '已加入动作片段库': True,
-                    }}
                 else:
                     request = {'target': args.get('target')}
                     bridge.scope.authorize(tool, request)
@@ -1364,7 +1408,7 @@ def make_forward(bridge: ToolBridge):
             return _to_content(tool, vision.status())
         if tool == "vision_probe":
             try:
-                return _to_content(tool, vision.start())
+                return await describe_sheet(tool, vision.start())
             except (ImportError, OSError):
                 return _err("图集不可用，请使用 inspect_motion")
         if tool == "vision_answer":
@@ -1398,12 +1442,15 @@ def make_forward(bridge: ToolBridge):
         if not result.get("ok"):
             return _err(f"工具 {tool} 执行失败：{result.get('error', '未知原因')}")
         data = result.get("data")
-        if not (isinstance(data, dict) and "image_base64" in data):
-            text = json.dumps(data, ensure_ascii=False, indent=2, default=str)
-            if len(text) > 1_000_000:
-                return _err("结果超过分页上限，请缩小查询范围")
-            if len(text) > 20000:
-                return page(text)
+        if isinstance(data, dict) and 'image_base64' in data:
+            if tool not in _IMAGE_TOOLS:
+                return _err('非预览工具不得返回图片')
+            return await describe_sheet(tool, data)
+        text = json.dumps(data, ensure_ascii=False, indent=2, default=str)
+        if len(text) > 1_000_000:
+            return _err("结果超过分页上限，请缩小查询范围")
+        if len(text) > 20000:
+            return page(text)
         return _to_content(tool, data)
 
     return forward
@@ -1414,7 +1461,10 @@ _REQUIRED = {
     'generate_emotion': ['text'], 'generate_vmd': ['text'],
     'generate_action': ['text'], 'generate_motion_model': ['text'],
     'generate_action_from_text': ['text'], 'generate_action_from_video': ['text', 'reference'],
-    'analyze_video_for_capture': ['reference'], 'capture_video_segments': ['reference'],
+    'analyze_video_for_capture': ['reference'], 'capture_video_segments': ['segment_set_id'],
+    'update_video_context': [],  # 仅回填已确认的字段，未知不等于 false。
+    'prepare_video': ['reference'], 'segment_video': ['reference'], 'get_capture_job': ['job_id'],
+    'regenerate_video_for_capture': ['segment_set_id', 'instruction'],
     'make_contact_sheet': ['reference'], 'extract_video_frames': ['reference'], 'view_image': ['reference', 'path'],
     'generate_motion': ['keyposes'], 'generate_walk_cycle': [], 'generate_idle_breath': [],
     'inspect_motion': ['target'], 'refine_hands': ['target', 'operations'], 'preview_motion': ['target', 'operations'],
@@ -1451,6 +1501,10 @@ _REQUIRED = {
 def _tool_schema(name: str, fields: dict[str, type]) -> dict[str, Any]:
     types = {str: 'string', int: 'integer', float: 'number', bool: 'boolean', dict: 'object', list: 'array'}
     properties = {key: {'type': types[t]} for key, t in fields.items()}
+    if name == 'regenerate_video_for_capture':
+        properties['overrides']['items'] = {'type': 'object', 'additionalProperties': False,
+            'required': ['segment', 'instruction'], 'properties': {
+                'segment': {'type': 'integer', 'minimum': 1}, 'instruction': {'type': 'string', 'minLength': 1}}}
     if name == 'extract_video_frames':
         for field, kind in [('seconds', 'number'), ('frames', 'integer')]:
             properties[field].update(minItems=1, maxItems=6, items={'type': kind, 'minimum': 0})
@@ -1501,7 +1555,7 @@ def _tool_schema(name: str, fields: dict[str, type]) -> dict[str, Any]:
         properties['operations'].update(minItems=1, maxItems=24, items={
             'type': 'object', 'required': ['op'], 'properties': {'op': {'type': 'string'}},
         })
-    if 'target' in properties:
+    if fields.get('target') is dict:
         required = ['kind', 'id']
         if name in ('export_vmd', 'preview_motion', 'refine_hands', 'transfer_video_face') \
                 or name in _POSE_WRITE_TOOLS or name in _ADVANCED_WRITE_TOOLS:

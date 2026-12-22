@@ -1,0 +1,350 @@
+"""会话内的不可变片段清单和可恢复的串行任务。仅使用服务端生成的标识。"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import time
+from pathlib import Path
+from uuid import uuid4
+
+from ...db import SessionLocal
+from ...media import MediaError, minimax, video_capture as media
+from ...storage import ai_session_root, capture_video_path
+from . import uploaded_video
+
+log = logging.getLogger(__name__)
+_running: dict[Path, asyncio.Task] = {}
+TOOLS = {'prepare_video', 'segment_video', 'regenerate_video_for_capture', 'capture_video_segments', 'get_capture_job'}
+
+
+def _save(path, data):
+    temp = path.with_suffix('.tmp')
+    temp.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False), encoding='utf8')
+    temp.replace(path)
+
+
+def _id(value):
+    if not isinstance(value, str) or not re.fullmatch('[0-9a-f]{32}', value):
+        raise MediaError('无效的会话引用')
+    return value
+
+
+def cleanup(root):
+    for folder in root.glob('*/capture_work'):
+        try:
+            if (not folder.parent.is_symlink() and not folder.is_symlink() and
+                    folder.stat().st_mtime < time.time() - 7 * 86400 and not any(folder in p.parents for p in _running)):
+                shutil.rmtree(folder)
+        except OSError:
+            log.warning('清理过期视频工作区失败', exc_info=True)
+
+
+def _capture(path):
+    from ...media import pipeline
+    with SessionLocal() as db:
+        return pipeline._video_to_vmd_bytes(db, path)
+
+
+def _spec(part):
+    if part['frames'] % 30 or not 120 <= part['frames'] <= 300:
+        raise MediaError('H3 仅支持整秒且至少 4 秒，请重新选择区间；未改变原动作速度')
+    for ratio in sorted(minimax.RATIOS - {'adaptive'}):
+        a, b = map(int, ratio.split(':'))
+        if abs(part['width'] / part['height'] - a / b) < .005:
+            return dict(duration=part['frames'] // 30, resolution='768P', ratio=ratio)
+    raise MediaError('H3 不支持此画幅，未强行裁剪')
+
+
+def _instructions(items, total):
+    result = {}
+    for item in items:
+        n, text = item['segment'], item['instruction']
+        if type(n) is not int or not 1 <= n <= total or str(n) in result or not text.strip():
+            raise MediaError('分段说明序号重复、越界或说明为空')
+        result[str(n)] = text.strip()
+    return result
+
+
+class Workspace:
+    def __init__(self, bridge):
+        if not bridge.session_id:
+            raise MediaError('缺少会话')
+        self.bridge = bridge
+        self.root = ai_session_root(bridge.session_id) / 'capture_work'
+        self.root.mkdir(parents=True, exist_ok=True)
+        os.utime(self.root, None)
+        self.allowed = frozenset(bridge.scope.videos)
+        context = bridge.scope.video_context or {}
+        self.source = str(context.get('id') or next(iter(self.allowed), ''))
+        self.video_id = _id(self.source) if self.source else ''
+        self.fixed_root = capture_video_path(self.video_id).parent / self.video_id if self.video_id else self.root
+        self.fixed_root.mkdir(parents=True, exist_ok=True)
+        self.images = bridge.scope.images
+
+    def read(self, ref, kind):
+        path = self.root / (_id(ref) + '.json')
+        if path.is_file():
+            data = json.loads(path.read_text(encoding='utf8'))
+            if data['kind'] == kind and data['source'] in self.allowed:
+                return data
+        raise MediaError('引用已失效或未授权，请 @ 原视频继续')
+
+    def video(self, ref):
+        file = Path(self.read(ref, 'video')['file'])
+        if not file.is_absolute():
+            file = self.root / file
+        if not file.is_file() or file.is_symlink():
+            raise MediaError('视频处理文件已丢失，请重新准备视频')
+        return file
+
+    def register(self, source, path, facts, role):
+        ref = uuid4().hex
+        data = dict(reference=ref, **facts)
+        # 视频片段必须落在固定的视频级目录；manifest 只保存服务端产生的绝对路径。
+        # 不接受任何来自模型的路径，读取时仍校验为普通文件。
+        _save(self.root / (ref + '.json'), dict(kind='video', source=source, role=role,
+              file=str(Path(path).resolve()), **data))
+        return data
+
+    def prepare(self, ref):
+        if ref not in self.allowed:
+            raise MediaError('请 @ 上传视频')
+        with SessionLocal() as db:
+            _, path = uploaded_video._upload(db, ref)
+        cached = self.fixed_root / 'meta.json'
+        if cached.is_file():
+            try:
+                meta = json.loads(cached.read_text(encoding='utf8'))
+                normalized = self.fixed_root / 'normalized' / 'normalized.mp4'
+                if meta.get('source') == ref and normalized.is_file():
+                    facts = media.verify(normalized, meta['frames'], (meta['width'], meta['height']))
+                    return self.register(ref, normalized, facts, 'prepared')
+            except (OSError, ValueError, KeyError, TypeError, MediaError):
+                pass
+        path, facts = media.normalize_video(path, self.fixed_root / 'normalized')
+        _save(cached, {'source': ref, **facts})
+        return self.register(ref, path, facts, 'prepared')
+
+    def split(self, args):
+        ref = args['reference']
+        video = self.read(ref, 'video')
+        if video['role'] != 'prepared':
+            raise MediaError('请传 prepare_video 返回的引用')
+        start = args.get('start_frame', 0)
+        end = args.get('end_frame', video['frames'])
+        paths = media.split_video(self.video(ref), self.fixed_root / 'segments', start, end)
+        parts = []
+        for i, (path, duration) in enumerate(paths, 1):
+            frames = round(duration * 30)
+            facts = dict(width=video['width'], height=video['height'], fps=30, seconds=duration, frames=frames)
+            item = self.register(video['source'], path, facts, 'original')
+            parts.append(dict(segment=i, start_frame=start, end_frame=start + frames, **item))
+            start += frames
+        return self.publish(video['source'], ref, parts, 'original')
+
+    def publish(self, source, prepared, parts, role):
+        ref = uuid4().hex
+        result = dict(segment_set_id=ref, prepared=prepared, segments=parts, role=role)
+        _save(self.root / (ref + '.json'), dict(kind='set', source=source, **result))
+        return result
+
+    def validate(self, manifest):
+        parts = manifest['segments']
+        start = parts[0]['start_frame']
+        for i, part in enumerate(parts, 1):
+            item = self.read(part['reference'], 'video')
+            if (item['source'] != manifest['source'] or item['role'] != manifest['role'] or
+                    part['segment'] != i or part['start_frame'] != start or item['frames'] != part['frames'] or
+                    part['end_frame'] != start + item['frames'] or not self.video(part['reference']).is_file()):
+                raise MediaError(f'第 {i} 段缺失、来源或时间轴不一致')
+            start = part['end_frame']
+
+    def compare(self, part):
+        import cv2
+        import numpy as np
+        frames = [round((part['frames'] - 1) * i / 3) for i in range(4)]
+        rows = []
+        for ref in (part['original_reference'], part['reference']):
+            with uploaded_video.open_video(self.video(ref)) as (cap, info):
+                size = (320, round(320 * info['height'] / info['width']))
+                images = []
+                for frame in frames:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, frame)
+                    ok, image = cap.read()
+                    if not ok:
+                        raise MediaError('对照取帧失败')
+                    images.append(cv2.resize(image, size))
+                rows.append(np.hstack(images))
+        ref = part['reference']
+        return dict(reference=ref, path=self.images.save(ref, np.vstack(rows)), frames=frames,
+                    layout='上排原片，下排重生，按相同帧号对照；用 view_image 查看')
+
+    async def dispatch(self, tool, args, importer):
+        if tool == 'prepare_video':
+            return await asyncio.to_thread(self.prepare, args['reference'])
+        if tool == 'segment_video':
+            return await asyncio.to_thread(self.split, args)
+        if tool == 'get_capture_job':
+            jid = _id(args['job_id'])
+            job = self.read(jid, 'job')
+            path = self.root / (jid + '.json')
+            if path in _running and args.get('wait'):
+                await asyncio.shield(_running[path])
+                job = self.read(jid, 'job')
+            if path not in _running and job['status'] == 'running':
+                job['status'] = 'interrupted'
+            if 'compare_segment' in args:
+                n = args['compare_segment']
+                if not job['plan'] or job['status'] != 'succeeded' or not 1 <= n <= job['total']:
+                    raise MediaError('仅可对照已完成的重生片段，序号从 1 开始')
+                return await asyncio.to_thread(self.compare, job['result']['segments'][n-1])
+            if args.get('resume') and job['status'] in ('failed', 'interrupted'):
+                manifest = self.read(job['input'], 'set')
+                self.validate(manifest)
+                self.launch(path, job, manifest, importer)
+            return self.public(job)
+
+        manifest = self.read(args['segment_set_id'], 'set')
+        self.validate(manifest)
+        total = len(manifest['segments'])
+        regen = tool == 'regenerate_video_for_capture'
+        plan = {}
+        if regen:
+            if manifest['role'] != 'original' or not args['instruction'].strip():
+                raise MediaError('需提供原片清单和全局约束')
+            for part in manifest['segments']:
+                _spec(part)
+            plan = dict(target=args.get('target', ''), instruction=args['instruction'],
+                        overrides=_instructions(args.get('overrides', []), total),
+                        image=args.get('image', ''), previous=args.get('previous_job_id', ''))
+        key = json.dumps([tool, manifest['segment_set_id'], plan], sort_keys=True)
+        jid = hashlib.sha256(key.encode()).hexdigest()[:32]
+        path = self.root / (jid + '.json')
+        if path.exists():
+            return self.public(self.read(jid, 'job'))
+        job = dict(kind='job', source=manifest['source'], job_id=jid, input=manifest['segment_set_id'],
+                   plan=plan, name=args.get('name') or '视频分段动作', total=total, current=0,
+                   completed={}, external={}, stage='重生' if regen else '动捕')
+        if regen and plan['previous']:
+            old = self.read(plan['previous'], 'job')
+            if (old['input'] != job['input'] or not old['plan'] or old['status'] == 'running' or old.get('pending') or
+                    not plan['overrides'] or any(plan[k] != old['plan'][k] for k in ('target', 'instruction', 'image'))):
+                raise MediaError('局部重做需保持原任务全局条件并指定重做段说明')
+            job['completed'] = {k: v for k, v in old['completed'].items() if k not in plan['overrides']}
+            plan['overrides'] = {**old['plan']['overrides'], **plan['overrides']}
+        if regen and plan['image'] not in ('', 'pose.png'):
+            dest = self.root / (jid + '.jpg')
+            if plan['previous']:
+                shutil.copyfile(self.root / (plan['previous'] + '.jpg'), dest)
+            else:
+                image = self.images.lookup(manifest['prepared'], plan['image'])
+                if not image:
+                    raise MediaError('请使用标准化视频的本轮截图')
+                dest.write_bytes(image)
+        self.launch(path, job, manifest, importer)
+        return self.public(job)
+
+    @staticmethod
+    def public(job):
+        return {k: v for k, v in job.items() if k not in ('kind', 'source', 'plan', 'completed', 'external', 'pending')}
+
+    def launch(self, path, job, manifest, importer):
+        if any(p.parent == self.root for p in _running):
+            raise MediaError('本会话已有视频任务运行中')
+        if job.get('pending'):
+            raise MediaError('提交回执不明，请核实外部任务或动作库，禁止自动重复提交')
+        self.bridge.capture_paused = False
+        job.update(status='running', error=None)
+        _save(path, job)
+        task = asyncio.create_task(self.run(path, job, manifest, importer))
+        _running[path] = task
+        task.add_done_callback(lambda _: _running.pop(path, None))
+
+    def generate(self, path, job, part, folder):
+        k = str(part['segment'])
+        plan = job['plan']
+        images = ()
+        if plan['image']:
+            images = (Path(minimax.__file__).with_name('pose.png') if plan['image'] == 'pose.png'
+                      else path.with_suffix('.jpg'),)
+        prompt = (f"视频1中只保留目标人物：{plan['target']}。固定机位，全身及双脚入镜，服装不遮挡关节。"
+                  f"按原速保留姿势、方向、位移、落脚、停顿，不镜像，不增删动作。{plan['instruction']}\n"
+                  + plan['overrides'].get(k, ''))
+        def submitted(task_id):
+            job['external'][k] = task_id
+            job.pop('pending', None)
+            _save(path, job)
+
+        remote = job['external'].get(k)
+        if not remote:
+            minimax._check_key()
+            job['pending'] = 'submit'
+            _save(path, job)
+        raw = folder / 'generated.mp4'
+        raw.write_bytes(minimax.generate_ref2v(self.video(part['reference']), prompt, **_spec(part),
+                        reference_images=images, resume_id=remote, on_submit=submitted))
+        video, facts = media.normalize_video(raw, folder)
+        if any(facts[key] != part[key] for key in ('width', 'height', 'frames')):
+            raise MediaError('生成视频画幅或时长不匹配，需复核或重做')
+        item = self.register(job['source'], video, facts, 'generated')
+        return {**part, **item, 'original_reference': part['reference']}
+
+    async def run(self, path, job, manifest, importer):
+        parts = manifest['segments']
+        done = job['completed']
+        try:
+            for part in parts:
+                i = part['segment']
+                k = str(i)
+                if k in done:
+                    continue
+                if self.bridge.capture_paused or self.bridge.scope.images is not self.images:
+                    job.update(status='interrupted', error='任务已暂停，可续跑')
+                    return
+                job['current'] = i
+                _save(path, job)
+                notify = getattr(self.bridge, 'capture_progress', None)
+                if notify:
+                    await notify(f"视频{job['stage']} {i}/{len(parts)}")
+                # AI 生成片段按视频归档到 regenerated/，与原始分割 segments/ 分开；
+                # 会话目录只保留任务状态与 VMD 中间结果。
+                folder = (self.fixed_root / 'regenerated' / job['job_id'] / k
+                          if job['plan'] else self.root / job['job_id'] / k)
+                folder.mkdir(parents=True, exist_ok=True)
+                if job['plan']:
+                    done[k] = await asyncio.to_thread(self.generate, path, job, part, folder)
+                else:
+                    data = await asyncio.to_thread(_capture, self.video(part['reference']))
+                    await asyncio.to_thread(media.merge_segment_vmds, [data], [part['frames']], folder)
+                    (folder / 'part.vmd').write_bytes(data)
+                    done[k] = True
+                _save(path, job)
+            if job['plan']:
+                job['result'] = self.publish(job['source'], manifest['prepared'],
+                                             [done[str(i+1)] for i in range(len(parts))], 'generated')
+                job['warning'] = '须对照原片复查身份、动作节拍和接缝；遮挡部分为推测。尚未动捕。'
+            else:
+                data = [(self.root / job['job_id'] / str(i+1) / 'part.vmd').read_bytes() for i in range(len(parts))]
+                merged, stats = await asyncio.to_thread(media.merge_segment_vmds, data,
+                                                        [p['frames'] for p in parts], self.root)
+                if self.bridge.capture_paused or self.bridge.scope.images is not self.images:
+                    raise MediaError('会话轮次已改变，请重新 @ 素材并续跑入库')
+                job['pending'] = 'import'
+                _save(path, job)
+                ok, note, receipt = await importer(self.bridge, job['name'], merged)
+                if not ok:
+                    raise MediaError(note)
+                job.pop('pending')
+                job.update(importReceipt=receipt, 已加入动作片段库=True, **stats)
+            job['status'] = 'succeeded'
+        except Exception as exc:
+            log.exception('视频任务失败 %s', job['job_id'])
+            reason = str(exc)[:400] if isinstance(exc, (MediaError, ValueError)) else type(exc).__name__
+            job.update(status='failed', error=f"第 {job['current']} 段：{reason}")
+        finally:
+            _save(path, job)

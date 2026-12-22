@@ -218,6 +218,12 @@ class AISession:
             from .tools.server import build_server
 
             self._bridge = ToolBridge(lambda: self.session_id, broadcast=self._broadcast)
+            async def capture_progress(label):
+                if self.is_streaming and not self._interrupted:
+                    self._progress.capture_label = label
+                    await self._notify_status()
+
+            self._bridge.capture_progress = capture_progress
             server = build_server(self._bridge)
             self._mcp_servers = {"editvmd": server}
         except Exception as exc:  # noqa: BLE001
@@ -247,6 +253,7 @@ class AISession:
         # ★ 先把等待中的编辑器工具请求全部失败掉 —— 否则它们会一直等到超时
         if self._bridge is not None:
             try:
+                self._bridge.capture_paused = True
                 self._bridge.fail_all("会话已停止")
             except Exception:  # noqa: BLE001
                 pass
@@ -273,6 +280,8 @@ class AISession:
     async def interrupt(self) -> None:
         """中断当前 turn（会话保持）。"""
         self._interrupted = True
+        if self._bridge:
+            self._bridge.capture_paused = True
         self._progress = ToolProgress()
         if self._client is not None and self._connected:
             try:
@@ -328,7 +337,10 @@ class AISession:
             scope = self._bridge.scope.begin(editor_context, prompt)
         else:
             scope = '编辑器未连接'
-        full_prompt = f"[动作和视频引用] {scope}\n[用户消息] {prompt}"
+        video_context = self._bridge.scope.video_prompt() if self._bridge else (
+            '[视频上下文] 当前会话未绑定视频；若用户要处理视频，请提示其使用 @ 选择视频。'
+        )
+        full_prompt = f"[动作和视频引用] {scope}\n{video_context}\n[用户消息] {prompt}"
 
         # 消息泵可能在 query 返回前就收到首个工具调用。
         self._state = SessionState.STREAMING
@@ -539,6 +551,8 @@ class AISession:
         max_turns = opt.settings.ai_max_turns
         max_turns_reached = stop_reason == "max_turns" or (is_error and num_turns >= max_turns)
         content = public_reply(full_text or "", allow_options=not (self._interrupted or is_error or max_turns_reached))
+        if self._bridge and '## options\n' in content:
+            self._bridge.scope.bind_video_choices(content)
 
         # 中断分支
         if self._interrupted:

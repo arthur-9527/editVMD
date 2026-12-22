@@ -1,4 +1,4 @@
-"""真实 SDK + 本机模拟 Messages，测试视频图片只进入查看请求。"""
+"""主 SDK 只收到预览路径和文本，独立视觉请求不携带会话历史。"""
 import asyncio
 import json
 import os
@@ -24,6 +24,31 @@ class PreviewTest(unittest.IsolatedAsyncioTestCase):
         self.scope = self.bridge.scope
         self.forward = server.make_forward(self.bridge)
         self.context = self.scope.begin(json.dumps([{**VIDEO, 'path': 'invalid', 'image_base64': 'invalid'}]), '')
+
+    async def test_occlusion_context(self):
+        tool = 'update_video_context'
+        fields = next(fields for name, _, fields in server.TOOL_SPECS if name == tool)
+        schema = server._tool_schema(tool, fields)
+        self.assertEqual(schema['properties']['has_occlusion']['type'], 'boolean')
+        self.assertEqual(schema['required'], [])
+
+        with TemporaryDirectory() as root, patch('app.storage.capture_video_path',
+                                                  return_value=Path(root) / 'clip.mp4'):
+            self.scope.begin(json.dumps([VIDEO]), '')
+            result = await self.forward(tool, {'is_single_person': True, 'is_single_shot': True})
+            self.assertFalse(result.get('is_error'), result)
+            self.assertNotIn('has_occlusion', self.scope.video_context)
+            for value in (True, False):
+                result = await self.forward(tool, {'has_occlusion': value})
+                self.assertFalse(result.get('is_error'), result)
+                self.scope.begin('', '继续')
+                prompt = json.loads(self.scope.video_prompt().removeprefix('[视频上下文] '))
+                self.assertIs(prompt['has_occlusion'], value)
+                self.assertTrue(prompt['is_single_person'])
+                other = ToolBridge(lambda: 'other-session', broadcast=None).scope
+                self.assertIsNone(other.video_context)
+                other.begin(json.dumps([VIDEO]), '')
+                self.assertIs(other.video_context['has_occlusion'], value)
 
     async def test_frames(self):
         import cv2
@@ -51,14 +76,30 @@ class PreviewTest(unittest.IsolatedAsyncioTestCase):
                 frames = (await run('extract_video_frames', seconds=[1, 2.5]))['frames']
                 self.assertEqual([f['frame'] for f in frames], [10, 25])
                 self.assertEqual((await run('extract_video_frames', frames=[12]))['frames'][0]['time_ms'], 1200)
-                await run('view_image', path=sheet['path'])
+                self.assertTrue(Path(sheet['path']).is_file())
+                with patch('app.ai.video_input.requests.post') as post:
+                    post.return_value.json.return_value = {'content': [{'type': 'text', 'text': '单人'}]}
+                    result = await run('view_image', path=sheet['path'])
+                    self.assertEqual(result['observation'], '单人')
+                    self.assertNotIn('base64', json.dumps(result))
+                    self.assertEqual(len(post.call_args.kwargs['json']['messages']), 1)
                 self.assertIsNone(self.scope.images.lookup('other', sheet['path']))
                 self.scope.begin(json.dumps([VIDEO]), '')
                 for value in (sheet['path'], '../clip.avi'):
                     self.assertTrue((await self.forward('view_image', {'reference': REF, 'path': value}))['is_error'])
 
+    def test_strip_history(self):
+        from app.ai.video_input import strip_media
+        messages = [{'content': [{'type': 'tool_result', 'content': [
+            {'type': 'image', 'source': 'old-image'}, {'type': 'text', 'text': 'preview.jpg'}]},
+            {'type': 'video', 'source': 'old-video'}]}]
+        strip_media(messages)
+        self.assertNotIn('old-', json.dumps(messages))
+        self.assertIn('preview.jpg', json.dumps(messages))
+
     @unittest.skipUnless(os.getenv('EDITVMD_TEST_VIDEO_SDK') == '1', '显式启用 bundled CLI 本机回放')
-    async def test_sdk_history(self):
+    @patch('app.ai.video_input.describe_preview', return_value='单人')
+    async def test_sdk_history(self, describe):
         import numpy as np
         from claude_agent_sdk import ClaudeSDKClient, ClaudeAgentOptions
         path = self.scope.images.save(REF, np.zeros((64, 64, 3), dtype=np.uint8))
@@ -121,7 +162,8 @@ class PreviewTest(unittest.IsolatedAsyncioTestCase):
                             self.assertFalse(reply.is_error, reply.result)
                             sid = reply.session_id
                             self.scope.begin('', '')
-                self.assertEqual(counts, [0, 1, 0, 0])
+                describe.assert_called_once()
+                self.assertEqual(counts, [0, 0, 0, 0])
                 history = ''.join(f.read_text(encoding='utf8') for f in Path(root).rglob('*.jsonl'))
                 self.assertIn(path, history)
                 self.assertNotIn('image/jpeg', history)

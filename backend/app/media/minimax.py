@@ -105,7 +105,8 @@ def _image_to_data_uri(path: Path) -> str:
     if not path.is_file():
         raise MediaError(f"首帧图不存在：{path}", code="missing_frame")
     b64 = base64.b64encode(path.read_bytes()).decode("ascii")
-    return f"data:image/png;base64,{b64}"
+    mime = 'jpeg' if path.suffix.lower() in ('.jpg', '.jpeg') else 'png'
+    return f"data:image/{mime};base64,{b64}"
 
 
 def _video_to_data_uri(path: Path) -> str:
@@ -251,6 +252,9 @@ def generate_ref2v(
     duration: int | None = None,
     resolution: str | None = None,
     ratio: str | None = None,
+    reference_images: tuple[Path, ...] = (),
+    resume_id: str | None = None,
+    on_submit=None,
 ) -> bytes:
     """参考视频 + 改动描述 → mp4 字节（视频再编辑）。
 
@@ -283,8 +287,17 @@ def generate_ref2v(
         "duration": dur,
         "ratio": rat,
     }
+    for image in reference_images:
+        body['content'].append({'type': 'image_url', 'role': 'reference_image',
+                                'image_url': {'url': _image_to_data_uri(image)}})
     log.info("[minimax] ref2v 再生成：参考=%s %ss %s %s", ref_video.name, dur, rat, res)
-    data = _run_body(body, key)
+    if resume_id or on_submit:
+        task_id = resume_id or _post_task(body, key)
+        if not resume_id:
+            on_submit(task_id)
+        data = _download(_poll(task_id, key))
+    else:
+        data = _run_body(body, key)
     log.info("[minimax] ref2v 完成：%d KB", len(data) // 1024)
     return data
 

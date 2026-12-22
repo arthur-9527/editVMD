@@ -481,6 +481,10 @@ def delete_video_asset(video_id: str, session: Session = Depends(get_session)) -
     delete_capture_video(rel_video)
     delete_capture_action(video_id)
     delete_legacy_media_file(legacy_action_rel_path(video_id))
+    fixed_video_root = settings.capture_videos_dir.parent / video_id
+    if fixed_video_root.is_dir() and not fixed_video_root.is_symlink():
+        import shutil
+        shutil.rmtree(fixed_video_root, ignore_errors=True)
     legacy_video = legacy_media_video_path(video_id)
     if legacy_video.is_file():
         legacy_video.unlink(missing_ok=True)

@@ -1,199 +1,209 @@
-"""上传视频的标准化、过程切片与分段动捕工具。
-
-片段和中间 VMD 只存在于会话临时目录；最终只返回合并后的 VMD 字节，
-不会创建 VideoAsset，也不会把片段暴露给视频列表或动作片段库。
-"""
+"""30fps 动捕时间轴。所有区间为左闭右开，关键帧密度不决定片段时长。"""
 from __future__ import annotations
 
 import logging
 import math
+import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 
 from .errors import MediaError
 from ..vmd_ops import vmd_export, vmd_lib
 
-log = logging.getLogger("editvmd.media.video_capture")
-
-TARGET_WIDTH = 1280
-TARGET_HEIGHT = 720
-TARGET_FPS = 30.0
-MAX_SECONDS = 30.0
+log = logging.getLogger(__name__)
+TARGET_FPS = 30
 
 
 def segment_durations(seconds: float) -> list[float]:
-    """返回 10 秒目标切片，最后 10~20 秒均分。
-
-    例：15 -> 8+7，35 -> 10+10+8+7。小于等于 10 秒不再切分。
-    """
     if not math.isfinite(seconds) or seconds <= 0:
-        raise MediaError("视频时长无效")
-    if seconds <= 10:
-        return [seconds]
-    full, remainder = divmod(seconds, 10)
-    full = int(full)
-    if remainder < 1e-6:
-        return [10.0] * full
-    if full <= 1:
-        parts = 2
-        base = seconds / parts
-        return [round(base + (0.5 if i == 0 else -0.5), 6) for i in range(parts)]
-    tail = 10.0 + remainder
-    a = math.ceil(tail / 2)
-    b = tail - a
-    return [10.0] * (full - 1) + [float(a), float(b)]
+        raise MediaError('视频时长无效')
+    result = []
+    while seconds > 20:
+        result.append(10)
+        seconds -= 10
+    if seconds > 10:
+        first = math.ceil(seconds / 2)
+        result.append(first)
+        seconds -= first
+    return result + [seconds]
+
+
+def segment_frames(count: int) -> list[int]:
+    return [round(d * TARGET_FPS) for d in segment_durations(count / TARGET_FPS)]
 
 
 def _cv2():
     try:
         import cv2
-    except ImportError as exc:  # pragma: no cover - environment dependent
-        raise MediaError("视频处理需要安装 OpenCV") from exc
-    return cv2
+        return cv2
+    except ImportError as exc:
+        raise MediaError('视频处理需要 OpenCV') from exc
 
 
-def _open(path: Path):
-    cv2 = _cv2()
-    cap = cv2.VideoCapture(str(path))
-    if not cap.isOpened():
+def _open(path):
+    cv = _cv2()
+    cap = cv.VideoCapture(str(path))
+    values = [cap.get(k) for k in (cv.CAP_PROP_FPS, cv.CAP_PROP_FRAME_COUNT,
+                                   cv.CAP_PROP_FRAME_WIDTH, cv.CAP_PROP_FRAME_HEIGHT)]
+    if not cap.isOpened() or not all(math.isfinite(v) and v > 0 for v in values):
         cap.release()
-        raise MediaError("视频无法解码")
-    fps = float(cap.get(cv2.CAP_PROP_FPS))
-    count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    if not math.isfinite(fps) or fps <= 0 or count <= 0 or width <= 0 or height <= 0:
+        raise MediaError('视频无法解码或元数据无效')
+    return cap, values[0], *map(int, values[1:])
+
+
+def _writer(path, size):
+    cv = _cv2()
+    writer = cv.VideoWriter(str(path), cv.VideoWriter_fourcc(*'mp4v'), TARGET_FPS, size)
+    if not writer.isOpened():
+        writer.release()
+        raise MediaError('缺少 OpenCV mp4v 编码能力或无法写入临时目录')
+    return writer
+
+
+def verify(path, count, size):
+    cap, fps, declared, w, h = _open(path)
+    try:
+        if (w, h) != size or abs(fps - TARGET_FPS) > .001 or declared != count:
+            raise MediaError(f'视频规格异常：{w}x{h}@{fps}，{declared} 帧，预期 {size}@30，{count} 帧')
+        for i in range(count):
+            if not cap.read()[0]:
+                raise MediaError(f'回读视频第 {i + 1} 帧失败')
+        if cap.read()[0]:
+            raise MediaError('输出视频多出帧')
+    finally:
         cap.release()
-        raise MediaError("视频元数据无效")
-    return cap, fps, count, width, height
+    return dict(width=w, height=h, fps=fps, frames=count, seconds=count / fps)
 
 
-def _output_size(width: int, height: int) -> tuple[int, int]:
-    # 只处理竖屏/横屏 16:9；保持方向并缩放到不超过 1280x720 或 720x1280。
-    portrait = height > width
-    max_w, max_h = (TARGET_HEIGHT, TARGET_WIDTH) if portrait else (TARGET_WIDTH, TARGET_HEIGHT)
-    scale = min(max_w / width, max_h / height, 1.0)
-    out_w = max(2, int(round(width * scale / 2) * 2))
-    out_h = max(2, int(round(height * scale / 2) * 2))
-    return out_w, out_h
+def check_encoder():
+    import numpy as np
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'check.mp4'
+        writer = _writer(path, (32, 32))
+        try:
+            writer.write(np.zeros((32, 32, 3), dtype=np.uint8))
+        finally:
+            writer.release()
+        verify(path, 1, (32, 32))
+    if not shutil.which('ffmpeg'):
+        log.warning('未发现 ffmpeg，使用 OpenCV 恒帧率采样；变帧率素材建议安装 FFmpeg')
 
 
 def normalize_video(source: Path, work_dir: Path) -> tuple[Path, dict]:
-    """转成 30fps、最长边不超过 720p 的 mp4，并返回事实。"""
-    cv2 = _cv2()
-    cap, fps, count, width, height = _open(source)
-    out_w, out_h = _output_size(width, height)
-    seconds = count / fps
-    normalized = work_dir / "normalized.mp4"
+    cv = _cv2()
     work_dir.mkdir(parents=True, exist_ok=True)
-    writer = cv2.VideoWriter(str(normalized), cv2.VideoWriter_fourcc(*"mp4v"), TARGET_FPS, (out_w, out_h))
-    if not writer.isOpened():
+    path = work_dir / 'normalized.mp4'
+    cap, fps, count, w, h = _open(source)
+    scale = min(1280 / max(w, h), 720 / min(w, h))
+    size = tuple(max(2, round(v * scale / 2) * 2) for v in (w, h))
+    total = max(1, round(count * TARGET_FPS / fps))
+    ffmpeg = shutil.which('ffmpeg')
+    # 满足方向性 720p 边界且原帧率不超过 30 时按用户规则不压缩，
+    # 但以恒帧率输出要求为准：低于 30fps 的素材同样需补帧至 30fps。
+    already_within_resolution = (w <= 1280 and h <= 720) or (w <= 720 and h <= 1280)
+    if already_within_resolution and abs(fps - TARGET_FPS) < .001:
         cap.release()
-        raise MediaError("无法创建标准化视频（当前 OpenCV 缺少 mp4 编码器）")
+        return source, verify(source, count, (w, h))
     try:
-        # 目标帧时间采样，避免输入高帧率时重复写入过多帧。
-        out_count = max(1, int(round(seconds * TARGET_FPS)))
-        for index in range(out_count):
-            source_index = min(count - 1, int(round(index * fps / TARGET_FPS)))
-            cap.set(cv2.CAP_PROP_POS_FRAMES, source_index)
-            ok, frame = cap.read()
-            if not ok:
-                continue
-            if (frame.shape[1], frame.shape[0]) != (out_w, out_h):
-                frame = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
-            writer.write(frame)
-    finally:
-        cap.release()
-        writer.release()
-    if not normalized.is_file() or normalized.stat().st_size == 0:
-        raise MediaError("视频标准化失败")
-    return normalized, {"width": out_w, "height": out_h, "fps": 30.0, "seconds": round(out_count / TARGET_FPS, 3), "frames": out_count}
-
-
-def split_video(normalized: Path, work_dir: Path) -> list[tuple[Path, float]]:
-    """按规则切片；返回过程文件及其秒数。"""
-    cv2 = _cv2()
-    cap, fps, count, width, height = _open(normalized)
-    total = count / fps
-    durations = segment_durations(total)
-    result: list[tuple[Path, float]] = []
-    frame_start = 0
-    try:
-        for number, duration in enumerate(durations):
-            frame_count = count - frame_start if number == len(durations) - 1 else max(1, round(duration * fps))
-            frame_end = min(count, frame_start + frame_count)
-            path = work_dir / f"segment-{number:03d}.mp4"
-            writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), TARGET_FPS, (width, height))
-            if not writer.isOpened():
-                raise MediaError("无法写入视频片段")
+        if ffmpeg:
+            cmd = [ffmpeg, '-nostdin', '-v', 'error', '-xerror', '-y', '-i', str(source),
+                   '-an', '-vf', f'fps=30,scale={size[0]}:{size[1]},setsar=1',
+                   '-c:v', 'mpeg4', '-q:v', '3', str(path)]
+            result = subprocess.run(cmd, capture_output=True, timeout=900)
+            if result.returncode:
+                raise MediaError('FFmpeg 标准化失败：' + result.stderr.decode(errors='replace')[-300:])
+        else:
+            writer = _writer(path, size)
             try:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, frame_start)
-                for _ in range(frame_start, frame_end):
+                out = 0
+                for index in range(count):
                     ok, frame = cap.read()
                     if not ok:
-                        break
+                        raise MediaError(f'解码第 {index + 1} 帧失败')
+                    while out < total and min(count - 1, round(out * fps / TARGET_FPS)) == index:
+                        writer.write(cv.resize(frame, size) if size != (w, h) else frame)
+                        out += 1
+                if cap.read()[0]:
+                    raise MediaError('源帧数与元数据不符，请使用 FFmpeg')
+            finally:
+                writer.release()
+    finally:
+        cap.release()
+    return path, verify(path, total, size)
+
+
+def split_video(normalized: Path, work_dir: Path, start=0, end=None):
+    work_dir.mkdir(parents=True, exist_ok=True)
+    cap, fps, count, w, h = _open(normalized)
+    end = count if end is None else end
+    result = []
+    try:
+        if abs(fps - TARGET_FPS) > .001 or not 0 <= start < end <= count:
+            raise MediaError('要求标准化视频和有效帧区间 [start,end)')
+        for _ in range(start):
+            if not cap.grab():
+                raise MediaError('裁剪起点不可达')
+        for n, length in enumerate(segment_frames(end - start), 1):
+            path = work_dir / f'segment-{n:03d}.mp4'
+            writer = _writer(path, (w, h))
+            try:
+                for i in range(length):
+                    ok, frame = cap.read()
+                    if not ok:
+                        raise MediaError(f'第 {n} 段第 {i + 1} 帧解码失败')
                     writer.write(frame)
             finally:
                 writer.release()
-            if not path.is_file() or path.stat().st_size == 0:
-                raise MediaError(f"视频片段 {number + 1} 写入失败")
-            actual = (frame_end - frame_start) / TARGET_FPS
-            result.append((path, actual))
-            frame_start = frame_end
+            verify(path, length, (w, h))
+            result.append((path, length / TARGET_FPS))
     finally:
         cap.release()
     return result
 
 
-def _shift_vmd(data: bytes, offset: int) -> list[tuple]:
-    with tempfile.TemporaryDirectory() as td:
-        path = Path(td) / "part.vmd"
-        path.write_bytes(data)
-        parsed = vmd_lib.parse_vmd(path)
-    records = []
-    for name, keys in parsed.bones.items():
-        for key in keys:
-            records.append((name, key.frame + offset, key.pos, key.rot, key.interp))
-    return records
-
-
-def merge_segment_vmds(vmds: list[bytes]) -> tuple[bytes, dict]:
-    """按 30fps 帧偏移合并分段 VMD，保留骨骼轨道。"""
-    if not vmds:
-        raise MediaError("没有可合并的动捕结果")
-    records: list[tuple] = []
+def merge_segment_vmds(vmds: list[bytes], lengths: list[int], work_dir=None):
+    if not vmds or len(vmds) != len(lengths):
+        raise MediaError('动捕结果与时间轴不一致')
+    bones, morphs, last, warnings = {}, {}, {}, []
     offset = 0
-    source_bones = set()
-    for data in vmds:
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "part.vmd"
-            p.write_bytes(data)
-            parsed = vmd_lib.parse_vmd(p)
-            source_bones.update(parsed.bones)
-            max_frame = parsed.max_frame
+    with tempfile.TemporaryDirectory(dir=work_dir) as tmp:
+        path = Path(tmp) / 'motion.vmd'
+        for i, (data, length) in enumerate(zip(vmds, lengths), 1):
+            path.write_bytes(data)
+            parsed = vmd_lib.parse_vmd(path)
+            before = len(bones)
             for name, keys in parsed.bones.items():
                 for key in keys:
-                    records.append((name, key.frame + offset, key.pos, key.rot, key.interp))
-            offset += max_frame + 1
-    with tempfile.TemporaryDirectory() as td:
-        out = Path(td) / "merged.vmd"
-        vmd_export.write_vmd(records, out)
-        data = out.read_bytes()
-    return data, {"segments": len(vmds), "frames": offset, "bone_records": len(records), "bones": len(source_bones)}
-
-
-def capture_segments(session, source: Path, video_id: str, name: str) -> dict:
-    """标准化、切片、逐段复用现有动捕，再合并；所有过程文件在 finally 清理。"""
-    with tempfile.TemporaryDirectory(prefix=f"capture-{video_id}-") as td:
-        work = Path(td)
-        normalized, media = normalize_video(source, work)
-        segments = split_video(normalized, work)
-        vmds = []
-        from . import pipeline
-        for segment, _duration in segments:
-            vmds.append(pipeline._video_to_vmd_bytes(session, segment))
-        merged, stats = merge_segment_vmds(vmds)
-    return {"vmd_bytes": merged, "media": media, "segments": stats["segments"], "frames": stats["frames"], "bones": stats["bones"], "name": name}
-
-
-__all__ = ["segment_durations", "normalize_video", "split_video", "merge_segment_vmds", "capture_segments"]
+                    if not name or not all(map(math.isfinite, (*key.pos, *key.rot))) or key.frame > length:
+                        raise MediaError(f'第 {i} 段骨骼数据异常')
+                    if key.frame == length:
+                        continue  # 共用端点归下一段
+                    if name in ('センター', '全ての親', 'グルーブ') and name in last:
+                        prev_i, prev = last[name]
+                        if prev_i != i and (math.dist(prev.pos, key.pos) > 2 or
+                                abs(sum(a*b for a, b in zip(prev.rot, key.rot))) < .92):
+                            warnings.append(f'第 {i} 段 {name} 位移或朝向可能跳变')
+                    last[name] = (i, key)
+                    bones[name, offset + key.frame] = (key.pos, key.rot, key.interp)
+            if len(bones) == before:
+                raise MediaError(f'第 {i} 段无有效骨骼')
+            for name, keys in parsed.morphs.items():
+                for frame, weight in keys:
+                    if not name or not math.isfinite(weight) or frame > length:
+                        raise MediaError(f'第 {i} 段表情数据异常')
+                    if frame < length:
+                        morphs[name, offset + frame] = weight
+            offset += length
+        # 稀疏尾帧仍须保留完整播放时长；同名同帧采用后值。
+        name, at = max(bones, key=lambda k: k[1])
+        bones[name, offset - 1] = bones[name, at]
+        vmd_export.write_vmd([(*k, *v) for k, v in bones.items()], path,
+                             morphs=[(*k, v) for k, v in morphs.items()])
+        check = vmd_lib.parse_vmd(path)
+        if (check.max_frame != offset - 1 or
+                {(n, k.frame) for n, keys in check.bones.items() for k in keys} != bones.keys() or
+                {(n, f) for n, keys in check.morphs.items() for f, _ in keys} != morphs.keys()):
+            raise MediaError('合并 VMD 回读校验失败')
+        return path.read_bytes(), dict(segments=len(lengths), frames=offset, bones=len(check.bones),
+                                       bone_records=len(bones), morph_records=len(morphs), warnings=warnings)

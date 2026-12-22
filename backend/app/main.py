@@ -54,6 +54,13 @@ if not logging.getLogger().handlers:
 async def lifespan(app: FastAPI):
     """启动：等库 → 建表 → 确保存储目录；关闭：无需收尾。"""
     settings.ensure_dirs()
+    from .media.video_capture import check_encoder
+    from .ai.tools.capture_jobs import cleanup
+    try:
+        check_encoder()
+    except Exception as exc:
+        log.error('视频分段编码不可用：%s', exc)
+    cleanup(settings.ai_workspace_dir)
     wait_for_db()
     init_db()
 
