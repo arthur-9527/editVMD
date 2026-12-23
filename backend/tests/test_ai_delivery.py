@@ -177,6 +177,29 @@ class Delivery(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             scope.authorize('export_vmd', {'target': saved})
 
+    def test_unversioned_mention_can_be_inspected_and_returns_authoritative_target(self):
+        for kind in ('clip', 'placement'):
+            with self.subTest(kind=kind):
+                scope = MotionScope()
+                ref = {'kind': kind, 'id': f'library-{kind}', 'from': 0, 'to': 120}
+                scope.begin(json.dumps([ref]), '开始的时候帮我将手指全部张开')
+
+                # First inspection succeeds without version, and any model-invented version is stripped.
+                inspect_args = {'target': {**ref, 'version': ref['id'], 'modelVersion': 'stale'}}
+                scope.authorize('inspect_motion', inspect_args)
+                self.assertNotIn('version', inspect_args['target'])
+                self.assertNotIn('modelVersion', inspect_args['target'])
+
+                receipt = {**ref, 'version': 'live-clip-version', 'modelVersion': None}
+                scope.record('inspect_motion', {'ok': True, 'data': {'target': receipt, 'samples': []}})
+
+                # Write tools still require the exact version returned by inspect_motion.
+                scope.authorize('preview_motion', {'target': dict(receipt)})
+                with self.assertRaisesRegex(ValueError, '请先读取引用动作的版本'):
+                    scope.authorize('preview_motion', {'target': {**receipt, 'version': 'stale'}})
+                with self.assertRaisesRegex(ValueError, '请先读取引用动作的版本'):
+                    scope.authorize('preview_motion', {'target': dict(ref)})
+
     def test_public_reply(self):
         reply = '已保存 01_精简_招手.vmd\n<details>\n当前候选版本\nrequestId abc\n</details>\ndraftVersion 123\npreview.webm'
         self.assertEqual(public_reply(reply), '已保存 01_精简_招手.vmd')

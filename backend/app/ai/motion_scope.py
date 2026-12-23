@@ -67,18 +67,77 @@ def _key(target: Any) -> tuple[str, str]:
 
 
 class MotionScope:
-    def __init__(self) -> None:
+    def __init__(self, session_id_provider=None) -> None:
+        self._session_id_provider = session_id_provider
+        self._scope_loaded = False
         self.refs: dict[tuple[str, str], dict] = {}
         self.videos: dict[str, dict] = {}
         # 当前会话的视频上下文。视频引用由 @ 设置，后续轮次不带 @ 时保留；
         # 新会话会创建新的 MotionScope，因此不会跨会话泄漏。
         self.video_context: dict[str, Any] | None = None
         self.images = VideoImages()
+        # 任务围栏：切换/清空视频或会话中断时递增，与同视频预览图缓存解耦。
+        self.turn_epoch: int = 0
         self.saved: dict[tuple[str, str], dict] = {}
         self.checked: dict[tuple[str, str], dict] = {}
         self.sampled = set()
         self.without_candidate: set[tuple[str, str]] = set()
         self.download = False
+
+    def _scope_path(self):
+        sid = self._session_id_provider() if callable(self._session_id_provider) else None
+        if not isinstance(sid, str) or not sid:
+            return None
+        from ..storage import ai_session_root
+        return ai_session_root(sid) / 'scope.json'
+
+    def _load_scope(self) -> None:
+        if self._scope_loaded:
+            return
+        path = self._scope_path()
+        if not path:
+            return
+        self._scope_loaded = True
+        if not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding='utf8'))
+            if not isinstance(data, dict):
+                return
+            raw_videos = data.get('videos')
+            if isinstance(raw_videos, dict):
+                loaded: dict[str, dict] = {}
+                for ref, item in raw_videos.items():
+                    if isinstance(ref, str) and re.fullmatch('[0-9a-f]{32}', ref) and isinstance(item, dict):
+                        loaded[ref] = item
+                if loaded and not self.videos:
+                    self.videos = loaded
+            video_id = data.get('video_id')
+            if isinstance(video_id, str) and video_id in self.videos and self.video_context is None:
+                self.video_context = dict(self.videos[video_id])
+                self._load_video_cache()
+        except (OSError, TypeError, ValueError):
+            return
+
+    def _save_scope(self) -> None:
+        path = self._scope_path()
+        if not path:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = path.with_suffix('.tmp')
+            payload = {
+                'videos': self.videos,
+                'video_id': self.video_context.get('id') if self.video_context else None,
+            }
+            temp.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False), encoding='utf8')
+            temp.replace(path)
+        except (OSError, TypeError, ValueError):
+            return
+
+    def _reset_images(self) -> None:
+        self.images.close()
+        self.images = VideoImages()
 
     def bind_video_choices(self, content: str) -> None:
         self._video_choices = {}
@@ -92,32 +151,15 @@ class MotionScope:
                 }
 
     def begin(self, context: str, prompt: str) -> str:
+        self._load_scope()
         pending = getattr(self, '_video_choices', {})
         self._video_choices = {}
-        # 有新的 @ 视频时切换当前视频；普通追问/续改不清空会话级视频上下文。
-        incoming_videos: dict[str, dict] = {}
+        prev_video_ids = tuple(sorted(self.videos))
+        next_videos = self.videos
+        context_valid = False
         if context:
-            try:
-                items = json.loads(context)
-                incoming_videos = {
-                    str(item['id']): item for item in items
-                    if isinstance(item, dict) and item.get('kind') == 'video'
-                    and isinstance(item.get('id'), str)
-                }
-            except (TypeError, ValueError, KeyError):
-                incoming_videos = {}
-        self.videos = incoming_videos or ({} if context else pending.get(prompt.strip(), self.videos))
-        if self.videos:
-            selected = next(iter(self.videos.values()))
-            if self.video_context is None or context:
-                self.video_context = dict(selected)
-                self._load_video_cache()
-        elif context:
-            self.video_context = None
-        self.images.close()
-        self.images = VideoImages()
-        if context:
-            self.refs = {}
+            parsed_videos: dict[str, dict] = {}
+            parsed_refs: dict[tuple[str, str], dict] = {}
             try:
                 items = json.loads(context)
                 if not isinstance(items, list):
@@ -135,22 +177,50 @@ class MotionScope:
                             video['duration_ms'] = duration
                         if t.get('status') in ('queued', 'converting', 'ready', 'failed'):
                             video['status'] = t['status']
-                        self.videos[ref] = video
+                        parsed_videos[ref] = video
                     else:
-                        self.refs[_key(t)] = {k: t[k] for k in ('kind', 'id', 'from', 'to', 'version') if k in t}
+                        parsed_refs[_key(t)] = {k: t[k] for k in ('kind', 'id', 'from', 'to', 'version') if k in t}
+                context_valid = True
             except (TypeError, ValueError):
                 self.refs = {}
-                self.videos = {}
-        elif self.saved:
-            self.refs = self.saved.copy() if len(self.saved) == 1 else {}
+                next_videos = {}
+            if context_valid:
+                self.refs = parsed_refs
+                # 有新的 @ 视频时切换当前视频；本轮仅 @ 动作/编排时保留已有会话级视频。
+                if parsed_videos:
+                    next_videos = parsed_videos
+        else:
+            if prompt.strip() in pending:
+                next_videos = pending[prompt.strip()]
+            if self.saved:
+                self.refs = self.saved.copy()
+
+        self.videos = next_videos
+        next_video_ids = tuple(sorted(self.videos))
+        video_changed = next_video_ids != prev_video_ids
+        explicit_video = context_valid and bool(parsed_videos)
+        if self.videos:
+            if video_changed or explicit_video or self.video_context is None or self.video_context.get('id') not in self.videos:
+                selected = next(iter(self.videos.values()))
+                self.video_context = dict(selected)
+                self._load_video_cache()
+        else:
+            self.video_context = None
+
+        if video_changed:
+            self.turn_epoch += 1
+            self._reset_images()
+        if context or prompt.strip() in pending:
+            self._save_scope()
+
         self.saved.clear()
         self.checked.clear()
         self.sampled.clear()
         self.without_candidate.clear()
         self.download = bool(re.search(r'下载|导出|download|export', prompt, re.I))
-        if not self.refs and not self.videos and not self.video_context:
-            return '无可用动作引用。修改已有动作或处理视频时请用户用 @ 选择。'
-        label = '本次 @ 引用' if context else '本会话当前视频（无需重复 @）及引用'
+        if not self.refs and not self.videos:
+            return '无可用动作或视频引用。修改已有动作或处理视频时请用户用 @ 选择。'
+        label = '本次 @ 引用（动作引用默认不含 version；首次检查请直接调用 inspect_motion，不要要求用户重新 @；检查回执会提供后续写操作所需版本；视频已绑定，看画面时若预览不在缓存请直接重新生成预览，不要要求用户重新 @）' if context else '本会话当前视频（无需重复 @）及引用'
         values = [*self.refs.values(), *self.videos.values()]
         return label + json.dumps(values, ensure_ascii=False)
 
@@ -276,6 +346,10 @@ class MotionScope:
             ref = self.saved[key]
         if not ref:
             raise ValueError('请用 @ 选择要处理的动作')
+        if tool == 'inspect_motion' and not ref.get('version'):
+            # 首次 @ 引用不带版本；读取当前对象并由编辑器返回权威版本回执。
+            target = {k: v for k, v in target.items() if k not in ('version', 'modelVersion')}
+            args['target'] = target
         if ref.get('version') and target.get('version', ref['version']) != ref['version']:
             raise ValueError('动作已变化，请重新 @ 选择')
         for field in ('from', 'to'):

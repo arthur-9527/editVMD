@@ -88,6 +88,7 @@ class Workspace:
         self.fixed_root = capture_video_path(self.video_id).parent / self.video_id if self.video_id else self.root
         self.fixed_root.mkdir(parents=True, exist_ok=True)
         self.images = bridge.scope.images
+        self.turn_epoch = getattr(bridge.scope, 'turn_epoch', 0)
 
     def read(self, ref, kind):
         path = self.root / (_id(ref) + '.json')
@@ -503,7 +504,7 @@ class Workspace:
                 k = str(i)
                 if k in done:
                     continue
-                if self.bridge.capture_paused or self.bridge.scope.images is not self.images:
+                if self.bridge.capture_paused or getattr(self.bridge.scope, 'turn_epoch', 0) != self.turn_epoch:
                     job.update(status='interrupted', error='任务已暂停，可续跑')
                     return
                 job['current'] = i
@@ -536,7 +537,7 @@ class Workspace:
                 data = [(self.root / job['job_id'] / str(i+1) / 'part.vmd').read_bytes() for i in range(len(parts))]
                 merged, stats = await asyncio.to_thread(media.merge_segment_vmds, data,
                                                         [p['frames'] for p in parts], self.root)
-                if self.bridge.capture_paused or self.bridge.scope.images is not self.images:
+                if self.bridge.capture_paused or getattr(self.bridge.scope, 'turn_epoch', 0) != self.turn_epoch:
                     raise MediaError('会话轮次已改变，请重新 @ 素材并续跑入库')
                 job['pending'] = 'import'
                 _save(path, job)

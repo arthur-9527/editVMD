@@ -194,9 +194,21 @@ class PreviewTest(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn('base64', json.dumps(result))
                     self.assertEqual(len(post.call_args.kwargs['json']['messages']), 1)
                 self.assertIsNone(self.scope.images.lookup('other', sheet['path']))
+                # 同一视频再次 @ 保留当前预览缓存；非法路径仍被拒绝。
                 self.scope.begin(json.dumps([VIDEO]), '')
-                for value in (sheet['path'], '../clip.avi'):
-                    self.assertTrue((await self.forward('view_image', {'reference': REF, 'path': value}))['is_error'])
+                with patch('app.ai.video_input.requests.post') as post:
+                    post.return_value.json.return_value = {'content': [{'type': 'text', 'text': '仍可读'}]}
+                    self.assertEqual((await run('view_image', path=sheet['path']))['observation'], '仍可读')
+                self.assertTrue((await self.forward('view_image', {'reference': REF, 'path': '../clip.avi'}))['is_error'])
+                # 缓存失效（如重启后内存预览已丢）时，报错提示直接重生成而非要求用户重新 @。
+                self.scope._reset_images()
+                expired = await self.forward('view_image', {'reference': REF, 'path': sheet['path']})
+                self.assertTrue(expired['is_error'])
+                self.assertIn('无需让用户重新 @', expired['content'][0]['text'])
+                # 切换到不同视频时旧视频引用未授权，仍被拒绝。
+                other_video = {**VIDEO, 'id': 'b' * 32, 'label': 'other'}
+                self.scope.begin(json.dumps([other_video]), '')
+                self.assertTrue((await self.forward('view_image', {'reference': REF, 'path': sheet['path']}))['is_error'])
 
     def test_strip_history(self):
         from app.ai.video_input import strip_media

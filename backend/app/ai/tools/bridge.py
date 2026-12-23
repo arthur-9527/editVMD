@@ -62,7 +62,7 @@ class ToolBridge:
         self._broadcast = broadcast
         self._timeout = timeout
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        self.scope = MotionScope()
+        self.scope = MotionScope(session_id_provider=session_id_provider)
         self.client_id = ''
 
     @property

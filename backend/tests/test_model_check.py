@@ -19,6 +19,7 @@ import requests
 
 from backend.app import system_config
 from backend.app.ai import model_check
+from backend.app.ai.vision_budget import vision_budget
 from backend.app.routers import system as system_router
 
 # 固定探针：答案集合只认「红」，便于断言「正确答案而非任意文本」。
@@ -89,9 +90,11 @@ class ModelCheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(kwargs['allow_redirects'])
         connect, read = kwargs['timeout']
         self.assertLessEqual(connect, 10)
-        self.assertLessEqual(read, 30)
+        self.assertLessEqual(read, 45)
         payload = kwargs['json']
         self.assertEqual(payload['model'], self.settings.ai_model)
+        self.assertEqual(payload['max_tokens'], 2048)
+        self.assertNotIn('thinking', payload)
         content = payload['messages'][0]['content']
         image = next(b for b in content if b['type'] == 'image')
         self.assertEqual(image['source']['media_type'], 'image/png')
@@ -127,6 +130,31 @@ class ModelCheckTests(unittest.IsolatedAsyncioTestCase):
             images.add(probe['image_b64'])
         # 随机色块 / 形状 / 位置：多次生成不应全部相同。
         self.assertGreater(len(images), 1)
+
+    def test_vision_budget_is_generous_and_provider_safe(self):
+        # DeepSeek 官方兼容接口：显式给出思考预算，且总预算大于思考预算。
+        deepseek = vision_budget('https://api.deepseek.com/anthropic', 'deepseek-flash')
+        self.assertEqual(deepseek['max_tokens'], 4096)
+        self.assertEqual(deepseek['thinking'], {'type': 'enabled', 'budget_tokens': 2048})
+        preview = vision_budget('https://api.deepseek.com/anthropic/', 'DeepSeek-Flash', preview=True)
+        self.assertEqual(preview['max_tokens'], 8192)
+        self.assertGreater(preview['max_tokens'], preview['thinking']['budget_tokens'])
+        # 其它兼容服务：只放宽总输出预算，不强行发送可能不被支持的 thinking。
+        for url, model in (('https://gw.example', 'gpt-6.3-astra'), ('https://api.deepseek.com', 'deepseek-chat')):
+            budget = vision_budget(url, model)
+            self.assertNotIn('thinking', budget)
+            self.assertGreaterEqual(budget['max_tokens'], 2048)
+
+    def test_thinking_block_before_text_is_accepted(self):
+        response = FakeResponse(200, {'content': [
+            {'type': 'thinking', 'thinking': '先分析图片内容……'},
+            {'type': 'text', 'text': '红色'},
+        ]})
+        with patch.object(model_check, 'make_probe', return_value=PROBE), \
+                patch.object(model_check.requests, 'post', return_value=response) as post:
+            result = model_check.perform_check(self.settings)
+        self.assertEqual(result['status'], 'ok')
+        self.assertEqual(post.call_args.kwargs['json']['max_tokens'], 2048)
 
     def test_answer_must_match_probe_color(self):
         cases = [('红色', 'ok', None), ('red', 'ok', None), ('蓝色', 'failed', 'unverified'),

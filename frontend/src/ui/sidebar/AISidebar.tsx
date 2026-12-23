@@ -355,11 +355,13 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
       const candidate = videoMentions([asset])[0];
       if (candidate) {
         const token = `@${candidate.label} `;
+        const currentText = taRef.current?.value ?? text;
+        const start = currentText.length;
         setBoundMentions(previous => [
-          ...previous,
-          { start: text.length, token: token.trimEnd(), key: candidate.key, detail: candidate.detail },
+          ...moveBindings(previous, currentText, `${currentText}${token}`),
+          { start, token: token.trimEnd(), key: candidate.key, detail: candidate.detail },
         ]);
-        setText(previous => `${previous}${token}`);
+        setText(`${currentText}${token}`);
       }
     } catch (error) {
       setMentionError(error instanceof Error ? error.message : '视频上传失败');

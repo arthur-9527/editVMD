@@ -601,7 +601,7 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
     ),
     (
         "inspect_motion",
-        "只读检查明确引用的动作目标。target 为 @ 引用绑定的目标或 {kind:clip,id}，可指定 [from,to)，块使用编排帧。frames 为最多24个整数，空数组仅返回内部检查数据。",
+        "只读检查明确引用的动作目标。target 直接使用 @ 引用的 {kind:clip|placement,id,from,to}；首次检查省略 version 和 modelVersion，回执会返回当前版本供后续写操作使用。frames 为最多24个整数，空数组仅返回内部检查数据。",
         {"target": dict, "frames": list},
     ),
     (
@@ -1398,7 +1398,7 @@ def make_forward(bridge: ToolBridge):
                 path = None
                 if not isinstance(ref, str) or ref not in bridge.scope.videos:
                     if not bridge.scope.videos or tool in ('capture_video_motion', 'transfer_video_face'):
-                        return _err('请在本轮用 @ 选择上传视频')
+                        return _err('当前会话未绑定该上传视频，请用 @ 重新选择视频')
                     path = capture_jobs.Workspace(bridge).video(ref)
                 if tool == 'inspect_video':
                     if path:
@@ -1410,7 +1410,7 @@ def make_forward(bridge: ToolBridge):
                     from ..video_input import describe_preview
                     image = bridge.scope.images.lookup(ref, args.get('path'))
                     if not image:
-                        return _err('预览无效或已过期，请重新生成')
+                        return _err('预览图已不在当前缓存中，请直接重新调用 make_contact_sheet 或 extract_video_frames 生成新预览后再 view_image；无需让用户重新 @ 视频。')
                     observation = await asyncio.to_thread(describe_preview, image, args.get('question', ''))
                     return _to_content(tool, {'path': args['path'], 'reference': ref, 'observation': observation})
                 if tool in ('analyze_video_for_capture', 'make_contact_sheet', 'extract_video_frames'):
@@ -1600,10 +1600,18 @@ def _tool_schema(name: str, fields: dict[str, type]) -> dict[str, Any]:
                 or name in _POSE_WRITE_TOOLS or name in _ADVANCED_WRITE_TOOLS:
             required.append('version')
         kinds = ['clip', 'placement']
+        version_desc = '可选；首次 @ 引用不含 version，直接省略即可，禁止填入 id' if name == 'inspect_motion' else None
+        model_version_desc = (
+            '可选；首次检查请省略，后续沿用检查回执中的模型版本，未加载为 null'
+            if name == 'inspect_motion'
+            else '沿用检查回执中的模型版本，未加载为 null'
+        )
+        version_schema = {'type': 'string', **({'description': version_desc} if version_desc else {})}
         properties['target'].update(required=required, properties={
             'kind': {'enum': kinds},
-            'id': {'type': 'string'}, 'version': {'type': 'string'},
-            'modelVersion': {'type': ['string', 'null'], 'description': '沿用检查回执中的模型版本，未加载为 null'},
+            'id': {'type': 'string'},
+            'version': version_schema,
+            'modelVersion': {'type': ['string', 'null'], 'description': model_version_desc},
             'from': {'type': 'integer'}, 'to': {'type': 'integer'},
         })
     if name == 'transfer_body_part':

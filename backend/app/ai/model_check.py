@@ -37,13 +37,15 @@ from typing import Any
 import requests
 
 from .. import system_config
+from .vision_budget import vision_budget
 
 log = logging.getLogger("editvmd.ai.model_check")
 
 RESULT_FILENAME = 'ai_model_check.json'
-# 短超时：自检只是单次识图，不能长时间占用线程。
+# 视觉模型可能先输出较长思考过程，再输出最终答案；给足预算和等待时间，
+# 避免在思考阶段触发 max_tokens 而没有 text 块。
 CONNECT_TIMEOUT = 5
-READ_TIMEOUT = 20
+READ_TIMEOUT = 45
 PROBE_READ_TIMEOUT = 10
 
 # (色块字符, RGB, 可接受答案)。答案集合刻意收紧：只认这些词。
@@ -284,7 +286,7 @@ def _check_once(url: str, model: str, key: str, started: float) -> dict[str, Any
                                      'data': probe['image_b64']}},
         {'type': 'text', 'text': probe['question']},
     ]
-    payload = {'model': model, 'max_tokens': 64,
+    payload = {'model': model, **vision_budget(url, model),
                'messages': [{'role': 'user', 'content': content}]}
     try:
         response = requests.post(url.rstrip('/') + '/v1/messages', json=payload,

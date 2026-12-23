@@ -37,6 +37,20 @@ export function moveBindings(items: Binding[], before: string, after: string): B
   });
 }
 
+function hasUnboundMention(segment: string, choices: MentionCandidate[]): boolean {
+  for (let at = segment.indexOf('@'); at >= 0; at = segment.indexOf('@', at + 1)) {
+    const before = at === 0 ? '' : segment[at - 1]!;
+    if (before && !/\s/.test(before)) continue;
+    const rest = segment.slice(at);
+    if (/^@视频:\S/.test(rest)) return true;
+    for (const choice of choices) {
+      const token = `@${choice.label}`;
+      if (rest.startsWith(token) && !/\S/.test(rest[token.length] ?? '')) return true;
+    }
+  }
+  return false;
+}
+
 export function referenceContext(text: string, items: Binding[], choices: MentionCandidate[]): string {
   const targets = [];
   let cursor = 0;
@@ -46,12 +60,12 @@ export function referenceContext(text: string, items: Binding[], choices: Mentio
     // 视频的时长和动捕状态可能在输入期间更新，绑定只校验稳定的资源 key 和名称。
     if (!choice || (choice.kind !== 'video' && choice.detail !== item.detail) || `@${choice.label}` !== item.token ||
         !text.startsWith(item.token, item.start) || /\S/.test(text[end] ?? '') ||
-        text.slice(cursor, item.start).includes('@')) {
+        hasUnboundMention(text.slice(cursor, item.start), choices)) {
       throw Error('动作或视频引用已变化，请用 @ 重新选择。');
     }
     targets.push(JSON.parse(choice.detail));
     cursor = end;
   }
-  if (text.slice(cursor).includes('@')) throw Error('请从 @ 列表中选择动作或视频。');
+  if (hasUnboundMention(text.slice(cursor), choices)) throw Error('请从 @ 列表中选择动作或视频。');
   return targets.length ? JSON.stringify(targets) : '';
 }
