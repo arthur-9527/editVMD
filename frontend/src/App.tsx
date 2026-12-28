@@ -89,6 +89,7 @@ import {
 } from "./io/library-sync.ts";
 
 import { exportVmd, VmdNameError, withConfirmedAliases } from "./io/export-vmd.ts";
+import { postJson } from "./io/api.ts";
 import { bakeComposition, compositionEnd, exportMotion, type MotionTarget } from "./doc/motion-target.ts";
 
 
@@ -163,6 +164,19 @@ import { mergePlacementsAnyTrack, splitPlacementToClips } from "./doc/split.ts";
 import { cn } from "./ui/cn.ts";
 
 const FPS = 30;
+
+/** 参与尺寸计算的 9 个标准骨名（与后端 dimensions._DIM_KEYS 对齐）。 */
+const DIM_BONE_KEYS = [
+  "センター",
+  "左足ＩＫ",
+  "右足ＩＫ",
+  "左足",
+  "右足",
+  "左ひざ",
+  "右ひざ",
+  "左足首",
+  "右足首",
+] as const;
 
 export default function App() {
   return (
@@ -341,6 +355,48 @@ function StudioShell() {
     }
     return out;
   };
+
+  /**
+   * 每轮追加进 editor_context 的模型上下文（assetId + 生效映射）。
+   *
+   * ★ `state.model` 是唯一真值：EngineHost 载入成功时 commitModel 写入，
+   *   换模型时被替换、无模型时为空 —— 后端据此查存储 PMX 现算模型尺寸。
+   *   标准模型没有映射（boneMap 为空），后端按标准骨名恒等映射兜底。
+   * ★ 只取参与尺寸计算的 9 个骨名映射 + assetId（与后端 dimensions._DIM_KEYS 对齐）：
+   *   无 asset 时显式发送 `assetId:null` —— 后端见到 model 条目便不再回退工作区。
+   */
+  const modelDimContext = useMemo(() => {
+    const boneMap: Record<string, string> = {};
+    const src = model?.boneMap;
+    if (src) {
+      for (const key of DIM_BONE_KEYS) {
+        const value = src[key];
+        if (typeof value === "string" && value) boneMap[key] = value;
+      }
+    }
+    return { assetId: model?.assetId ?? null, boneMap };
+  }, [model]);
+
+  const getEditorExtras = useCallback((): Record<string, unknown>[] => {
+    const entry: Record<string, unknown> = { kind: "model", assetId: modelDimContext.assetId };
+    if (Object.keys(modelDimContext.boneMap).length > 0) entry.boneMap = modelDimContext.boneMap;
+    return [entry];
+  }, [modelDimContext]);
+
+  /**
+   * 模型变更后非阻塞预热后端 values_for_model 缓存（与每轮注入同键）。
+   *
+   * ★ fire-and-forget：预热失败不挡模型载入 / 本轮注入（注入本就现算）。
+   *   无 asset 时显式发送 assetId:null，后端不回退工作区（仅返回）。
+   */
+  useEffect(() => {
+    void postJson("/ai/model-dimensions", {
+      assetId: modelDimContext.assetId,
+      boneMap: modelDimContext.boneMap,
+    }).catch(() => {
+      /* 预热失败不影响本轮：注入现算兜底 */
+    });
+  }, [modelDimContext]);
 
   // ---------------------------------------------------------------- 系统存储（后端）
 
@@ -2030,7 +2086,7 @@ function StudioShell() {
    *   `importedVideoRef` 只用于防止同一轮轮询并发请求。
    */
   const captureJobs = useRef(new Map<string, Promise<string>>());
-  const ensureCapture = useCallback((v: VideoAsset) => {
+  const ensureCapture = useCallback((v: VideoAsset, validate: (clip: ReturnType<typeof parseVmd>["clip"]) => void) => {
     const existing = captureState.current.library.find(c => c.sourceVideoId === v.id);
     if (existing) {
       videoLibraryRef.current.set(v.id, existing.id);
@@ -2051,6 +2107,7 @@ function StudioShell() {
       }
       const parsed = parseVmd(buffer);
       const name = v.name?.trim() || "视频动作";
+      validate(parsed.clip);
       const legacy = library.filter(item => item.name === v.name).length === 1 && v.name
         ? legacyCapture(library, name, parsed.clip) : undefined;
       if (legacy) {
@@ -2070,11 +2127,11 @@ function StudioShell() {
     return job;
   }, [importLibraryClip, setLibraryClipSource, setStatus]);
 
-  const importCapture = useCallback(async (id: string) => {
+  const importCapture = useCallback(async (id: string, validate: Parameters<typeof ensureCapture>[1]) => {
     const list = await listVideos();
     const video = list.find(v => v.id === id && v.status === 'ready' && v.origin === 'uploaded');
     if (!video) throw Error('视频动捕结果已失效');
-    return ensureCapture(video);
+    return ensureCapture(video, validate);
   }, [ensureCapture]);
 
   /**
@@ -2935,6 +2992,7 @@ function StudioShell() {
           open={aiOpen}
           onToggle={() => setAiOpen((v) => !v)}
           getMentions={() => mentionsRef.current()}
+          getEditorExtras={getEditorExtras}
         />
 
       </div>

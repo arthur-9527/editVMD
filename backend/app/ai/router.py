@@ -440,7 +440,7 @@ async def ai_bone_map(body: dict[str, Any]) -> dict[str, Any]:
     pmx_sha256 = body.get("pmx_sha256")
     asset_id = body.get("asset_id")
     try:
-        return await bone_map.map_bones(
+        result = await bone_map.map_bones(
             model_name,
             bones,
             pmx_sha256=str(pmx_sha256) if pmx_sha256 else None,
@@ -457,6 +457,27 @@ async def ai_bone_map(body: dict[str, Any]) -> dict[str, Any]:
             "invalid": [],
             "source": "error",
         }
+
+    return result
+
+
+@router.post("/model-dimensions")
+async def ai_model_dimensions(body: dict[str, Any]) -> dict[str, Any]:
+    """前端换模型后预热当前模型的尺寸缓存（values_for_model，与每轮注入同键）。
+
+    body: {assetId: str | None, boneMap?: dict}
+    ★ assetId 为 null（显式空模型）时只返回、不预热，也绝不回退工作区 ——
+      只有「无 model 条目」的老客户端才回退（见 dimensions.model_context）。
+    实际计算是同步文件 IO，经 asyncio.to_thread 放线程里；命中缓存则立即返回。
+    """
+    from . import dimensions
+
+    asset_id = body.get("assetId")
+    if not isinstance(asset_id, str) or not asset_id:
+        return {"ok": True, "warmed": False}
+    mapping = body.get("boneMap")
+    values = await asyncio.to_thread(dimensions.values_for_model, asset_id, mapping)
+    return {"ok": True, "warmed": values is not None}
 
 
 # ---------------------------------------------------------------- SSE 流

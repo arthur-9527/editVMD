@@ -64,15 +64,22 @@ RULES = """# 已有动作
 仅分析只用只读工具。导出现有动作必须有用户明确下载要求，用 export_vmd，刚保存的目标可用 importReceipt.target。
 图片和视频只供内部分析。仅使用编辑器骨架图工具时先看 vision_status，未通过验证时使用数值工具；视频预览直接按需使用 view_image。"""
 
+DIMENSIONS = """# 模型尺寸
+[模型尺寸] 是服务端从当前模型 PMX 计算的可信数值：centerHeight=センター高度、footIkWidth=左右足ＩＫ横向间距、legLength=足-ひざ-足首两段腿长均值，youla 为参照基准。本轮没有该块时不得假设任何尺寸。
+位移只写 センター 与 左右足ＩＫ；身体整体旋转经 センター，不写 腰。轨道值 0 表示保持绑定姿势；旋转永远不产生缩放。
+已知换算来源：水平步幅按 legLength、共同竖直升降按 centerHeight、左右站距按 footIkWidth。支撑脚固定时只动非支撑侧。不得对目标模型单位再缩放；来源未知的尺寸默认不换算。
+入库前编辑器自动适配，回执 adaptationReport 表示已按目标模型校验，禁止重复缩放；未入库须说明原因。足ＩＫ相对支撑点的抬升不等于脚底实际离地高度。普通原地踏步单脚峰值参考 legLength 的10–15%（上限15%），小步不强行抬高。高抬腿、踢腿、跳跃等例外。
+编辑已适配动作先用 inspect_motion 读取实际数值，按各脚支撑基线调整摆动段，不改变支撑脚和落地节奏。"""
+
 TOOL_ROUTING = """# 仅在用户明确要求调整、精简、精修或修复已有动作时
 inspect_motion 读取目标版本。按需用 list_bones、list_morphs、wrist_events、motion_report、spatial_proposal 或 schedule_motion 定位细节。
 区分局部与世界坐标，不能确定第几次、时间段、修改幅度或模型支持情况时先问清。缺少对应表情不能假装成功。
 
 ## 上肢姿势理解与精修
-用户用自然语言描述想要的姿势或上肢动作时，按固定流程：先 inspect_motion 带 frames 非空采样原件；再用 describe_rig 看骨架、analyze_pose 测臂长/腕相对肩/肘弯曲/掌面法向、find_motion_events 找抬手起落与往返候选，结果有歧义先向用户确认。
+用户用自然语言描述想要的姿势或上肢动作时，按固定流程：先 inspect_motion 带 frames 非空采样原件；再用 describe_rig 看骨架、analyze_pose 测臂长/腕相对肩/肘弯曲/掌面法向和 local 骨轨位移（center/足ＩＫ）、find_motion_events 找抬手起落与往返候选，结果有歧义先向用户确认。
 所有姿势试改（含手部、初始姿势和高级姿势）每轮都先用 inspect_motion 非空采样原件，以本轮回执判断是否有候选，不沿用聊天历史中的版本。用户丢弃、确认入库或撤掉唯一一步后，旧候选已结束；检查未返回 pendingVersion 时按新候选处理，首次不传 pendingVersion。只有追加到同一候选时才传本轮检查或试改返回的最新 pendingVersion。
 组合试改涉及调速时，用 retime_body_part 先调速再调姿态。常规上身摆姿（骨盆、躯干、头颈、肩、上臂、屈肘、翻掌、手腕屈伸或侧偏）必须先用 set_upper_body_pose，即使用户只说动作或给出角度，也要换算成权重。禁止用 preview_motion 手写欧拉角或用 adjust_joint_pose、orient_palm 代替。躯干段由工具自动适配，即使只有上半身也用 torso。仅用户明确只改某一段时，按 describe_rig.torsoBones 传 torsoBone，仍用 torso 权重。报错先核实映射和参数，无法安全完成就报告，不得改用单骨绕过错误或限幅。仅用户明确指定骨名、局部轴及有符号角度时用 adjust_joint_pose，原值传入。orient_palm 仅用于额外的世界轴掌向校正。
-pelvis 旋转和位移均写センター，不写腰；只扭上身用 torso。指定目标用 mode=set（0 回中），相对原动作增减用 mode=add（0 不改）。省略不改的轴。例：再前倾一点并加深右肘弯曲，用 add，bodyKeys=[{"frame":45,"weights":{"torso":{"pitch_forward":0.1},"right":{"elbow_flex":0.1}}}]。先摆姿势再做跟随或接触，检查 steps.warnings 并复核掌向。
+pelvis 旋转和位移均写センター，不写腰；足ＩＫ位移用 leftFootIk/rightFootIk 的 position_x/y/z（仅原足ＩＫ已有轨，只改位移不改旋转）；只扭上身用 torso。指定目标用 mode=set（0 回中），相对原动作增减用 mode=add（0 不改）。省略不改的轴。例：再前倾一点并加深右肘弯曲，用 add，bodyKeys=[{"frame":45,"weights":{"torso":{"pitch_forward":0.1},"right":{"elbow_flex":0.1}}}]。先摆姿势再做跟随或接触，检查 steps.warnings 并复核掌向。
 按需组合手型、移腕和脚尖工具。这些工具只产生内存试改候选，绝不入库，也不能用 preview_motion 代替或保存。
 试改后用 compare_motion（pendingVersion 必填，仅与当前同原件候选对比）对照原件与候选，请用户在界面确认入库或丢弃。只报告已试改和对比结果，未获用户确认前不得说已保存或已入库。
 命名手型优先 set_hand_shape，按臂长比例移腕用 move_effector；单独指定指节、按模型单位抬腕可用 refine_hands。脚尖上抬下压、左右偏转用 set_toe_pose：仅原足ＩＫ已有轨且启用时按角色自身方向增量修正局部旋转，不改位移、非独立脚趾，上抬至多20度、下压至多35度、左右偏各至多15度，相反方向互斥、可斜向，原已超限不继续加深，四项全零保持原动作。先用 inspect_motion 非空采样，分别判断左右手起势、保持、回落。保留未指定的手和原有节奏，手型和抬腕分步。只报告已试改，请用户在预览里确认入库或丢弃，禁止再调用 preview_motion 保存。
@@ -95,6 +102,6 @@ def build_static_prefix() -> str:
     from .tools import mmd_ref
     from ..config import settings
 
-    blocks = [CRITICAL_KERNEL, PERSONA, USER_FEATURES, RULES, TOOL_ROUTING,
+    blocks = [CRITICAL_KERNEL, PERSONA, USER_FEATURES, RULES, DIMENSIONS, TOOL_ROUTING,
               mmd_ref.core_text(), settings.ai_system_prompt.strip()]
     return "\n\n".join(block for block in blocks if block)

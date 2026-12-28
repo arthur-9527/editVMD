@@ -159,6 +159,19 @@ class PoseRefinementRegistration(unittest.TestCase):
                      'set_hand_shape', 'set_toe_pose'):
             self.assertIn('fade', schema(name)['properties'], name)
 
+    def test_upper_body_foot_ik_groups_are_translation_only(self):
+        # leftFootIk/rightFootIk 与 pelvis position_* 同型：仅 position_x/y/z，有符号 number，无 0–1 限界。
+        specs = {n: f for n, _, f in server.TOOL_SPECS}
+        schema = server._tool_schema('set_upper_body_pose', specs['set_upper_body_pose'])
+        weights = schema['properties']['bodyKeys']['items']['properties']['weights']
+        for group in ('leftFootIk', 'rightFootIk'):
+            with self.subTest(group=group):
+                self.assertIn(group, weights['properties'])
+                props = weights['properties'][group]['properties']
+                self.assertEqual(set(props), {'position_x', 'position_y', 'position_z'})
+                for value in props.values():
+                    self.assertEqual(value, {'type': 'number'})
+
     def test_progress_labels_cover_new_tools(self):
         registered = {n.removeprefix('mcp__editvmd__') for n in server.mcp_tool_names()}
         self.assertEqual(set(TOOL_LABELS), registered | {'WebSearch'})
@@ -402,6 +415,20 @@ class PoseRefinementForwarding(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(absent, captured['args'], absent)
         self.assertEqual(captured['args']['target']['version'], 'v1')
 
+    async def test_foot_ik_groups_forward_verbatim(self):
+        # 足ＩＫ 位移组经薄转发原样送达前端；schema 不限界 position_* 数值。
+        bridge, captured = await self._bridge_capturing({'pendingVersion': 'pv1', 'target': _TARGET})
+        bridge.scope.begin(json.dumps([_TARGET]), '精修')
+        bridge.scope.record('inspect_motion', {'ok': True, 'data': {'target': _TARGET, 'samples': [1]}})
+        forward = server.make_forward(bridge)
+        args = {**_args('set_upper_body_pose'), 'bodyKeys': [
+            {'frame': 6, 'weights': {'leftFootIk': {'position_x': -1.5}, 'rightFootIk': {'position_z': 2}}}]}
+        result = await forward('set_upper_body_pose', args)
+        self.assertFalse(result.get('is_error'))
+        weights = captured['args']['bodyKeys'][0]['weights']
+        self.assertEqual(weights['leftFootIk']['position_x'], -1.5)
+        self.assertEqual(weights['rightFootIk']['position_z'], 2)
+
     async def test_write_tool_blocked_without_sampling_never_reaches_frontend(self):
         bridge, captured = await self._bridge_capturing({})
         bridge.scope.begin(json.dumps([_TARGET]), '精修')  # 未采样
@@ -458,6 +485,10 @@ class PoseRefinementPrompts(unittest.TestCase):
         self.assertNotIn('X+ 前俯', prompt)
         self.assertNotIn('才说明具体原因并对可用骨做单骨微调', prompt)
         self.assertIn('pelvis 旋转和位移均写センター，不写腰', prompt)
+        # 足ＩＫ 位移：leftFootIk/rightFootIk 只写对应骨轨平移，需已有足 IK 控制轨。
+        self.assertIn('leftFootIk/rightFootIk', prompt)
+        self.assertIn('只改位移不改旋转', prompt)
+        self.assertIn('local 骨轨位移（center/足ＩＫ）', prompt)
         self.assertNotIn('其他改动合并为一次 preview_motion', prompt)
 
     def test_prompt_is_deterministic(self):

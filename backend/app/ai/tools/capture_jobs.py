@@ -15,6 +15,7 @@ from uuid import uuid4
 from ...db import SessionLocal
 from ...media import MediaError, minimax, video_capture as media
 from ...storage import ai_session_root, capture_video_path
+from ..adaptation import from_bridge
 from . import uploaded_video
 
 log = logging.getLogger(__name__)
@@ -541,7 +542,11 @@ class Workspace:
                     raise MediaError('会话轮次已改变，请重新 @ 素材并续跑入库')
                 job['pending'] = 'import'
                 _save(path, job)
-                ok, note, receipt = await importer(self.bridge, job['name'], merged)
+                # ★ 视频动捕按当前模型产出 → adaptation.source='target'（已适配）。
+                ok, note, receipt = await importer(
+                    self.bridge, job['name'], merged,
+                    extra={'adaptation': from_bridge(self.bridge, 'target')},
+                )
                 if not ok:
                     raise MediaError(note)
                 job.pop('pending')

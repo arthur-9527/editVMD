@@ -19,6 +19,9 @@ for(const [group,forward,back,yaw,roll] of [['pelvis',50,35,45,25],['torso',60,1
   channel(group,group,'z','roll_right','roll_left',roll,roll);
 }
 for(const axis of ['x','y','z'] as const) channel('pelvis','center',axis,'position_'+axis,'',1,1);
+// 足ＩＫ 位移组：与 center 同语义（有符号 MMD 单位、不限幅），只写对应足ＩＫ 骨轨平移。
+for(const [group,bone] of [['leftFootIk','左足ＩＫ'],['rightFootIk','右足ＩＫ']] as const)
+  for(const axis of ['x','y','z'] as const) channel(group,bone,axis,'position_'+axis,'',1,1);
 for(const group of ['left','right']) {
   const s=group==='left'?1:-1;
   channel(group,'肩','x','shoulder_up','shoulder_down',35,10,-s);
@@ -33,7 +36,9 @@ for(const group of ['left','right']) {
 }
 
 type Curve={c:Channel;keys:{frame:number;value:number}[]};
-// 每个轴独立插值；未出现的轴不参与求解。中心位移为有符号 MMD 单位。
+// 位移通道（pelvis center 与足ＩＫ）为有符号 MMD 单位，不受 0–1 权重限界。
+const isDisplacement=(c:Channel)=>c.part==='center'||c.group==='leftFootIk'||c.group==='rightFootIk';
+// 每个轴独立插值；未出现的轴不参与求解。中心与足ＩＫ位移为有符号 MMD 单位。
 function curves(keys:unknown,start:number,end:number,mode:unknown) {
   if(mode!=='set'&&mode!=='add') throw Error('mode 需要 set 或 add');
   if(!Array.isArray(keys)||!keys.length||keys.length>end-start+1) throw Error('需要上身权重关键帧');
@@ -50,7 +55,7 @@ function curves(keys:unknown,start:number,end:number,mode:unknown) {
       const selected=new Set<Channel>();
       for(const name of Object.keys(w)) {
         const c=channels.find(c=>c.group===group&&name&&(c.positive===name||c.negative===name));
-        if(!c||!Number.isFinite(w[name])||(c.part!=='center'&&(w[name]<0||w[name]>1))) throw Error(`无效上身权重 ${group}.${name}`);
+        if(!c||!Number.isFinite(w[name])||(!isDisplacement(c)&&(w[name]<0||w[name]>1))) throw Error(`无效上身权重 ${group}.${name}`);
         selected.add(c);
       }
       for(const c of selected) {
@@ -113,6 +118,7 @@ function controller(c:Channel,rig:RigBone[],warnings?:Set<string>,plan?:TorsoPla
   const has=(name:string)=>rig.some(b=>b.name===name);
   const link=(name:string,x=1,y=x,z=x)=>{rest(name);links.push({name,share:{x,y,z}});};
   if(c.group==='pelvis') link('センター');
+  else if(c.group==='leftFootIk'||c.group==='rightFootIk') link(c.group==='leftFootIk'?'左足ＩＫ':'右足ＩＫ');
   else if(c.part==='head') {
     if(has('首')) link('首',.4);
     link('頭',has('首') ? .6 : 1);
@@ -170,13 +176,16 @@ export function refineUpperBody(clip:Clip,e:Edit,start:number,end:number,rig:Rig
   }
   const rotations:Record<string,Q[]>={},translations:Record<string,V[]>={},warnings=new Set<string>();
   for(const group of groups.values()) {
-    const c=group[0].c,{links,basis}=controller(c,rig,warnings,e.torsoPlan),center=c.part==='center';
+    const c=group[0].c,{links,basis}=controller(c,rig,warnings,e.torsoPlan);
+    // center 写 センター，足ＩＫ 位移组写对应足ＩＫ 骨轨；都只改平移，不限幅。
+    const ikBone=c.group==='leftFootIk'?'左足ＩＫ':c.group==='rightFootIk'?'右足ＩＫ':null;
+    const translate=c.part==='center'||!!ikBone,bone=ikBone??'センター';
     const arm=c.group==='left'||c.group==='right';
     const compose=arm?swingTwist:rotation;
     const decompose=arm?splitSwingTwist:quatToEulerDeg;
     if(mode==='add'&&group.every(curve=>curve.keys.every(k=>k.value===0))) continue;
     if(group.some(({c})=>c.positive==='pronation')) warnings.add('前臂按未标定 ±80° 试姿，请复核掌向');
-    if(center) translations['センター']=[];
+    if(translate) translations[bone]=[];
     else for(const {name} of links) rotations[name]=[];
     const samplers=links.map(l=>foldedSampler(clip,l.name,l.aliases));
     for(let i=0;i<=span;i++) {
@@ -186,20 +195,20 @@ export function refineUpperBody(clip:Clip,e:Edit,start:number,end:number,rig:Rig
       const local=old.map((k,j)=>mul(identity,folded[j]?.rotation??k?.rotation??identity));
       const net=local.reduce(mul,identity);
       if(!fadeWeight) {
-        if(center) translations['センター'].push(old[0]?.translation??zero);
+        if(translate) translations[bone].push(old[0]?.translation??zero);
         else links.forEach(({name},j)=>rotations[name].push(folded[j]?.primary(local[j])??old[j]?.rotation??identity));
         continue;
       }
-      const current=center?old[0]?.translation??zero:decompose(project(net,basis));
+      const current=translate?old[0]?.translation??zero:decompose(project(net,basis));
       const target={...current},swingAxes:Channel[]=[];
       for(const curve of group) {
         const {c}=curve,axis=c.axis,base=current[axis],value=sample(curve,frame);
         if(mode==='add'&&!value) continue;
-        if(!center&&!arm&&Math.abs(Math.abs(current.x)-90)<.1) throw Error(`${c.group} ${frame} 帧接近旋转奇点，无法可靠分轴`);
-        if(!center&&!(arm&&axis==='z')) swingAxes.push(c);
+        if(!translate&&!arm&&Math.abs(Math.abs(current.x)-90)<.1) throw Error(`${c.group} ${frame} 帧接近旋转奇点，无法可靠分轴`);
+        if(!translate&&!(arm&&axis==='z')) swingAxes.push(c);
         const requested=mode==='add'?base+value:value;
         const lo=c.sign>0?-c.min:-c.max,hi=c.sign>0?c.max:c.min;
-        const limited=center?requested:Math.max(Math.min(base,lo),Math.min(Math.max(base,hi),requested));
+        const limited=translate?requested:Math.max(Math.min(base,lo),Math.min(Math.max(base,hi),requested));
         if(Math.abs(limited-requested)>1e-6) warnings.add(`${c.group}.${c.positive} 已限幅`);
         target[axis]=limited;
       }
@@ -208,11 +217,11 @@ export function refineUpperBody(clip:Clip,e:Edit,start:number,end:number,rig:Rig
         const delta=target[axis]-current[axis];
         target[axis]=Math.abs(delta)<1e-9?current[axis]:current[axis]+delta*fadeWeight;
       }
-      if(!center&&target.x===current.x&&target.y===current.y&&target.z===current.z) {
+      if(!translate&&target.x===current.x&&target.y===current.y&&target.z===current.z) {
         links.forEach(({name},j)=>rotations[name].push(folded[j]?.primary(local[j])??old[j]?.rotation??identity));
         continue;
       }
-      if(center) {translations['センター'].push(target);continue;}
+      if(translate) {translations[bone].push(target);continue;}
       // 对前缀净姿态逐步施加差额，最后一个前缀严格等于目标；不重建原有逐节曲率。
       let prefix=identity,previous=identity,share=zero;
       for(const [j,link] of links.entries()) {

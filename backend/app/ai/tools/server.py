@@ -166,7 +166,8 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
     (
         "analyze_pose",
         "只读姿态测量。分析 target 在 frames（1至24个帧号，目标时间线，含首尾）的："
-        "臂长、腕相对肩的位置、肘弯曲角、掌面法向估计。传 pendingVersion 时改为分析试改候选而非原件。",
+        "臂长、腕相对肩的位置、肘弯曲角、掌面法向估计；local 给出各帧 センター 与左右足ＩＫ 的骨轨位移，null 表示无该骨轨。"
+        "传 pendingVersion 时改为分析试改候选而非原件。",
         {"target": dict, "frames": list, "pendingVersion": str},
     ),
     (
@@ -223,6 +224,7 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         "例 [{frame:45,weights:{torso:{pitch_forward:0.5},right:{elbow_flex:0.6}}}]。旋转0–1，同轴反向互斥。"
         "pelvis/torso/head：pitch_forward/pitch_backward 满值50/35、60/10、40/50度，yaw_left/yaw_right 45、30、60度，roll_left/roll_right 25、35、35度。"
         "pelvis 旋转和位移均写センター，不写腰。position_x、position_y、position_z 为有符号MMD单位，不是权重，保留行走时不要设绝对位置。"
+        "leftFootIk/rightFootIk 只写 左足ＩＫ/右足ＩＫ 的位移（position_x/y/z 有符号MMD单位），不改旋转，仅原足ＩＫ已有轨时可用，两侧独立、可只给部分轴。"
         "left/right 按角色自身：肩 shoulder_up/shoulder_down 35/10、shoulder_forward/shoulder_back 25/10，上臂 arm_up/arm_down 95/50、arm_forward/arm_back 90/35、arm_in/arm_out 内外旋55/70，elbow_flex 屈肘145，"
         "pronation/supination旋前/后80，wrist_extend/wrist_flex 腕背伸/掌屈60/65，radial/ulnar桡尺偏20/30。检查 steps.warnings；不保证接触。",
         {"target": dict, "pendingVersion": str, "start": int, "end": int, "fade": int,
@@ -753,8 +755,9 @@ def _to_content(tool: str, data: Any) -> dict[str, Any]:
         # 生成已执行，不能因诊断信息过长丢掉目标，导致下一轮重复生成。
         if isinstance(data, dict) and isinstance(data.get('importReceipt'), dict):
             receipt = data['importReceipt']
-            summary = {key: data[key] for key in ('frames', 'video_asset_id', '已加入动作片段库') if key in data}
-            summary['importReceipt'] = {key: receipt[key] for key in ('target', 'name', 'saved', 'frames', 'morph_tracks') if key in receipt}
+            # ★ note 与 adaptationReport 必须保留：失败原因 / 适配回执不能丢。
+            summary = {key: data[key] for key in ('frames', 'video_asset_id', '已加入动作片段库', 'note') if key in data}
+            summary['importReceipt'] = {key: receipt[key] for key in ('target', 'name', 'saved', 'frames', 'morph_tracks', 'adaptationReport') if key in receipt}
             summary['warning'] = '详细结果过长，已省略。请按入库回执查询实际轨道，无目标时请停止。'
             text = json.dumps(summary, ensure_ascii=False, default=str)
         else:
@@ -797,6 +800,17 @@ def _video_metadata(result: dict[str, Any]) -> dict[str, str]:
     if result.get('parent_video_id'):
         metadata['parent_video_id'] = str(result['parent_video_id'])
     return metadata
+
+
+def _adaptation_extra(bridge: ToolBridge, source: str, *texts: Any) -> dict[str, Any]:
+    """入库 adaptation 元数据：本轮模型上下文 + 来源 + 普通原地踏步标记。
+
+    ★ 视频动捕管线按当前模型产出（source='target'，已适配）；
+      本地 text2motion 产出（source='youla'）需前端适配。纯表情导入不走这里。
+    """
+    from ..adaptation import from_bridge
+
+    return {'adaptation': from_bridge(bridge, source, *texts)}
 
 
 async def _import_vmd_bytes(
@@ -906,8 +920,10 @@ async def _run_action_from_text(args: dict[str, Any], bridge: ToolBridge) -> dic
         return _err(f"动作生成失败：{exc}")
 
     # 交给浏览器把这**字节**导入『动作片段库』（生成物只进 L2）
+    # ★ 视频管线按当前模型产出 → adaptation.source='target'。
     imported, import_note, _extra = await _import_vmd_bytes(
-        bridge, result["name"], result["vmd_bytes"], extra=_video_metadata(result),
+        bridge, result["name"], result["vmd_bytes"],
+        extra={**_video_metadata(result), **_adaptation_extra(bridge, 'target', text)},
     )
 
     payload = {
@@ -988,8 +1004,10 @@ async def _run_action_from_video(args: dict[str, Any], bridge: ToolBridge) -> di
         return _err(f"视频再编辑失败：{exc}")
 
     # 生成物只进 L2：把字节交给浏览器入库（不写 storage/vmd）
+    # ★ 视频管线按当前模型产出 → adaptation.source='target'。
     imported, import_note, _extra = await _import_vmd_bytes(
-        bridge, result["name"], result["vmd_bytes"], extra=_video_metadata(result),
+        bridge, result["name"], result["vmd_bytes"],
+        extra={**_video_metadata(result), **_adaptation_extra(bridge, 'target', change)},
     )
 
     payload = {
@@ -1050,8 +1068,11 @@ async def _finish_local(
     ★ 动作 VMD 只含骨骼；表情由 `generate_emotion` 单独生成、`generate_vmd` 合并。
     """
     # ★ 生成物只进 L2：把字节交给浏览器 parseVmd → 动作库（不写 storage/vmd）
+    # ★ 本地 text2motion 产出 → adaptation.source='youla'；生成描述用于
+    #   ordinaryMarch 检测（result['text'] 成功时必带）。
     imported, import_note, _extra = await _import_vmd_bytes(
-        bridge, result["name"], result["vmd_bytes"], extra=_video_metadata(result),
+        bridge, result["name"], result["vmd_bytes"],
+        extra={**_video_metadata(result), **_adaptation_extra(bridge, 'youla', result.get('text'))},
     )
 
     payload = {
@@ -1289,8 +1310,12 @@ async def _run_generate_vmd(args: dict[str, Any], bridge: ToolBridge) -> dict[st
 
     # ③ 入库
     clip_name = name or str(r.get("name") or "") or text[:24]
+    # ★ 视频管线按当前模型产出 → 'target'；本地 text2motion（含合并表情）→ 'youla'。
+    adaptation_source = 'target' if args.get('video') is True else 'youla'
     imported, import_note, _extra = await _import_vmd_bytes(
-        bridge, clip_name, merged, extra=_video_metadata(r),
+        bridge, clip_name, merged,
+        extra={**_video_metadata(r),
+               **_adaptation_extra(bridge, adaptation_source, text, action_args.get('text'))},
     )
 
     payload: dict[str, Any] = {
@@ -1431,7 +1456,7 @@ def make_forward(bridge: ToolBridge):
                     return _to_content(tool, data)
                 if tool == 'capture_video_motion':
                     await uploaded_video.capture(ref)
-                    result = await bridge.call('import_capture', {'reference': ref})
+                    result = await bridge.call('import_capture', {'reference': ref, **_adaptation_extra(bridge, 'target')})
                 else:
                     request = {'target': args.get('target')}
                     bridge.scope.authorize(tool, request)
@@ -1583,7 +1608,9 @@ def _tool_schema(name: str, fields: dict[str, type]) -> dict[str, Any]:
                'arm_in arm_out elbow_flex pronation supination wrist_extend wrist_flex radial ulnar')
         groups = {}
         for group, directions in [('pelvis', trunk + ' position_x position_y position_z'), ('torso', trunk),
-                              ('head', trunk), ('left', arm), ('right', arm)]:
+                              ('head', trunk), ('left', arm), ('right', arm),
+                              ('leftFootIk', 'position_x position_y position_z'),
+                              ('rightFootIk', 'position_x position_y position_z')]:
             groups[group] = {'type': 'object', 'minProperties': 1, 'additionalProperties': False,
                              'properties': {k: {'type': 'number'} if k.startswith('position_') else
                                             {'type': 'number', 'minimum': 0, 'maximum': 1} for k in directions.split()}}

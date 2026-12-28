@@ -20,6 +20,7 @@ for(const side of ['左','右']) {
   }
 }
 rig.push({name:'センター',parentIndex:-1,bindTranslation:[0,0,0]});
+rig.push({name:'左足ＩＫ',parentIndex:-1,bindTranslation:[0,0,0]},{name:'右足ＩＫ',parentIndex:-1,bindTranslation:[0,0,0]});
 const near=(a:number,b:number)=>assert.ok(Math.abs(a-b)<1e-5,`${a} != ${b}`);
 function source() {
   const clip=emptyClip();clip.frameCount=20;
@@ -213,4 +214,21 @@ test('挥手两区间：可选段不可用时继续走权重，保留区间外�
   near(x(24),-22);near(x(64),10);
   for(let f=0;f<=90;f++) if(f<=8||f>=40&&f<=46||f>=80) near(x(f),0);
   assert.equal(clip.boneTracks['上半身2'],undefined);assert.deepEqual(clip.boneTracks['右腕'],wave);
+});
+test('足ＩＫ 位移组逐侧独立写平移，保留旋转与其他骨轨，增量叠加原位移',()=>{
+  const clip=source();
+  const left=apply(clip,{leftFootIk:{position_x:-1,position_y:2}}).clip;
+  near(rigPose(rig,left,10)('左足ＩＫ').p.x,-1);
+  near(rigPose(rig,left,10)('左足ＩＫ').p.y,2);
+  near(rigPose(rig,left,10)('左足ＩＫ').p.z,0);
+  near(rigPose(rig,left,10)('右足ＩＫ').p.x,0);
+  assert.equal(left.boneTracks['右足ＩＫ'],undefined);
+  assert.equal(left.boneTracks['上半身'],clip.boneTracks['上半身']);
+  near(sampleBoneTrack(left.boneTracks['左足ＩＫ'],10)!.rotation.w,1);
+  const added=apply(left,{leftFootIk:{position_x:1},rightFootIk:{position_z:-3}},'add').clip;
+  near(rigPose(rig,added,10)('左足ＩＫ').p.x,0);
+  near(rigPose(rig,added,10)('左足ＩＫ').p.y,2);
+  near(rigPose(rig,added,10)('右足ＩＫ').p.z,-3);
+  assert.deepEqual(apply(added,{leftFootIk:{position_y:0}},'add').clip,added);
+  assert.throws(()=>apply(clip,{leftFootIk:{elbow_flex:1}}));
 });

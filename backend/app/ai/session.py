@@ -332,15 +332,30 @@ class AISession:
         )
 
         # ③ 仅附加输入框明确绑定的 @ 引用。工作目录和当前编辑器状态均为内部信息。
+        # ★ editor_context 里的 {kind:"model"} 条目只给 dimensions 用；
+        #   motion_scope 只认 clip/placement/video，先剥离避免它清空 refs/videos。
+        from . import dimensions
+
         if self._bridge:
             self._bridge.client_id = client_id
-            scope = self._bridge.scope.begin(editor_context, prompt)
+            scope = self._bridge.scope.begin(dimensions.scope_context(editor_context), prompt)
+            # ★ 每轮锁定模型上下文（assetId/boneMap/尺寸），供入库 adaptation 使用，
+            #   避免跨轮混用；老客户端回落工作区，显式空模型不回退。
+            self._bridge.round_context = await dimensions.round_context(editor_context)
+            self._bridge.round_context["userText"] = prompt
         else:
             scope = '编辑器未连接'
         video_context = self._bridge.scope.video_prompt() if self._bridge else (
             '[视频上下文] 当前会话未绑定视频；若用户要处理视频，请提示其使用 @ 选择视频。'
         )
-        full_prompt = f"[动作和视频引用] {scope}\n{video_context}\n[用户消息] {prompt}"
+        # 当前模型的角色尺寸（服务端从存储 PMX 计算的可信数值；无模型/无尺寸时为空）。
+        # ★ 模型信息（assetId + 映射）由 editor_context 每轮显式携带；老客户端回落工作区。
+        dim_block = await dimensions.prompt_block(editor_context)
+        full_prompt = (
+            f"[动作和视频引用] {scope}\n{video_context}\n"
+            + (dim_block + "\n" if dim_block else "")
+            + f"[用户消息] {prompt}"
+        )
 
         # 消息泵可能在 query 返回前就收到首个工具调用。
         self._state = SessionState.STREAMING

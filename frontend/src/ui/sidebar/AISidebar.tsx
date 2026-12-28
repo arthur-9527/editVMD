@@ -98,9 +98,11 @@ export interface AISidebarProps {
   onToggle: () => void;
   /** 当前可被 `@` 引用的候选（动作库条目 + 编排块） */
   getMentions?: () => MentionCandidate[];
+  /** 每轮追加进 editor_context 的模型上下文（assetId + 生效映射；无模型为空） */
+  getEditorExtras?: () => Record<string, unknown>[];
 }
 
-export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
+export function AISidebar({ open, onToggle, getMentions, getEditorExtras }: AISidebarProps) {
   const {
     state,
     messages,
@@ -259,7 +261,10 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
       if (taRef.current?.value !== text) return;
       const context = referenceContext(text, boundMentions,
         boundMentions.length ? [...(getMentions?.() ?? []), ...videos] : []);
-      send(value, context);
+      // ★ 模型上下文作为同一 JSON 数组的附加条目（格式兼容；后端只认 kind=model）
+      const extras = getEditorExtras?.() ?? [];
+      const targets: unknown[] = context ? JSON.parse(context) : [];
+      send(value, extras.length ? JSON.stringify([...targets, ...extras]) : context);
       setText("");
       setBoundMentions([]);
       setMention(null);
@@ -270,7 +275,7 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
     } finally {
       checking.current = false;
     }
-  }, [text, executing, available, send, boundMentions, getMentions]);
+  }, [text, executing, available, send, boundMentions, getMentions, getEditorExtras]);
 
   const onKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {

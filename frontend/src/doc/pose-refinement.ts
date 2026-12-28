@@ -59,7 +59,15 @@ export function poseEdit(tool:string,args:Record<string,unknown>,model:PoseRig,c
   const fade=args.fade===undefined?Math.min(8,Math.floor((end-start)/2)):args.fade;
   if(typeof fade!=='number'||!Number.isSafeInteger(fade)||(tool!=='retime_body_part'&&(fade<1||fade*2>end-start||end-start>600))) throw Error('区间需 3–601 帧且容纳前后过渡');
   const range={start,end,fade};
-  if(tool==='set_upper_body_pose') return upperBodyEdit(args,range,model.rig,model.index,model.torso);
+  if(tool==='set_upper_body_pose') {
+    const edit=upperBodyEdit(args,range,model.rig,model.index,model.torso);
+    // 足ＩＫ 位移组沿用 set_toe_pose 授权：映射骨存在且原片已有足 IK 控制轨。
+    for(const [group,name] of [['leftFootIk','左足ＩＫ'],['rightFootIk','右足ＩＫ']] as const) {
+      if(!edit.bodyKeys?.some(k=>group in k.weights)) continue;
+      if(!clip.boneTracks[name]?.length) throw Error(`请检查足 IK 控制轨 ${name}`);
+    }
+    return edit;
+  }
   if(tool==='adjust_joint_pose'||tool==='orient_palm') {
     const limit=tool==='adjust_joint_pose'?45:30;
     if((axis!=='x'&&axis!=='y'&&axis!=='z')||typeof degrees!=='number'||!degrees||Math.abs(degrees)>limit) throw Error(`需要 x/y/z 轴和非零 ±${limit} 度`);

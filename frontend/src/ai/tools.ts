@@ -19,6 +19,7 @@
  */
 
 import { createElement, useCallback, useEffect, useRef, useState } from "react";
+import { adaptGenerated, type Adaptation } from '../doc/generated-adaptation.ts';
 import { HandPreview, type PreviewAction } from './HandPreview.tsx';
 import { advancedWrites } from '../doc/pose-tracks.ts';
 import { advancedPose } from './advanced-pose.ts';
@@ -95,7 +96,7 @@ interface ToolCall {
 type ToolResult = { ok: true; data: unknown } | { ok: false; error: string };
 
 export interface ToolBridgeDeps {
-  importCapture: (id:string) => Promise<string>;
+  importCapture: (id:string,validate:(clip:Clip)=>void) => Promise<string>;
   /** 引擎句柄（骨架数据 / 预览） */
   getEngine: () => EngineHostHandle | null;
 }
@@ -241,12 +242,22 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
         // ============================================================ 只读：状态
         switch (tool) {
           case 'import_capture': {
-            const id = await captureImporter.current(String(a.reference));
+            let adaptationReport;
+            const id = await captureImporter.current(String(a.reference),clip=>{
+              try {
+                const result=adaptGenerated(clip,a.adaptation as Adaptation,readStudio().model,engineGetterRef.current()?.getSkeleton()??[]);
+                if(result.issue) throw Error(result.issue);
+                adaptationReport=result.report;
+              } catch(e) {
+                const reason=e instanceof Error?e.message:'模型校验失败';
+                throw Error(`${reason}，未入库`);
+              }
+            });
             const entry = readStudio().project.library.find(c => c.id === id && c.sourceVideoId === a.reference);
             if (!entry) throw Error('视频关联动作已失效');
             await syncLibraryEntries([entry]);
             const {receipt:target} = resolveMotion(readStudio(), {kind:'clip', id, version:versionOf(entry.clip)});
-            return ok({target, name:entry.name, frames:entry.clip.frameCount, saved:true});
+            return ok({target, name:entry.name, frames:entry.clip.frameCount, saved:true,adaptationReport});
           }
           case 'transfer_video_face': {
             const source = resolveMotion(st, a.target as MotionTarget, true);
@@ -1004,8 +1015,21 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
             const videoId = str(a.video_asset_id, '').trim();
             const parentId = str(a.parent_video_id, '').trim();
             const imported: Clip = videoId ? {...clip,videoSource:{kind:'generated',id:videoId,...(parentId ? {parentId} : {})}} : clip;
-            const saved=await addGenerated(name,imported,str(a.requestId,call.request_id));
-            return saved.ok ? ok({...saved.data as object,bone_tracks:Object.keys(clip.boneTracks).length,morph_tracks:morphCount,kept,dropped,morphCheck}) : saved;
+            let candidate=imported;
+            let adaptationReport;
+            if(!emotionOnly) {
+              try {
+                const result=adaptGenerated(imported,a.adaptation as Adaptation,st.model,engine?.getSkeleton()??[]);
+                candidate=result.clip;
+                adaptationReport=result.report;
+                if(result.issue) throw Error(result.issue);
+              } catch(e) {
+                const reason=e instanceof Error?e.message:'模型适配失败';
+                return {ok:false,error:`${reason}，未入库`};
+              }
+            }
+            const saved=await addGenerated(name,candidate,str(a.requestId,call.request_id));
+            return saved.ok ? ok({...saved.data as object,...(adaptationReport?{adaptationReport}:{}),bone_tracks:Object.keys(clip.boneTracks).length,morph_tracks:morphCount,kept,dropped,morphCheck}) : saved;
           }
 
           case "export_vmd": {

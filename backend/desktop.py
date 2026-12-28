@@ -12,7 +12,9 @@ import tempfile
 
 
 def self_test(root: Path, samples: list[Path]) -> None:
+    import math
     import cv2
+    from app.ai.dimensions import YOULA
     import mediapipe as mp
     import numpy as np
     from claude_agent_sdk import ClaudeSDKClient
@@ -29,6 +31,11 @@ def self_test(root: Path, samples: list[Path]) -> None:
     init_db()
     if not (app.routes and reachable() and settings.pose_path.is_file() and sdk_available()):
         raise RuntimeError('Missing desktop runtime resources')
+    for key in ('centerHeight', 'legLength', 'footIkWidth'):
+        value = YOULA.get(key, 0)
+        if not math.isfinite(value) or value <= 0:
+            raise RuntimeError(f'Invalid standard_skeleton.json: missing or invalid {key}')
+    print('Youla dimensions OK:', YOULA)
     glb2vmd.require_converter()
     cli = Path(sys._MEIPASS) / 'claude_agent_sdk' / '_bundled' / 'claude.exe'
     subprocess.run([str(cli), '--version'], check=True, timeout=30, cwd=root)

@@ -10,6 +10,7 @@ name = 'editvmd-backend'
 cli = 'claude_agent_sdk/_bundled'
 runtime = 'app/text2motion_runtime'
 data = [(str(site / cli / 'claude.exe'), cli),
+        (str(root / 'app/ai/tools/standard_skeleton.json'), 'app/ai/tools'),
         (str(root / 'app/media/pose.png'), 'app/media'),
         (str(root / 'models/yolov8n-seg.onnx'), 'models'),
         (str(root / runtime / 'bridge.py'), runtime)]

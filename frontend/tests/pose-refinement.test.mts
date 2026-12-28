@@ -230,3 +230,23 @@ test('事件工具支持取消；禁止越界、错误版本、换模型和不�
   assert.throws(()=>previewPose('move_effector',move,state,session,engine,'bad'),/超出臂长/);
   assert.equal(session.pending,undefined);
 });
+
+test('足ＩＫ 位移组要求映射骨和已有足 IK 控制轨',()=>{
+  const {rig,names,clip}=fixture(),model=poseRig(rig,names);
+  const args={start:0,end:20,fade:2,mode:'set',bodyKeys:[{frame:10,weights:{leftFootIk:{position_x:-1}}}]};
+  assert.throws(()=>poseEdit('set_upper_body_pose',args,model,clip),/映射/);
+  const bones=[...rig,{name:'左足ＩＫ',parentIndex:-1,bindTranslation:[0,0,0] as [number,number,number]}];
+  const model2=poseRig(bones,bones.map(b=>b.name));
+  assert.throws(()=>poseEdit('set_upper_body_pose',args,model2,clip),/足 IK 控制轨/);
+  clip.boneTracks['左足ＩＫ']=[makeBoneKeyframe('左足ＩＫ',0)];
+  assert.equal(poseEdit('set_upper_body_pose',args,model2,clip).op,'set_upper_body_pose');
+});
+
+test('analyze_pose 附 local 骨轨位移，缺轨为 null，0 为原位移',async()=>{
+  const {clip,state,engine}=fixture(),session=new DraftSession();
+  clip.boneTracks['左足ＩＫ']=[0,30,60].map(f=>makeBoneKeyframe('左足ＩＫ',f,{translation:{x:f/30,y:0,z:0}}));
+  const {samples}=await inspectPose('analyze_pose',{target:resolveMotion(state).receipt,frames:[30]},state,session,engine,()=>{});
+  assert.deepEqual(samples[0].local.leftFootIk,{x:1,y:0,z:0});
+  assert.equal(samples[0].local.center,null);
+  assert.equal(samples[0].local.rightFootIk,null);
+});
