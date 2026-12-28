@@ -1,6 +1,8 @@
 import { advancedWrites } from './pose-tracks.ts';
 import { armChain, upperJoint, type RigBone } from './hand-refine.ts';
 import { checkHandKeys } from './hand-weights.ts';
+import { torsoChain } from './torso-chain.ts';
+import { upperBodyEdit } from './upper-body-pose.ts';
 import { checkToeKeys } from './toe-pose.ts';
 import { initialPoseEdit } from './initial-pose.ts';
 import { boneStatus, distance, type Point } from './motion-checks.ts';
@@ -8,7 +10,7 @@ import { wristExcursions } from './motion-events.ts';
 import type { Edit } from './motion-edit.ts';
 import type { Clip } from './types.ts';
 
-export const poseWrites = new Set([...advancedWrites,'adjust_joint_pose','move_effector','orient_palm','set_hand_shape','set_toe_pose','set_initial_pose','retime_body_part']);
+export const poseWrites = new Set([...advancedWrites,'adjust_joint_pose','move_effector','orient_palm','set_hand_shape','set_toe_pose','set_upper_body_pose','set_initial_pose','retime_body_part']);
 export const poseReads = new Set(['find_support_intervals','find_motion_artifacts','describe_rig','analyze_pose','find_motion_events','compare_motion']);
 const sides = ['左','右'] as const;
 type Side = typeof sides[number];
@@ -37,8 +39,11 @@ export function poseRig(rig:RigBone[],real:string[],mapping:Record<string,string
   });
   const referenceBones=['頭','腰','下半身','上半身'].filter(n=>index(n)>=0);
   const feet=sides.map(side=>({side,available:['足','ひざ','足首','足ＩＫ'].map(n=>side+n).filter(n=>index(n)>=0)}));
-  const description={referenceBones,feet,center:index('センター')>=0,joints:joints.map(name=>({name,parent:rig[rig[index(name)].parentIndex]?.name??null})),arms,localAxes:['x','y','z'],limits:'可用控制骨，不代表已校准关节限位'};
-  return {index,joints,arms,description};
+  const torso=()=>torsoChain(rig,real,mapping);
+  let torsoBones:string[]=[],torsoError:string|undefined;
+  try { torsoBones=torso().links.map(l=>l.name); } catch(error) { torsoError=String(error); }
+  const description={torsoBones,torsoError,referenceBones,feet,center:index('センター')>=0,joints:joints.map(name=>({name,parent:rig[rig[index(name)].parentIndex]?.name??null})),arms,localAxes:['x','y','z'],limits:'可用控制骨，不代表已校准关节限位'};
+  return {rig,index,joints,arms,description,torso};
 }
 export type PoseRig=ReturnType<typeof poseRig>;
 
@@ -54,6 +59,7 @@ export function poseEdit(tool:string,args:Record<string,unknown>,model:PoseRig,c
   const fade=args.fade===undefined?Math.min(8,Math.floor((end-start)/2)):args.fade;
   if(typeof fade!=='number'||!Number.isSafeInteger(fade)||(tool!=='retime_body_part'&&(fade<1||fade*2>end-start||end-start>600))) throw Error('区间需 3–601 帧且容纳前后过渡');
   const range={start,end,fade};
+  if(tool==='set_upper_body_pose') return upperBodyEdit(args,range,model.rig,model.index,model.torso);
   if(tool==='adjust_joint_pose'||tool==='orient_palm') {
     const limit=tool==='adjust_joint_pose'?45:30;
     if((axis!=='x'&&axis!=='y'&&axis!=='z')||typeof degrees!=='number'||!degrees||Math.abs(degrees)>limit) throw Error(`需要 x/y/z 轴和非零 ±${limit} 度`);

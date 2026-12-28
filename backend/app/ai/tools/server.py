@@ -154,7 +154,7 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
     #
     # 流程：自然语言 → inspect_motion(frames) 采样 → 只读理解 → 组合试改 → compare_motion → 用户确认。
     # 统一参数 target（原 clip/placement），所有帧都落在目标时间线、含首尾。
-    # 4 个只读工具按 inspect_motion 的目标权限；7 个候选写工具像 refine_hands（含脚尖修正 set_toe_pose
+    # 4 个只读工具按 inspect_motion 的目标权限；8 个候选写工具像 refine_hands（含脚尖修正 set_toe_pose
     # 与整体初始姿势 set_initial_pose）：要求已 inspect 采样和版本校验、拒绝未授权来源，
     # 只产生内存候选，绝不直接入库（不进 SAVE_TOOLS）。
     (
@@ -183,7 +183,7 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
     ),
     (
         "adjust_joint_pose",
-        "试改（不入库，等用户确认）。给单根上半身骨施加局部增量旋转。bone 为单个骨名（頭/肩/腕/ひじ/手首 等），"
+        "试改（不入库，等用户确认）。常规摆姿用 set_upper_body_pose；仅用户明确指定单骨局部轴和带符号角度时原样增量旋转，不是权重工具的回退。中轴零姿 X-前倾、Y-左转、Z-左倾。bone 为单个骨名（頭/肩/腕/ひじ/手首 等），"
         "axis 取 x/y/z，degrees 为非零 ±45 度的局部增量。start/end 含首尾、区间3至601帧，fade 可选（默认自动，最多8）。"
         "首次不传 pendingVersion，之后须传上一次返回的 pendingVersion。",
         {"target": dict, "pendingVersion": str, "start": int, "end": int, "fade": int,
@@ -199,7 +199,7 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
     ),
     (
         "orient_palm",
-        "试改（不入库，等用户确认）。绕世界轴旋转 side（左/右/双）的掌面。"
+        "试改（不入库，等用户确认）。翻掌用 set_upper_body_pose；仅额外校正时绕世界轴旋转 side（左/右/双）的掌面。"
         "axis 取 x/y/z，degrees 为非零 ±30 度的世界轴增量。"
         "start/end 含首尾、区间3至601帧，fade 可选（默认自动，最多8）。首次不传 pendingVersion，之后须传。",
         {"target": dict, "pendingVersion": str, "start": int, "end": int, "fade": int,
@@ -214,6 +214,19 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         "start/end 含首尾、区间3至601帧，fade 可选（默认自动，最多8），关键姿势放在两端过渡之外。首次不传 pendingVersion，之后须传。",
         {"target": dict, "pendingVersion": str, "start": int, "end": int, "fade": int,
          "side": str, "preset": str, "handKeys": list},
+    ),
+    (
+        "set_upper_body_pose",
+        "torso 自动适配上半身及可选段；仅指定单段时传 torsoBone（取 describe_rig.torsoBones，只搭配 torso）。常规上身摆姿首选：上身权重试改（不入库，等用户确认）。先 inspect_motion；首次不传 pendingVersion，续改必传。"
+        "start/end 含首尾3–601帧，fade 默认自动最多8帧，首尾回原动作，目标放在过渡外。"
+        "mode=set 为局部目标（0回中），add 为增量（0不变）。bodyKeys 按 frame 严增，各轴独立插值，两端保持，没指定的轴不改。"
+        "例 [{frame:45,weights:{torso:{pitch_forward:0.5},right:{elbow_flex:0.6}}}]。旋转0–1，同轴反向互斥。"
+        "pelvis/torso/head：pitch_forward/pitch_backward 满值50/35、60/10、40/50度，yaw_left/yaw_right 45、30、60度，roll_left/roll_right 25、35、35度。"
+        "pelvis 旋转和位移均写センター，不写腰。position_x、position_y、position_z 为有符号MMD单位，不是权重，保留行走时不要设绝对位置。"
+        "left/right 按角色自身：肩 shoulder_up/shoulder_down 35/10、shoulder_forward/shoulder_back 25/10，上臂 arm_up/arm_down 95/50、arm_forward/arm_back 90/35、arm_in/arm_out 内外旋55/70，elbow_flex 屈肘145，"
+        "pronation/supination旋前/后80，wrist_extend/wrist_flex 腕背伸/掌屈60/65，radial/ulnar桡尺偏20/30。检查 steps.warnings；不保证接触。",
+        {"target": dict, "pendingVersion": str, "start": int, "end": int, "fade": int,
+         "mode": str, "torsoBone": str, "bodyKeys": list},
     ),
     (
         "set_toe_pose",
@@ -665,16 +678,16 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
 
 # 只有这里列出的能力会注册到 SDK，旧版原地编辑、列库及任意路径接口不可调用。
 _IMAGE_TOOLS = {"capture_pose_image", "capture_motion_sheet"}
-# 上肢姿势精修（一期）：4 个只读 + 7 个候选写工具（含脚尖修正 set_toe_pose、整体初始姿势 set_initial_pose），全部薄转发到前端。
+# 上肢姿势精修（一期）：4 个只读 + 8 个候选写工具（含脚尖修正 set_toe_pose、整体初始姿势 set_initial_pose），全部薄转发到前端。
 _POSE_REFINE_TOOLS = {
     'describe_rig', 'analyze_pose', 'find_motion_events', 'compare_motion',
     'adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape', 'retime_body_part',
-    'set_toe_pose', 'set_initial_pose',
+    'set_toe_pose', 'set_upper_body_pose', 'set_initial_pose',
 }
 # 候选写工具：像 refine_hands 一样要求 target 带 version（采样 + 版本校验）。
 _POSE_WRITE_TOOLS = {
     'adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape', 'retime_body_part',
-    'set_toe_pose', 'set_initial_pose',
+    'set_toe_pose', 'set_upper_body_pose', 'set_initial_pose',
 }
 # 高级姿势（二期）：2 个只读 + 5 个候选写工具，全部薄转发到前端。
 _ADVANCED_POSE_TOOLS = {
@@ -1513,6 +1526,7 @@ _REQUIRED = {
     'move_effector': ['target', 'start', 'end', 'side'],
     'orient_palm': ['target', 'start', 'end', 'side', 'axis', 'degrees'],
     'set_hand_shape': ['target', 'start', 'end', 'side', 'preset'],
+    'set_upper_body_pose': ['target', 'start', 'end', 'mode', 'bodyKeys'],
     'set_toe_pose': ['target', 'start', 'end', 'side', 'toeKeys'],
     'retime_body_part': ['target', 'start', 'end', 'side', 'speed', 'anchor'],
     'set_initial_pose': ['target', 'preset'],
@@ -1561,6 +1575,23 @@ def _tool_schema(name: str, fields: dict[str, type]) -> dict[str, Any]:
                 'weights': {'type': 'object', 'required': list(weights), 'properties': weights,
                             'additionalProperties': False},
             },
+        })
+    if name == 'set_upper_body_pose':
+        properties['mode']['enum'] = ['set', 'add']
+        trunk = 'pitch_forward pitch_backward yaw_left yaw_right roll_left roll_right'
+        arm = ('shoulder_up shoulder_down shoulder_forward shoulder_back arm_up arm_down arm_forward arm_back '
+               'arm_in arm_out elbow_flex pronation supination wrist_extend wrist_flex radial ulnar')
+        groups = {}
+        for group, directions in [('pelvis', trunk + ' position_x position_y position_z'), ('torso', trunk),
+                              ('head', trunk), ('left', arm), ('right', arm)]:
+            groups[group] = {'type': 'object', 'minProperties': 1, 'additionalProperties': False,
+                             'properties': {k: {'type': 'number'} if k.startswith('position_') else
+                                            {'type': 'number', 'minimum': 0, 'maximum': 1} for k in directions.split()}}
+        properties['bodyKeys'].update(minItems=1, maxItems=601, items={
+            'type': 'object', 'required': ['frame', 'weights'], 'additionalProperties': False,
+            'properties': {'frame': {'type': 'integer', 'minimum': 0},
+                           'weights': {'type': 'object', 'minProperties': 1, 'additionalProperties': False,
+                                       'properties': groups}},
         })
     if name == 'set_toe_pose':
         properties['side']['enum'] = ['左', '右', '双']

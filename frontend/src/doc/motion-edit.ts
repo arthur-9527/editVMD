@@ -2,6 +2,7 @@ import type { AdvancedWrite, Patch } from './pose-tracks.ts';
 import type { MotionTarget } from './motion-target.ts';
 import { refineHand, type RigBone } from './hand-refine.ts';
 import type { HandPreset, HandWeightKey } from './hand-weights.ts';
+import { refineUpperBody, type BodyKey } from './upper-body-pose.ts';
 import { refineToe, type ToeWeightKey } from './toe-pose.ts';
 import { setInitialPose, type InitialPreset } from './initial-pose.ts';
 import { makeBoneKeyframe, sampleBoneTrack, sampleMorphTrack, maxFrameOf } from './clip-ops.ts';
@@ -13,9 +14,10 @@ import { rdpQuat, rdpVec3 } from './simplify-rdp.ts';
 /** 操作的 start/end 均包含，按上一项输出的帧域解释。 */
 export interface Edit {
   op: 'retime'|'hold'|'reverse'|'repeat'|'scale_motion'|'rotate'|'mirror'|'copy'|'shift'|'morph'|'repair'|'smooth'|'bake'|'path'|'overlay'|'pin'|'seam'|'replace'|'reduce'|'thumbs_up'|'finger_pose'|'lift_wrist'
-    |'move_effector'|'orient_palm'|'adjust_joint_pose'|'set_hand_shape'|'set_toe_pose'|'set_initial_pose'|AdvancedWrite;
+    |'move_effector'|'orient_palm'|'adjust_joint_pose'|'set_hand_shape'|'set_upper_body_pose'|'set_toe_pose'|'set_initial_pose'|AdvancedWrite;
   // 仅精修会话内部使用，不接受来自 RPC 的 patch。
   patch?:Patch; sourceReceipt?:MotionTarget; sourceEnd?:number; report?:Record<string,unknown>;
+  mode?: 'set'|'add'; bodyKeys?: BodyKey[]; torsoPlan?: import('./torso-chain.ts').TorsoPlan;
   preset?: HandPreset; initialPreset?: InitialPreset; handKeys?: HandWeightKey[]; toeKeys?: ToeWeightKey[];
   side?: '左'|'右'|'双'; height?: number; joints?:Record<string,Quat4>;
   rotationDeg?: number; positionError?: number;
@@ -199,12 +201,16 @@ function reduceKeys(dense: BoneKeyframe[], start: number, end: number, edit: Edi
   return dense.slice(0, start).concat(keys, dense.slice(end+1));
 }
 
-export function editMotion(clip:Clip,e:Edit,source?:Clip,rig?:RigBone[]) {
+export function editMotion(clip:Clip,e:Edit,source?:Clip,rig?:RigBone[]):{clip:Clip;start:number;end:number;delta:number;warnings?:string[]} {
   const last=clip.frameCount, a=integer(e.start??0,0,last), b=e.op==='hold'?a:integer(e.end??last,a,last);
   if (e.op==='set_initial_pose') return setInitialPose(clip,e,a,b,rig);
   if (['thumbs_up','finger_pose','lift_wrist','move_effector','orient_palm','adjust_joint_pose','set_hand_shape'].includes(e.op)) {
     if (!rig?.length) throw Error('手部精修需要加载模型');
     return {clip:refineHand(clip,e,a,b,rig),start:a,end:b,delta:0};
+  }
+  if (e.op==='set_upper_body_pose') {
+    if(!rig?.length) throw Error('上身精修需要加载模型');
+    return {...refineUpperBody(clip,e,a,b,rig),start:a,end:b,delta:0};
   }
   if (e.op==='set_toe_pose') {
     if (!rig?.length) throw Error('足部精修需要加载模型');

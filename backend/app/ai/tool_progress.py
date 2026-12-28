@@ -34,6 +34,7 @@ TOOL_LABELS = {
     "move_effector": "正在试移手腕…",
     "orient_palm": "正在试转掌面…",
     "set_hand_shape": "正在试摆手型…",
+    "set_upper_body_pose": "正在试摆躯干与手臂…",
     "set_toe_pose": "正在试摆脚尖…",
     "retime_body_part": "正在试调手臂速度…",
     "set_initial_pose": "正在试摆初始姿势…",

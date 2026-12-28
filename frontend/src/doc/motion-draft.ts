@@ -12,6 +12,7 @@ function changed(a:Record<string,unknown>,b:Record<string,unknown>) {
 /** 回执步骤。初始姿势额外给出保留帧（原时间线绝对帧）、实际过渡帧数与预设。 */
 export interface DraftStep {
   op:Edit['op'];start:number;end:number;delta:number;
+  warnings?:string[];
   preserveFrom?:number;transitionFrames?:number;preset?:InitialPreset;
 }
 export function prepareMotion(st:MotionState,target:MotionTarget,operations:Edit[],requestId:string) {
@@ -30,6 +31,9 @@ export function prepareMotion(st:MotionState,target:MotionTarget,operations:Edit
     }
     if(op.op==='set_hand_shape'&&op.handKeys) {
       op.handKeys=op.handKeys.map(key=>({...key,frame:key.frame-r.offset}));
+    }
+    if(op.op==='set_upper_body_pose'&&op.bodyKeys) {
+      op.bodyKeys=op.bodyKeys.map(key=>({...key,frame:key.frame-r.offset}));
     }
     if(op.op==='set_toe_pose'&&op.toeKeys) {
       op.toeKeys=op.toeKeys.map(key=>({...key,frame:key.frame-r.offset}));
@@ -55,7 +59,8 @@ export function prepareMotion(st:MotionState,target:MotionTarget,operations:Edit
     return op.op==='set_initial_pose'
       ? {op:op.op,start:res.start+r.offset,end:res.end+r.offset,delta:res.delta,
          preserveFrom:res.end+r.offset-res.delta,transitionFrames:res.end-res.start,preset:op.initialPreset}
-      : {op:op.op,start:res.start+r.offset,end:res.end+r.offset,delta:res.delta};
+      : {op:op.op,start:res.start+r.offset,end:res.end+r.offset,delta:res.delta,
+         ...('warnings' in res ? {warnings:res.warnings} : {})};
   });
   const diff={bones:changed(r.clip.boneTracks,clip.boneTracks),morphs:changed(r.clip.morphTracks,clip.morphTracks),
     ik:changed(r.clip.ikTracks,clip.ikTracks),visibility:JSON.stringify(clip.visibility)!==JSON.stringify(r.clip.visibility),

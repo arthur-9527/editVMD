@@ -17,7 +17,7 @@ from app.ai.tools.bridge import EDITOR_PREFIX
 
 POSE_READONLY = ('describe_rig', 'analyze_pose', 'find_motion_events', 'compare_motion')
 POSE_WRITE = ('adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape',
-              'retime_body_part', 'set_toe_pose', 'set_initial_pose')
+              'retime_body_part', 'set_toe_pose', 'set_upper_body_pose', 'set_initial_pose')
 POSE_ALL = POSE_READONLY + POSE_WRITE
 
 # 每个工具一份能过 schema/转发的最小参数（target 由测试注入）。
@@ -30,6 +30,8 @@ _MIN_ARGS = {
     'move_effector': {'start': 0, 'end': 12, 'side': '左', 'x': 0.05},
     'orient_palm': {'start': 0, 'end': 12, 'side': '右', 'axis': 'y', 'degrees': 20},
     'set_hand_shape': {'start': 0, 'end': 12, 'side': '双', 'preset': 'fist'},
+    'set_upper_body_pose': {'start': 0, 'end': 12, 'mode': 'set',
+                            'bodyKeys': [{'frame': 6, 'weights': {'torso': {'pitch_forward': 0.5}}}]},
     'set_toe_pose': {'start': 0, 'end': 12, 'side': '左',
                      'toeKeys': [{'frame': 0, 'weights': {'up': 1, 'down': 0, 'left': 0, 'right': 0}}]},
     'retime_body_part': {'start': 0, 'end': 12, 'side': '左', 'speed': 1.5, 'anchor': 20},
@@ -54,7 +56,7 @@ class PoseRefinementRegistration(unittest.TestCase):
                 self.assertIn(f'mcp__editvmd__{name}', enabled)
 
     def test_candidate_tool_sets_are_exact(self):
-        # 候选集合精确断言：一期注册集合 = 4 只读 + 7 候选写（新增 set_toe_pose / set_initial_pose，不删原有）。
+        # 候选集合精确断言：一期注册集合 = 4 只读 + 8 候选写（新增 set_toe_pose / set_initial_pose，不删原有）。
         self.assertEqual(server._POSE_REFINE_TOOLS, set(POSE_READONLY) | set(POSE_WRITE))
         self.assertEqual(server._POSE_WRITE_TOOLS, set(POSE_WRITE))
 
@@ -99,7 +101,7 @@ class PoseRefinementRegistration(unittest.TestCase):
         # compare_motion 的 pendingVersion 是必填，其余工具的 pendingVersion 可选。
         for name in ('describe_rig', 'analyze_pose', 'find_motion_events', 'adjust_joint_pose',
                      'move_effector', 'orient_palm', 'set_hand_shape', 'retime_body_part',
-                     'set_toe_pose', 'set_initial_pose'):
+                     'set_toe_pose', 'set_upper_body_pose', 'set_initial_pose'):
             self.assertNotIn('pendingVersion', schema(name)['required'], name)
         self.assertIn('pendingVersion', schema('compare_motion')['required'])
         for name in ('adjust_joint_pose', 'move_effector', 'orient_palm',
@@ -447,6 +449,16 @@ class PoseRefinementPrompts(unittest.TestCase):
                       '确认入库或丢弃只走既有预览确认流程'):
             with self.subTest(token=token):
                 self.assertIn(token, prefix)
+
+    def test_upper_body_weight_routing(self):
+        prompt = build_static_prefix()
+        self.assertIn('必须先用 set_upper_body_pose', prompt)
+        self.assertIn('torsoBone', prompt)
+        self.assertIn('X- 前俯/低头、Y- 左转、Z- 左倾', prompt)
+        self.assertNotIn('X+ 前俯', prompt)
+        self.assertNotIn('才说明具体原因并对可用骨做单骨微调', prompt)
+        self.assertIn('pelvis 旋转和位移均写センター，不写腰', prompt)
+        self.assertNotIn('其他改动合并为一次 preview_motion', prompt)
 
     def test_prompt_is_deterministic(self):
         self.assertEqual(build_static_prefix(), build_static_prefix())
