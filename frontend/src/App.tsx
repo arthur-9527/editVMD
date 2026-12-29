@@ -31,7 +31,7 @@ import {
 } from "./engine/EngineHost.tsx";
 import type { WebGpuCheck } from "./engine/webgpu-check.ts";
 import type { LiveSettings } from "./engine/render-presets.ts";
-import { parseVmd, writeVmd, type VmdTrackSelection } from "./io/vmd.ts";
+import { parseVmd } from "./io/vmd.ts";
 import {
   type BoneKeyframe,
   type CameraKeyframe,
@@ -90,7 +90,7 @@ import {
 
 import { exportVmd, VmdNameError, withConfirmedAliases } from "./io/export-vmd.ts";
 import { postJson } from "./io/api.ts";
-import { bakeComposition, compositionEnd, exportMotion, type MotionTarget } from "./doc/motion-target.ts";
+import { bakeComposition, compositionEnd } from "./doc/motion-target.ts";
 
 
 import { AssetPicker } from "./ui/left/AssetPicker.tsx";
@@ -1117,65 +1117,13 @@ function StudioShell() {
     [handleUploadVmd],
   );
 
-  const [selectedPlacements, setSelectedPlacements] = useState<PlacementId[]>([]);
-  // ---------------------------------------------------------------- 导出 VMD
-  const handleExport = useCallback(
-    (tracks: VmdTrackSelection) => {
-      try {
-        let target: MotionTarget | undefined;
-        if (timelineMode === "arrange" || !arrangementEmpty || project.library.length > 1) {
-          const options: {label:string;target:MotionTarget}[] = [];
-          if (!arrangementEmpty) options.push({label:"完整编排",target:{kind:"composition"}});
-          for (const track of project.tracks) for (const p of track.placements) {
-            if (selectedPlacements.includes(p.id)) options.push({label:`选中块 ${track.name} @${p.start}`,target:{kind:"placement",id:p.id}});
-          }
-          for (const c of project.library) options.push({label:`源片段 ${c.name}${c.id===activeClipId?"（当前）":""}`,target:{kind:"clip",id:c.id}});
-          const preferred = timelineMode === "arrange" ? 0 : options.findIndex(o=>o.target.id===activeClipId);
-          const input = window.prompt("选择导出目标编号\n"+options.map((o,i)=>`${i+1}  ${o.label}`).join("\n"),String(Math.max(0,preferred)+1));
-          if (input===null) return;
-          target = options[Number(input)-1]?.target;
-          if (!target) throw Error("无效的导出编号");
-        }
-        let title = clipName;
-        const buffer = withConfirmedAliases(aliases => {
-          const result = exportMotion({ project, activeClipId, clip }, target, tracks, aliases, model?.name);
-          title = result.name;
-          return result.buffer;
-        }, askVmdAlias);
-        if (!buffer) return;
-        const suffix = tracks === "all" ? "" : tracks === "motion" ? "-motion" : "-morph";
-        const base = (title || "motion").replace(/\.vmd$/i, "");
-        downloadBlob(new Blob([buffer], { type: "application/octet-stream" }), `${base}${suffix}.vmd`);
-        setStatus("ready", `已导出 ${base}${suffix}.vmd`);
-      } catch (err) {
-        setStatus("error", err instanceof Error ? err.message : String(err));
-      }
-    },
-    [project, activeClipId, clip, clipName, model, setStatus, selectedPlacements, timelineMode, arrangementEmpty],
-  );
-
-  const handleExportCamera = useCallback(() => {
-    const handle = engineHandleRef.current;
-    if (!handle) return;
-    if (clip.camera.length === 0) {
-      setStatus("error", "当前动作没有相机轨道，无法导出相机 VMD");
-      return;
-    }
-    let buffer = handle.exportCameraVmd();
-    if (!buffer) {
-      buffer = writeVmd({ ...clip, boneTracks: {}, morphTracks: {} }, { tracks: "motion" });
-    }
-    const base = (clipName || "camera").replace(/\.vmd$/i, "");
-    downloadBlob(new Blob([buffer], { type: "application/octet-stream" }), `${base}-camera.vmd`);
-    setStatus("ready", `已导出 ${base}-camera.vmd（${clip.camera.length} 帧）`);
-  }, [clip, clipName, setStatus]);
-
   // ---------------------------------------------------------------- 编排选择（声明提前）
   /**
    * ★ 为什么放在「重置」之前：`enterRestPose`（重置收尾）要清这两个选择，
    *   而它被三处 handler 共用。React 的 useState 不能提升，只能把声明提前 ——
    *   否则 `setSelectedPlacements` 会在声明前被引用（TDZ 报错）。
    */
+  const [selectedPlacements, setSelectedPlacements] = useState<PlacementId[]>([]);
   /** 选中的轨道（与块选择互斥）—— 供「删除」在无选中块时删轨 */
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
 
@@ -1449,10 +1397,10 @@ function StudioShell() {
       }
       if (mod && !e.shiftKey && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        if (hasClip || project.library.length) handleExport("all");
+        if (!busy) setStatus("ready", "请在动作库中存盘，再到「资源管理 → VMD」下载。");
         return;
       }
-      // ⌘⇧S：把编排区的块提进动作库（与「下载到本地」区分开）
+      // ⌘⇧S：把编排区的块提进动作库
       if (mod && e.shiftKey && e.key.toLowerCase() === "s") {
         e.preventDefault();
         saveActionsRef.current?.();
@@ -1531,8 +1479,8 @@ function StudioShell() {
     handleDeleteKeys,
     handleInsertKey,
     handleMoveKeys,
-    handleExport,
-    hasClip,
+    busy,
+    setStatus,
     setSelectedFrames,
     setGizmoVisible,
     currentFrameRef,
@@ -2811,10 +2759,7 @@ function StudioShell() {
             setAssetsTab("models");
             setAssetsOpen(true);
           }}
-          onSaveActions={handleSaveActions}
           systemAvailable={systemAvailable}
-          onExportVmd={handleExport}
-          onExportCamera={handleExportCamera}
           onReset={handleReset}
           busy={busy}
           hasModel={!!model}
@@ -3256,15 +3201,6 @@ function emptyClipRef(): Clip {
 
 function askVmdAlias(reason: string, name: string): string | null {
   return window.prompt(`${reason}\n\n请为「${name}」输入目标模型使用的名称。仅用于本次 VMD，工程保留原名。取消将停止写入。`);
-}
-
-function downloadBlob(blob: Blob, fileName: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = fileName;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 void FPS;

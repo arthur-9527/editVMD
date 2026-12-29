@@ -243,7 +243,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
 
       try {
         checkMotionTool(tool, a, WRITE_TOOLS.has(tool));
-        if (['export_vmd','save_vmd_to_storage'].includes(tool) && !(a.target as MotionTarget)?.version) {
+        if (tool === 'save_vmd_to_storage' && !(a.target as MotionTarget)?.version) {
           throw Error('请先检查目标，使用 inspect_motion 返回的版本导出');
         }
         // ============================================================ 只读：状态
@@ -1082,15 +1082,8 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
             return saved.ok ? ok({...saved.data as object,...(adaptationReport?{adaptationReport}:{}),bone_tracks:Object.keys(clip.boneTracks).length,morph_tracks:morphCount,kept,dropped,morphCheck}) : saved;
           }
 
-          case "export_vmd": {
-            const mode = modeOf(a.mode);
-            const { buffer, target, name } = exportMotion(st, a.target as MotionTarget, mode, a.aliases as Record<string,string>,st.model?.name);
-            const link = document.createElement("a");
-            link.href = URL.createObjectURL(new Blob([buffer], {type:"application/octet-stream"}));
-            link.download = name.replace(/\.vmd$/i, "") + ".vmd";
-            try { link.click(); } finally { setTimeout(()=>URL.revokeObjectURL(link.href),30000); }
-            return ok({ mode, target, file:link.download, delivery:"download_requested", bytes: buffer.byteLength });
-          }
+          case "export_vmd":
+            return { ok: false, error: "不支持直接导出。请在动作库中存盘，再到「资源管理 → VMD」下载。" };
         }
 
         return { ok: false, error: `未实现的工具：${tool}` };

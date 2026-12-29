@@ -11,11 +11,9 @@ import {
   Box,
   ChevronRight,
   FolderUp,
-  HardDriveDownload,
   HelpCircle,
   Image,
   Redo2,
-  Save,
   Settings2,
   Undo2,
   Upload,
@@ -53,15 +51,10 @@ export interface LeftPanelProps {
   // ---- 上传：外部文件 → 系统存储 ----
   onPickPmx: () => void;
   onPickVmd: () => void;
-  // ---- 导入 / 保存（系统存储）----
+  // ---- 资源管理（系统存储）----
   onOpenAssets: () => void;
-  /** 把动作库里所有动作保存进系统存储（origin=generated） */
-  onSaveActions?: () => void;
   /** 后端是否可用（不可用时系统相关菜单置灰） */
   systemAvailable?: boolean;
-  onExportVmd: (tracks: "all" | "motion" | "morphs") => void;
-  /** 导出相机 VMD（独立文件） */
-  onExportCamera?: () => void;
   onReset: () => void;
   busy: boolean;
   hasModel: boolean;
@@ -110,10 +103,7 @@ export default function LeftPanel({
   onPickPmx,
   onPickVmd,
   onOpenAssets,
-  onSaveActions,
   systemAvailable = true,
-  onExportVmd,
-  onExportCamera,
   onReset,
   busy,
   hasModel,
@@ -256,34 +246,6 @@ export default function LeftPanel({
               资源管理
             </MenuItem>
 
-            {/* ---- 保存动作：编排块 → 动作库（不落盘，落盘用动作库每行的存盘）---- */}
-            <MenuItem
-              icon={<HardDriveDownload size={12} />}
-              onClick={onSaveActions}
-              disabled={busy}
-            >
-              保存动作
-            </MenuItem>
-
-            {/* ---- 导出到本地磁盘 ---- */}
-            <div className="my-1 h-px bg-line" />
-            <MenuItem
-              icon={<Save size={12} />}
-              onClick={() => onExportVmd("all")}
-              disabled={!hasClip}
-              shortcut={fmtShortcut("mod+s")}
-            >
-              下载 VMD 到本地
-            </MenuItem>
-            <MenuItem onClick={() => onExportVmd("motion")} disabled={!hasClip}>
-              导出动作
-            </MenuItem>
-            <MenuItem onClick={() => onExportVmd("morphs")} disabled={!hasClip}>
-              导出表情
-            </MenuItem>
-            <MenuItem onClick={onExportCamera} disabled={cameraCount === 0}>
-              导出相机 VMD{cameraCount > 0 ? `（${cameraCount} 帧）` : ""}
-            </MenuItem>
             <div className="my-1 h-px bg-line" />
             <MenuItem danger onClick={onReset} disabled={busy}>
               清空编排

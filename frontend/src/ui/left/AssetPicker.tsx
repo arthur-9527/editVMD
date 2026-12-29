@@ -1,5 +1,5 @@
 /**
- * 资源选择弹窗：把你「系统里的资源」列出来，供**导入**到当前工作区。
+ * 资源管理弹窗：导入系统资源，或下载已存盘的 VMD 原文件。
  *
  * ★ 这里是「上传 vs 导入」这条分界线在 UI 上的落点
  *   - 上传仅写入系统存储，导入模型或 VMD 需另行选择。视频供 AI 侧栏引用。
@@ -10,10 +10,11 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { deleteVideo, listVideos, uploadReferenceVideo, type VideoAsset } from "../../io/media.ts";
-import { Box, FolderUp, RefreshCw, Trash2, Upload, X } from "lucide-react";
+import { Box, Download, FolderUp, RefreshCw, Trash2, Upload, X } from "lucide-react";
 import {
   deleteModel as deleteModelAsset,
   deleteVmd as deleteVmdAsset,
+  fetchVmdBytes,
   listModels,
   listVmd,
   uploadModelFolder,
@@ -179,6 +180,33 @@ export function AssetPicker({
     }
   }, []);
 
+  async function downloadVmd(asset: VmdAsset) {
+    if (pending) return;
+    setPending(true);
+    setError(null);
+    setNotice(`正在下载「${asset.name}」…`);
+    try {
+      // 按存盘资源 ID 读取原文件，不使用动作库中可能尚未存盘的修改。
+      const bytes = await fetchVmdBytes(asset.id);
+      const fileName = `${asset.name.trim().replace(/\.vmd$/i, "") || "motion"}.vmd`;
+      const link = document.createElement("a");
+      link.download = fileName;
+      const url = URL.createObjectURL(new Blob([bytes.slice()], { type: "application/octet-stream" }));
+      try {
+        link.href = url;
+        link.click();
+      } finally {
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+      setNotice(`已发起下载「${fileName}」`);
+    } catch (err) {
+      setNotice("");
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPending(false);
+    }
+  }
+
   const removeVmd = useCallback(
     async (id: string) => {
       if (!window.confirm("确定从系统删除这份 VMD 存盘文件？")) return;
@@ -313,7 +341,7 @@ export function AssetPicker({
             <ul className="space-y-1">
               {vmd.length === 0 && !loading && (
                 <li className="px-2 py-6 text-center text-[11.5px] text-faint">
-                  系统里还没有 VMD。先点上方「上传 VMD」，或编辑后「保存到系统」。
+                  暂无 VMD。请先上传 VMD，或在动作库中点击「存盘」。
                 </li>
               )}
               {vmd.map((asset) => (
@@ -344,6 +372,15 @@ export function AssetPicker({
                     className="shrink-0 rounded border border-accent/40 bg-accent/12 px-2 py-0.5 text-[10.5px] text-accent transition-colors hover:bg-accent/20 disabled:opacity-40"
                   >
                     {vmdMode === "library" ? "加入库" : asset.id === currentVmdAssetId ? "当前" : "导入"}
+                  </button>
+                  <button
+                    type="button"
+                    title="下载已存盘的 VMD 原文件"
+                    disabled={busy || pending || loading}
+                    onClick={() => void downloadVmd(asset)}
+                    className="flex shrink-0 items-center gap-1 rounded border border-line-strong bg-raised px-2 py-0.5 text-[10.5px] text-dim transition-colors hover:text-fg disabled:opacity-40"
+                  >
+                    <Download size={11} />下载
                   </button>
                   <button
                     type="button"
