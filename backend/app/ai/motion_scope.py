@@ -83,6 +83,14 @@ class MotionScope:
         self.sampled = set()
         self.without_candidate: set[tuple[str, str]] = set()
         self.download = False
+        # 本轮参考凭证：get_motion_reference(source=local) 成功且含可用动作键才发放 referenceId。
+        # begin() 每轮清空以切断上轮回执；分页结果读完最后一页才 valid=True。
+        # 纯表情、视频、失败与空数据不发放，不能作为身体生成的参考。
+        self.motion_refs: dict[str, dict] = {}
+        self._ref_cursor: dict[str, str] = {}  # 分页 cursor → referenceId
+        # 凭证轮次代数：begin() 每轮递增。await 期间迟到的旧轮回执/分页到达时，
+        # 服务端据此拒发凭证并作废旧 cursor，不让跨轮数据进新 scope。
+        self.ref_epoch: int = 0
 
     def _scope_path(self):
         sid = self._session_id_provider() if callable(self._session_id_provider) else None
@@ -217,6 +225,11 @@ class MotionScope:
         self.checked.clear()
         self.sampled.clear()
         self.without_candidate.clear()
+        # 切断上轮回执：本轮之前发放的参考凭证与分页映射全部失效（含跨轮分页/并发）。
+        # ref_epoch 递增：begin 清映射后，await 期间迟到的旧轮回执按代数拒发/作废。
+        self.motion_refs.clear()
+        self._ref_cursor.clear()
+        self.ref_epoch += 1
         self.download = bool(re.search(r'下载|导出|download|export', prompt, re.I))
         if not self.refs and not self.videos:
             return '无可用动作或视频引用。修改已有动作或处理视频时请用户用 @ 选择。'

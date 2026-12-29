@@ -233,7 +233,7 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
     (
         "set_toe_pose",
         "试改（不入库，等用户确认）。按角色自身方向调整 side（左/右/双）的脚尖：up 上抬至多20度、down 下压至多35度、"
-        "left 左偏与 right 右偏各至多15度，相反方向互斥、可斜向，原已超限不继续加深。"
+        "left 左偏与 right 右偏各至多180度（权重0.5为90度，独立于身体旋转），相反方向互斥、可斜向，原已超限不继续加深。"
         "必传 toeKeys=[{frame,weights}]，1至601项，帧号在区间内严格递增；单键保持，多键按带符号权重插值，边缘淡入淡出，四项全零保持原动作。"
         "weights 中 up/down/left/right 各为0–1数值，上抬/下压、左偏/右偏两组相对方向至少一个为0。"
         "仅在原足ＩＫ已有轨且启用时增量修正局部旋转，不改位移、非独立脚趾。"
@@ -406,17 +406,24 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         {"joints": dict, "frame": int},
     ),
     (
+        "get_motion_reference",
+        "只读：用简短中文口令 text 取一个临时范例，如右手轻轻挥手；duration 可选，单位秒。"
+        "source=local（默认）用动作小模型，返回生成量程的稀疏 motion、落脚 landings、警告 warnings；仅本地参考且 motion 含可用动作键时发放本轮 referenceId，表情参考不发放。rotation_only 仅有旋转，不能用于 requiresFootwork 段。"
+        "source=expression 用表情小模型返回 morphTracks、lastFrame、warnings 的表情参考。"
+        "若有 cursor 用 motion_page 按顺序读完全部页，referenceId 凭证在读完最后一页后才生效；跨轮迟到的回执与分页作废。"
+        "范例不入库、不导出，不是成品；身体创作据此声明 generate_motion.referenceSegments。",
+        {"text": str, "duration": float, "source": str},
+    ),
+    (
         "generate_action",
-        "【默认 · 仅骨骼】优先用 text2motion 生成原地动作并入库。text 用简短中文口令，如右手轻轻挥手、"
-        "左手慢慢挥手两下、先挥手再点头、一边挥手一边点头、原地踏步。时长用 duration（秒）。"
-        "不写视频描述或站好、不动、停下等停止词。带表情用 generate_vmd。"
-        "走动等真实位移、高精度、动捕、明显库外动作或返回 needs_video 时，按原需求写视频动作描述给 generate_action_from_text。",
+        "仅用户明确要直接使用小模型原始动作时调用，成功即入库；取参考用 get_motion_reference。"
+        "text 为简短中文动作口令，duration 为秒。带表情用 generate_vmd。",
         {"text": str, "name": str, "duration": float},
     ),
     (
         "generate_motion_model",
         "【仅本地动作模型 · 仅骨骼】把一句中文变成整段动作（进动作片段库），不做视频兜底。"
-        "★ 普通场景优先用 generate_action，本工具仅供显式调用。"
+        "★ 本工具仅供显式调用；普通新建身体动作走 get_motion_reference 取参考后用 generate_motion。"
         "示例：右手轻轻挥手/鞠躬/点头两次/先挥手再点头/一边挥手一边点头。"
         "★ 只生成骨骼、不生成表情；纯表情用 generate_emotion，动作+表情用 generate_vmd。"
         "做不了返回『无法生成：原因』，如实告知，不要用其它工具拼凑。",
@@ -424,9 +431,16 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
     ),
     (
         "generate_motion",
-        "给定关键姿势序列，自动补间生成一整段动作并放入动作片段库。"
-        "keyposes 形如 [{frame:0,joints:{...}},{frame:30,joints:{...}}]；opts 可含 fps/easing/name。",
-        {"keyposes": list, "opts": dict},
+        "新建动作并直接保存一个新片段，opts.name 可选。身体、纯表情或二者同提交："
+        "身体创作（motion 或兼容 keyposes）必须先本轮 get_motion_reference(source=local) 成功取得含动作键的参考，"
+        "并声明顶层 referenceSegments：每项 action（段名）、referenceId（本轮有效参考回执）、from/to（成品时间线半开区间，0≤from<to，须无缝覆盖 0..lastFrame，to 最大 lastFrame+1），"
+        "走路等落脚相关段标 requiresFootwork=true，须用含脚部数据的非 rotation_only 参考。每个足 IK 位移键须至少有一份同期脚部参考覆盖，可与上身旋转参考重叠。同一参考可复用；referenceSegments 仅后端校验，不转发前端。"
+        "motion 是完整 MotionIR 对象；"
+        "morphTracks 按模型实际表情名写键 [frame,weight]（如 {\"笑い\":[[0,0],[8,0.9],[24,0.9],[36,0]]}），"
+        "lastFrame 为 0–600 末帧号，与 motion 共用 30fps 时间轴；纯表情只传 morphTracks+lastFrame，免除参考。"
+        "兼容旧式 keyposes=[{frame:0,joints:{...}},...] 补间，keyposes 与 motion/morphTracks/lastFrame 互斥。",
+        {"motion": dict, "keyposes": list, "morphTracks": dict, "lastFrame": int, "opts": dict,
+         "referenceSegments": list},
     ),
     (
         "generate_walk_cycle",
@@ -442,19 +456,6 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         "mirror_pose",
         "把指定骨骼（默认全部）在指定帧（默认当前帧）做左右镜像。",
         {"bones": list, "frames": list},
-    ),
-    (
-        "generate_action_from_text",
-        "【视频动捕 · 仅骨骼】仅用于真实位移、明确高精度或动捕、明显超出动作库能力，或 generate_action 返回 needs_video。"
-        "text 按用户原意写从站姿出发的连续身体动作，交代方向、步数、重心、速度和收尾，不照搬小模型口令，不加镜头或场景。"
-        "带表情改用 generate_vmd(video=true)。约需 1~5 分钟，成功即入库，失败如实告知，禁止重复调用。",
-        {
-            "text": str,
-            "name": str,
-            "duration": int,
-            "resolution": str,
-            "ratio": str,
-        },
     ),
     (
         "inspect_video", "查询授权上传或会话临时视频的尺寸、时长和帧率，不抽帧。", {"reference": str},
@@ -582,15 +583,13 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         "【最终 VMD · 动作 + 表情合并】把一句描述变成**一份完整的 VMD（骨骼 + 表情同文件）**放进动作片段库。"
         "仅用于新建带表情的动作。导出现有动作或编排请用 export_vmd，局部修改用 preview_motion。"
         "默认用 text2motion，text 只写简短中文身体动作口令如「右手轻轻挥手」，expression 单独写表情如「微笑」。"
-        "真实位移、明确高精度或动捕、明显库外动作或收到 needs_video 时用 video=true，"
-        "根据用户原意将 text 改写为连续的身体动作描述，保留表情设置。"
+        "无法生成时如实告知未入库及原因，不自动改走其他生成路线。"
         "每个 morph 每次峰值默认 1。仅用户明确要求特殊幅度时传 peaks，键为 morph 名或 eyelids（眼睑）、smile（嘴角），值为 0..1。"
         "duration 为动作秒数，frames 为表情帧数（默认跟随动作），blink 默认 true。",
         {
             "text": str,
             "expression": str,
             "peaks": dict,
-            "video": bool,
             "name": str,
             "duration": float,
             "frames": int,
@@ -709,7 +708,7 @@ _ENABLED = _IMAGE_TOOLS | _POSE_REFINE_TOOLS | _ADVANCED_POSE_TOOLS | {
     'get_model_info', 'list_bones', 'list_morphs', 'get_pose_at_frame', 'get_mmd_knowledge',
     'vision_status', 'vision_probe', 'vision_answer', 'schedule_motion', 'wrist_events',
     'spatial_proposal', 'motion_report', 'inspect_motion', 'motion_page', 'refine_hands', 'preview_motion',
-    'generate_action', 'generate_action_from_text', 'generate_vmd', 'generate_emotion',
+    'get_motion_reference', 'generate_action', 'generate_action_from_text', 'generate_vmd', 'generate_emotion',
     'generate_walk_cycle', 'generate_idle_breath', 'generate_motion', 'export_vmd',
 }
 TOOL_SPECS = [spec for spec in TOOL_SPECS if spec[0] in _ENABLED]
@@ -763,6 +762,128 @@ def _to_content(tool: str, data: Any) -> dict[str, Any]:
         else:
             return _err(f'{tool} 结果过大，请缩小范围')
     return _ok([{"type": "text", "text": text}])
+
+
+def _ref_store(scope: Any, attr: str) -> dict | None:
+    """本轮参考凭证存储；结构不是 dict（异常桩）时视为无凭证，避免误写。"""
+    store = getattr(scope, attr, None)
+    return store if isinstance(store, dict) else None
+
+
+_SPATIAL_KEYS = ('center', 'leftFootIk', 'rightFootIk')
+_FOOT_SPATIAL_KEYS = ('leftFootIk', 'rightFootIk')
+# lastFrame 上限 600 的半开上界：成品时间线区间 to 的最大值。
+_MAX_TIMELINE_END = 601
+
+
+def _has_spatial(key: dict, fields: tuple[str, ...]) -> bool:
+    return any(isinstance(key.get(f), dict) and any(axis in key[f] for axis in ('right', 'up', 'forward'))
+               for f in fields)
+
+
+def _reference_motion_facts(motion: dict) -> tuple[bool, bool]:
+    """参考 motion 是否含实际可用的权重/空间键，以及是否含脚部数据（足 IK 位置或支撑区间）。"""
+    usable = False
+    foot = False
+    keys = motion.get('keys')
+    if isinstance(keys, list):
+        for key in keys:
+            if not isinstance(key, dict):
+                continue
+            weights = key.get('weights')
+            if (isinstance(weights, dict) and weights) or _has_spatial(key, _SPATIAL_KEYS):
+                usable = True
+            if _has_spatial(key, _FOOT_SPATIAL_KEYS):
+                foot = True
+    support = motion.get('support')
+    if isinstance(support, list) and any(
+        isinstance(s, dict) and s.get('state') in ('left', 'right', 'both')
+        and type(s.get('from')) is int and type(s.get('to')) is int and 0 <= s['from'] < s['to']
+        for s in support
+    ):
+        foot = True
+    return usable, foot
+
+
+def _finished_timeline(args: dict) -> tuple[int | None, set[int]]:
+    """成品时间线半开上界（motion 的 lastFrame+1 / keyposes 末帧+1，封顶 601；
+    无法判定时为 None，仅按 601 限幅）与成品明确写了足 IK 位置变化的帧号集合。"""
+    end: int | None = None
+    foot_frames: set[int] = set()
+    if isinstance(args.get('motion'), dict):
+        last_frame = args['motion'].get('lastFrame')
+        if isinstance(last_frame, int) and not isinstance(last_frame, bool) and 0 <= last_frame <= 600:
+            end = last_frame + 1
+        keys = args['motion'].get('keys')
+        if isinstance(keys, list):
+            for key in keys:
+                if not isinstance(key, dict):
+                    continue
+                frame = key.get('frame')
+                if (isinstance(frame, int) and not isinstance(frame, bool) and frame >= 0
+                        and _has_spatial(key, _FOOT_SPATIAL_KEYS)):
+                    foot_frames.add(frame)
+    elif isinstance(args.get('keyposes'), list):
+        frames = [kp['frame'] for kp in args['keyposes']
+                  if isinstance(kp, dict) and isinstance(kp.get('frame'), int)
+                  and not isinstance(kp['frame'], bool) and kp['frame'] >= 0]
+        if frames:
+            end = max(frames) + 1
+    return (min(end, _MAX_TIMELINE_END) if end is not None else None), foot_frames
+
+
+def _validate_reference_segments(segments: list, motion_refs: dict,
+                                 end: int | None, foot_frames: set[int] | None = None) -> str | None:
+    """身体创作的 referenceSegments 门槛：凭证须本轮有效（begin 清空上轮，分页读完才生效）、
+    from/to 为成品时间线半开区间且无缝覆盖 0..end（to 最大 lastFrame+1，可复用、重叠；
+    end 未知时仅按 601 限幅）；requiresFootwork=true 的段须用含脚部数据的非 rotation_only 参考；
+    每个足 IK 位移键至少有一段含脚部数据的参考覆盖，允许同时使用上身旋转参考。
+    返回错误文案，None 表示通过。不硬编码动作名；requiresFootwork 由调用方按语义声明。"""
+    if not segments:
+        return '身体创作需要至少一个 referenceSegments 段'
+    cap = end if end is not None else _MAX_TIMELINE_END
+    intervals: list[tuple[int, int]] = []
+    missing_foot = set(foot_frames or ())
+    for i, seg in enumerate(segments):
+        if not isinstance(seg, dict):
+            return f'referenceSegments[{i}] 必须是对象'
+        action = seg.get('action')
+        if not isinstance(action, str) or not action.strip():
+            return f'referenceSegments[{i}] 需要 action 段名'
+        ref_id = seg.get('referenceId')
+        cred = motion_refs.get(ref_id) if isinstance(ref_id, str) else None
+        if not isinstance(cred, dict):
+            return f'referenceSegments[{i}] 的 referenceId 无效或已过期，本轮需重新取参考'
+        if not cred.get('valid'):
+            return f'referenceSegments[{i}] 的参考分页尚未读完，凭证未生效；请用 motion_page 读完最后一页'
+        frm, to = seg.get('from'), seg.get('to')
+        if isinstance(frm, bool) or isinstance(to, bool) or not isinstance(frm, int) or not isinstance(to, int):
+            return f'referenceSegments[{i}] 的 from/to 需要整数帧号'
+        if not 0 <= frm < to:
+            return f'referenceSegments[{i}] 帧区间须为 0≤from<to 的半开区间'
+        if to > cap:
+            return f'referenceSegments[{i}] to 超出成品时间线（最大 {cap}，即末帧+1）'
+        footwork = seg.get('requiresFootwork')
+        if footwork is not None and not isinstance(footwork, bool):
+            return f'referenceSegments[{i}] 的 requiresFootwork 需要布尔值'
+        if cred['kind'] != 'rotation_only' and cred.get('foot'):
+            missing_foot.difference_update(range(frm, to))
+        elif footwork:
+            if cred['kind'] == 'rotation_only':
+                return f'referenceSegments[{i}]（{action}）依赖步态落脚，不能用 rotation_only 参考；请重新取含落脚的参考'
+            return f'referenceSegments[{i}]（{action}）依赖步态落脚，参考缺少脚部数据；请重新取含落脚/足 IK 的参考'
+        intervals.append((frm, to))
+    if missing_foot:
+        return f'成品第 {min(missing_foot)} 帧含足 IK 位置变化，须有含脚部数据的参考覆盖，不能只用 rotation_only'
+    if end is not None:
+        covered = 0
+        for frm, to in sorted(intervals):
+            if frm > covered:
+                return f'referenceSegments 未覆盖成品时间线 0–{end - 1} 帧（缺口 {covered}–{frm - 1}）'
+            covered = max(covered, to)
+        if covered < end:
+            return f'referenceSegments 须覆盖成品时间线 0–{end - 1} 帧（当前仅覆盖到 {covered - 1}）'
+    return None
 
 
 # ---------------------------------------------------------------- 统一转发
@@ -1129,15 +1250,19 @@ async def _resolve_action(args: dict[str, Any]) -> dict[str, Any]:
     reason = _human_reason(local)
     if local.get("operation") in _FALLBACK_OPERATIONS:
         if settings.media_enabled:
-            return {"ok": False, "needs_video": True}
+            return {"ok": False, "needs_video": True, "reason": "动作小模型做不了这个动作"}
         reason += "（媒体管线未启用，无法改用视频生成）"
     return {"ok": False, "reason": reason}
 
 
-def _action_unresolved(tool: str, args: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
-    """未入库的中间状态只返回下一步所需参数，text 留给助手重写。"""
+def _action_unresolved(tool: str, args: dict[str, Any], result: dict[str, Any],
+                       mcp: bool = False) -> dict[str, Any]:
+    """未入库的中间状态只返回下一步所需参数，text 留给助手重写。
+    MCP 面不暴露视频兜底：只报「无法生成」，不给视频指引、不触发视频管线。"""
     if not result.get("needs_video"):
         return _err(f"无法生成：{result.get('reason')}")
+    if mcp:
+        return _err(f"无法生成：{result.get('reason') or '动作小模型做不了这个动作'}")
     combined = tool == "generate_vmd"
     keys = ("name", "duration", "expression", "frames", "blink", "seed") if combined else ("name", "duration")
     keep = {key: args[key] for key in keys if args.get(key) is not None}
@@ -1147,15 +1272,15 @@ def _action_unresolved(tool: str, args: dict[str, Any], result: dict[str, Any]) 
         "status": "needs_video",
         "next_tool": "generate_vmd" if combined else "generate_action_from_text",
         "args": keep,
-        "note": "未生成动作，未入库。除非用户禁止视频，否则本轮按用户原始需求重写连续身体动作描述作为 text，补齐参数后调用一次 next_tool。",
+        "note": "未生成动作，未入库。如实告知用户；仅当用户明确要求视频生成或动捕时，才按用户原始需求重写连续身体动作描述作为 text，补齐参数后调用一次 next_tool。",
     })
 
 
-async def _run_generate_action(args: dict[str, Any], bridge: ToolBridge) -> dict[str, Any]:
+async def _run_generate_action(args: dict[str, Any], bridge: ToolBridge, mcp: bool = False) -> dict[str, Any]:
     """仅骨骼，小模型生成成功才入库。"""
     r = await _resolve_action(args)
     if not r.get("ok"):
-        return _action_unresolved("generate_action", args, r)
+        return _action_unresolved("generate_action", args, r, mcp=mcp)
     return await _finish_local(
         r, bridge, tool="generate_action", source=str(r.get("source") or ""),
     )
@@ -1213,7 +1338,7 @@ async def _run_generate_emotion(args: dict[str, Any], bridge: ToolBridge) -> dic
     return _to_content("generate_emotion", payload)
 
 
-async def _run_generate_vmd(args: dict[str, Any], bridge: ToolBridge) -> dict[str, Any]:
+async def _run_generate_vmd(args: dict[str, Any], bridge: ToolBridge, mcp: bool = False) -> dict[str, Any]:
     """★ 最终 VMD：文本 →（动作 VMD + 情绪 VMD）→ 合并成一份 VMD → 动作库。
 
     默认用小模型口令，只有 video=true 时才把 text 当作视频动作描述。
@@ -1267,7 +1392,7 @@ async def _run_generate_vmd(args: dict[str, Any], bridge: ToolBridge) -> dict[st
     else:
         r = await _resolve_action(action_args)
         if not r.get("ok"):
-            return _action_unresolved("generate_vmd", args, r)
+            return _action_unresolved("generate_vmd", args, r, mcp=mcp)
 
     action_bytes: bytes = r["vmd_bytes"]
     action_frames = int(r.get("frames") or 0)
@@ -1335,7 +1460,7 @@ async def _run_generate_vmd(args: dict[str, Any], bridge: ToolBridge) -> dict[st
 
 
 async def _run_backend_tool(
-    tool: str, args: dict[str, Any], bridge: ToolBridge
+    tool: str, args: dict[str, Any], bridge: ToolBridge, mcp: bool = False
 ) -> dict[str, Any]:
     # ★ 领域知识：直接读 mmd_ref（不依赖浏览器 / 数据库）
     if tool == "get_mmd_knowledge":
@@ -1343,7 +1468,7 @@ async def _run_backend_tool(
         return _to_content(tool, {"topic": name, "content": mmd_ref.topic(name), "topics": mmd_ref.topic_names()})
     # ★ 小模型优先，无结果时通知助手重写视频提示词
     if tool == "generate_action":
-        return await _run_generate_action(args, bridge)
+        return await _run_generate_action(args, bridge, mcp=mcp)
     # ★ 能力1（显式调用）：直接走文本 → 动作视频 → 动捕 → VMD
     if tool == "generate_action_from_text":
         return await _run_action_from_text(args, bridge)
@@ -1363,26 +1488,44 @@ async def _run_backend_tool(
         return await _run_generate_emotion(args, bridge)
     # ★ 最终 VMD：动作 VMD + 情绪 VMD 合并
     if tool == "generate_vmd":
-        return await _run_generate_vmd(args, bridge)
+        return await _run_generate_vmd(args, bridge, mcp=mcp)
 
     return _err(f"未知的后端工具：{tool}")
 
 
-def make_forward(bridge: ToolBridge):
-    """生成一个「转发器」：把工具名 + 参数送给前端并包装结果。"""
+def make_forward(bridge: ToolBridge, mcp: bool = False):
+    """生成一个「转发器」：把工具名 + 参数送给前端并包装结果。
+
+    mcp=True 时按 MCP 面契约拒绝视频兜底参数/工具（generate_action_from_text 未注册、
+    generate_vmd 无 video 字段、get_motion_reference 仅 local/expression）；
+    内部 make_forward(bridge) 保留原视频路径与 needs_video 回执兼容。
+    """
 
     from uuid import uuid4
     from .vision_probe import VisionProbe
     vision = VisionProbe()
-    pages: dict[str, str] = {}
+    pages: dict[str, tuple[str, int]] = {}  # cursor → (剩余文本, 发放轮次代数)
 
-    def page(text: str) -> dict[str, Any]:
+    def page(text: str, ref_id: str | None = None, epoch: int = 0) -> dict[str, Any]:
         cursor = None
+        creds = _ref_store(bridge.scope, 'motion_refs')
+        cursors = _ref_store(bridge.scope, '_ref_cursor')
         if len(text) > 6000:
             cursor = uuid4().hex
             if len(pages) >= 4:
-                pages.pop(next(iter(pages)))
-            pages[cursor] = text[6000:]
+                oldest = next(iter(pages))
+                pages.pop(oldest)
+                if cursors is not None:
+                    cursors.pop(oldest, None)
+            # 记录发放轮次代数：begin 后旧 cursor 不得把上轮文本带进新轮。
+            pages[cursor] = (text[6000:], epoch)
+            if ref_id and cursors is not None:
+                cursors[cursor] = ref_id
+        elif ref_id and creds is not None and epoch == getattr(bridge.scope, 'ref_epoch', 0):
+            # 最后一页读完且仍在发放轮次内，参考凭证生效。
+            cred = creds.get(ref_id)
+            if isinstance(cred, dict):
+                cred['valid'] = True
         return _to_content("motion_page", {"jsonPart": text[:6000], "cursor": cursor})
 
     async def describe_sheet(tool, data):
@@ -1399,6 +1542,14 @@ def make_forward(bridge: ToolBridge):
     async def forward(tool: str, args: dict[str, Any]) -> dict[str, Any]:
         if tool not in _ENABLED:
             return _err('仅支持 VMD 专用工具')
+        if mcp:
+            # MCP 面不暴露视频兜底：按参数类型拒绝，不靠序列化文本匹配。
+            if tool == 'generate_action_from_text':
+                return _err('generate_action_from_text 未开放给 MCP；新建身体动作用 get_motion_reference + generate_motion，带表情用 generate_vmd')
+            if tool == 'generate_vmd' and 'video' in args:
+                return _err('generate_vmd 不接受 video 参数；新建带表情的动作直接传 text 与 expression')
+        # 凭证轮次代数：await 期间 begin() 开新轮后，迟到的回执/分页据此作废。
+        ref_epoch = getattr(bridge.scope, 'ref_epoch', 0)
         if tool == 'update_video_context':
             try:
                 return _to_content(tool, bridge.scope.update_video_context(args))
@@ -1487,11 +1638,102 @@ def make_forward(bridge: ToolBridge):
         if tool in _IMAGE_TOOLS and not vision.status()['sheet']:
             return _err("本会话未通过图集盲测，请使用 inspect_motion 或 motion_report，不能声称已看图")
         if tool == "motion_page":
-            text = pages.pop(str(args.get("cursor")), None)
-            return page(text) if text else _err("分页已失效，请重新查询")
+            cursor = str(args.get("cursor"))
+            item = pages.pop(cursor, None)
+            cursors = _ref_store(bridge.scope, '_ref_cursor')
+            ref_id = cursors.pop(cursor, None) if cursors is not None else None
+            if item is None:
+                return _err("分页已失效，请重新查询")
+            text, epoch = item
+            if epoch != ref_epoch:
+                # 上轮分页的 cursor 不得把旧文本/旧凭证带进新轮。
+                return _err('分页已失效（轮次已切换），请重新查询')
+            return page(text, ref_id, ref_epoch)
+        if tool == 'get_motion_reference':
+            # 只取字节做参考：local 用动作小模型，expression 用表情小模型，
+            # video 仅在用户明确授权付费后选用。都不走 _finish_local，也不透传模型给的 RPC 参数。
+            source = str(args.get('source') or 'local').strip().lower()
+            allowed = ('local', 'expression') if mcp else ('local', 'expression', 'video')
+            if source not in allowed:
+                return _err('source 仅支持 local / expression' if mcp
+                            else 'source 仅支持 local / expression / video')
+            if source == 'expression':
+                from . import expression_model
+
+                duration = args.get('duration')
+                duration_f = float(duration) if duration not in (None, '', 0) else None
+
+                def _work():
+                    return expression_model.generate(args.get('text'), duration=duration_f)
+
+                try:
+                    example = await asyncio.to_thread(_work)
+                except Exception as exc:  # noqa: BLE001
+                    log.exception('[tool.get_motion_reference] 表情参考异常')
+                    return _err(f'表情参考获取失败：{exc}')
+                if not example.get('ok'):
+                    return _to_content(tool, {'kind': 'unavailable', 'reason': _human_reason(example)})
+                # 参考不入库：字节原样转发，前端只读解析表情轨（referenceKind='expression'）。
+                args = {
+                    'data_base64': base64.b64encode(example['vmd_bytes']).decode('ascii'),
+                    'referenceKind': 'expression',
+                }
+            elif source == 'video':
+                from ...media import MediaError
+
+                try:
+                    example = await _video_action_bytes(
+                        {'text': args.get('text'), 'duration': args.get('duration'), 'name': args.get('name')},
+                        bridge,
+                    )
+                except (MediaError, RuntimeError, ValueError) as exc:
+                    return _err(f'无法生成：{exc}')
+                # 视频管线按当前模型产出：target 适配；参考不入库。
+                args = {
+                    'data_base64': base64.b64encode(example['vmd_bytes']).decode('ascii'),
+                    **_adaptation_extra(bridge, 'target', args.get('text')),
+                }
+            else:
+                example = await _gen_local({'text': args.get('text'), 'duration': args.get('duration')})
+                if not example.get('ok'):
+                    return _to_content(tool, {'kind': 'unavailable', 'reason': _human_reason(example)})
+                args = {
+                    'data_base64': base64.b64encode(example['vmd_bytes']).decode('ascii'),
+                    **_adaptation_extra(bridge, 'youla', example.get('text') or args.get('text')),
+                }
+        if tool == 'generate_motion':
+            has_motion = 'motion' in args
+            has_keyposes = 'keyposes' in args
+            has_expression = args.get('morphTracks') is not None or args.get('lastFrame') is not None
+            if has_keyposes and (has_motion or has_expression):
+                return _err('generate_motion 的 keyposes 与 motion/morphTracks/lastFrame 只能选择一种')
+            if not (has_motion or has_keyposes or has_expression):
+                return _err('generate_motion 需要 motion、keyposes，或 morphTracks 纯表情')
+            if has_expression and args.get('morphTracks') is None:
+                return _err('generate_motion 表情需要 morphTracks 轨道')
+            body = has_motion or has_keyposes
+            segments = args.get('referenceSegments')
+            if segments is not None:
+                if not isinstance(segments, list):
+                    return _err('referenceSegments 必须是列表')
+                if not body:
+                    return _err('纯表情提交不需要 referenceSegments，请去掉')
+                end, foot_frames = _finished_timeline(args)
+                if mcp and end is None:
+                    return _err('身体创作需要有效时间线，motion.lastFrame 为 0–600 的整数，keyposes 须包含有效帧')
+                if mcp and has_motion and args['motion'].get('space') != 'heading_leg':
+                    return _err('新建动作必须使用 motion.space=heading_leg，按模型当前朝向写行程；不可照搬参考的 start_leg')
+                problem = _validate_reference_segments(
+                    segments, _ref_store(bridge.scope, 'motion_refs') or {}, end, foot_frames)
+                if problem:
+                    return _err(problem)
+                # referenceSegments 仅后端校验，不转发前端。
+                args = {k: v for k, v in args.items() if k != 'referenceSegments'}
+            elif body:
+                return _err('身体创作必须声明 referenceSegments：先 get_motion_reference(source=local) 取本轮参考')
         # ★ 后端本地工具：进程内执行，不转发浏览器
         if tool in _BACKEND_TOOLS:
-            return await _run_backend_tool(tool, args, bridge)
+            return await _run_backend_tool(tool, args, bridge, mcp)
 
         if tool == 'preview_motion' and isinstance(args.get('operations'), list):
             operations = []
@@ -1514,11 +1756,47 @@ def make_forward(bridge: ToolBridge):
             if tool not in _IMAGE_TOOLS:
                 return _err('非预览工具不得返回图片')
             return await describe_sheet(tool, data)
-        text = json.dumps(data, ensure_ascii=False, indent=2, default=str)
+        ref_id = None
+        if tool == 'get_motion_reference':
+            kind = data.get('kind') if isinstance(data, dict) else None
+            if kind == 'expression':
+                if not isinstance(data.get('morphTracks'), dict) or not isinstance(data.get('lastFrame'), int):
+                    return _err('编辑器未返回可读表情参考')
+                reference = {k: data[k] for k in ('kind', 'lastFrame', 'morphTracks', 'warnings') if k in data}
+            elif kind in ('reference', 'rotation_only') and isinstance(data.get('motion'), dict):
+                reference = {k: data[k] for k in ('kind', 'warnings', 'landings', 'motion') if k in data}
+                last_frame = data['motion'].get('lastFrame')
+                if isinstance(last_frame, bool) or not isinstance(last_frame, int) or last_frame < 0:
+                    return _err('参考缺少有效末帧，不能作为身体创作凭证')
+                # 身体参考凭证：仅 source=local、motion 实际含权重/空间键且回执仍在发放轮次内才发放；
+                # expression/video/失败/空键/跨轮迟到回执不发放，不能用于身体生成门槛。
+                if source == 'local':
+                    usable, foot = _reference_motion_facts(data['motion'])
+                    if not usable:
+                        return _err('参考缺少可用动作键（weights 或空间键），不能作为身体创作凭证')
+                    if getattr(bridge.scope, 'ref_epoch', 0) != ref_epoch:
+                        return _err('参考回执跨轮过期：轮次已切换，请在当前轮重新调用 get_motion_reference')
+                    ref_id = uuid4().hex
+                    creds = _ref_store(bridge.scope, 'motion_refs')
+                    if creds is not None:
+                        creds[ref_id] = {'valid': False, 'kind': kind, 'lastFrame': last_frame, 'foot': foot}
+                    reference = {'referenceId': ref_id, **reference}
+            else:
+                return _err('编辑器未返回可读动作参考')
+            text = json.dumps(reference, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+        else:
+            text = json.dumps(data, ensure_ascii=False, indent=2, default=str)
         if len(text) > 1_000_000:
             return _err("结果超过分页上限，请缩小查询范围")
         if len(text) > 20000:
-            return page(text)
+            return page(text, ref_id, ref_epoch)
+        if tool == 'get_motion_reference':
+            if ref_id:
+                creds = _ref_store(bridge.scope, 'motion_refs')
+                cred = creds.get(ref_id) if creds is not None else None
+                if isinstance(cred, dict):
+                    cred['valid'] = True
+            return _ok([{'type': 'text', 'text': text}])
         return _to_content(tool, data)
 
     return forward
@@ -1527,7 +1805,7 @@ def make_forward(bridge: ToolBridge):
 # SDK 的简写 schema 会把每个字段都设为必填，包括互斥的时长参数。
 _REQUIRED = {
     'generate_emotion': ['text'], 'generate_vmd': ['text'],
-    'generate_action': ['text'], 'generate_motion_model': ['text'],
+    'get_motion_reference': ['text'], 'generate_action': ['text'], 'generate_motion_model': ['text'],
     'generate_action_from_text': ['text'], 'generate_action_from_video': ['text', 'reference'],
     'analyze_video_for_capture': ['reference'], 'capture_video_segments': ['segment_set_id'],
     'update_video_context': [],  # 仅回填已确认的字段，未知不等于 false。
@@ -1537,7 +1815,7 @@ _REQUIRED = {
     'suggest_capture_segments': ['reference'], 'list_video_assets': [],
     'inspect_capture_quality': ['job_id'],
     'make_contact_sheet': ['reference'], 'extract_video_frames': ['reference'], 'view_image': ['reference', 'path'],
-    'generate_motion': ['keyposes'], 'generate_walk_cycle': [], 'generate_idle_breath': [],
+    'generate_motion': [], 'generate_walk_cycle': [], 'generate_idle_breath': [],
     'inspect_motion': ['target'], 'refine_hands': ['target', 'operations'], 'preview_motion': ['target', 'operations'],
     'export_vmd': ['target'], 'save_vmd_to_storage': ['target', 'name'],
     'capture_pose_image': ['target', 'frame'], 'capture_motion_sheet': ['target', 'from', 'to'],
@@ -1573,6 +1851,41 @@ _REQUIRED = {
 def _tool_schema(name: str, fields: dict[str, type]) -> dict[str, Any]:
     types = {str: 'string', int: 'integer', float: 'number', bool: 'boolean', dict: 'object', list: 'array'}
     properties = {key: {'type': types[t]} for key, t in fields.items()}
+    if name == 'get_motion_reference':
+        properties['source'].update(enum=['local', 'expression'], default='local')
+    if name == 'generate_motion':
+        properties['motion'].update(
+            required=['version', 'fps', 'base', 'space', 'interpolation', 'lastFrame', 'keys', 'support'],
+            additionalProperties=False, properties={
+                'version': {'const': 1}, 'fps': {'const': 30}, 'base': {'const': 'neutral'},
+                'space': {'const': 'heading_leg',
+                          'description': '新建动作统一 heading_leg：pelvis.yaw 写中心朝向，双足基础朝向自动跟转；旧值 start_leg 仅前端兼容'},
+                'interpolation': {'enum': ['linear', 'smooth', 'hold']},
+                'lastFrame': {'type': 'integer', 'minimum': 0, 'maximum': 600},
+                'keys': {'type': 'array', 'items': {'type': 'object', 'required': ['frame']},
+                         'description': '递增帧号；旋转在 weights（pelvis.yaw_left/right 为中心朝向，'
+                                        'leftFootIk/rightFootIk.yaw_left/right 为相对跟转的额外脚尖偏转，各 0–180 度、同轴互斥），'
+                                        'center/leftFootIk/rightFootIk 为自当前朝向的累计有符号位移，与 weights 同级'},
+                'support': {'type': 'array', 'items': {
+                    'type': 'object', 'required': ['from', 'to', 'state'], 'additionalProperties': False,
+                    'properties': {
+                        'from': {'type': 'integer', 'minimum': 0}, 'to': {'type': 'integer', 'minimum': 1},
+                        'state': {'enum': ['left', 'right', 'both', 'none', 'unknown']},
+                        'pivot': {'enum': ['left', 'right', 'both'], 'description': '指定支撑脚固定落点但随身体转向'},
+                    }}, 'description': '不重叠的 [from,to) 区间，普通支撑不填 pivot'},
+            })
+        properties['referenceSegments'].update(minItems=1, items={
+            'type': 'object', 'required': ['action', 'referenceId', 'from', 'to'], 'additionalProperties': False,
+            'properties': {
+                'action': {'type': 'string', 'minLength': 1},
+                'referenceId': {'type': 'string', 'description': '本轮 get_motion_reference(source=local) 回执的 referenceId'},
+                'from': {'type': 'integer', 'minimum': 0},
+                'to': {'type': 'integer', 'minimum': 1},
+                'requiresFootwork': {'type': 'boolean'},
+            },
+            'description': '成品时间线半开区间 [from,to)：须无缝覆盖 0..lastFrame（to 最大 lastFrame+1），同一参考可复用、允许重叠；'
+                           '依赖落脚标 requiresFootwork=true（rotation_only 参考不可用）；足 IK 位移键至少有一份同期脚部参考覆盖',
+        })
     if name == 'update_video_context':
         # 评估字段：score 限幅，verdict/stage 用枚举固定，reasons 限量；required 仍为空。
         properties['score'].update(minimum=0, maximum=100)
@@ -1685,7 +1998,7 @@ def build_server(bridge: ToolBridge):
     """
     from claude_agent_sdk import create_sdk_mcp_server, tool
 
-    forward = make_forward(bridge)
+    forward = make_forward(bridge, mcp=True)
 
     tools = []
     for name, description, schema in TOOL_SPECS:

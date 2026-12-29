@@ -89,7 +89,7 @@ export function poseEdit(tool:string,args:Record<string,unknown>,model:PoseRig,c
     if(conflict) throw Error('与候选中已有脚尖调整重叠，请撤掉原步骤或调整区间');
     const {toeKeys}=args;
     checkToeKeys(toeKeys,start,end);
-    return {...range,op:tool,side,toeKeys};
+    return {...range,op:tool,side,toeKeys,...(args.toeRange===undefined?{}:{toeRange:'full' as const})};
   }
   if(side!=='左'&&side!=='右'&&side!=='双') throw Error('请选择左、右或双手');
   const selected=model.arms.filter(arm=>side==='双'||arm.side===side);

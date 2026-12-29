@@ -8,6 +8,8 @@ import type { Clip, Quat4 } from './types.ts';
 
 // 足ＩＫ 相对中立姿态的局部角度限制（度），不是脚趾骨的屈伸角。
 const limits = {up:20, down:35, left:15, right:15};
+// full 模式：左右满量程 180°，偏转不设转身锁定，叠加可越过 ±180（不钳制、不反向）。
+const FULL_YAW = 180;
 type ToeWeights = Record<keyof typeof limits,number>;
 export type ToeWeightKey = {frame:number; weights:ToeWeights};
 
@@ -29,21 +31,22 @@ export function checkToeKeys(value:unknown,start:number,end:number):asserts valu
 }
 
 // 先插值有符号权重，再按方向换算角度。上抬和下压的满量程不同，换向中点仍应回到原姿势。
-function sample(keys:ToeWeightKey[],frame:number) {
+// full 只放大左右偏转到 180°，俯仰仍按上 20 / 下 35。
+function sample(keys:ToeWeightKey[],frame:number,full=false) {
   const right=keys.findIndex(k=>k.frame>=frame);
   const b=right<0?keys[keys.length-1]:keys[right];
   const a=right>0?keys[right-1]:b;
   const t=a===b?0:(frame-a.frame)/(b.frame-a.frame);
-  const axis=(positive:keyof ToeWeights,negative:keyof ToeWeights)=>{
+  const axis=(positive:keyof ToeWeights,negative:keyof ToeWeights,spread=false)=>{
     const signed=(w:ToeWeights)=>w[positive]-w[negative];
     const v=(1-t)*signed(a.weights)+t*signed(b.weights);
-    return v*limits[v>=0?positive:negative];
+    return v*(spread?FULL_YAW:limits[v>=0?positive:negative]);
   };
   // MMD 正前方为 -Z，角色自身左侧为 +X，故 X 正转上抬，Y 负转向左。
-  return {pitch:axis('up','down'),yaw:axis('right','left')};
+  return {pitch:axis('up','down'),yaw:axis('right','left',full)};
 }
 
-function adjust(q:Quat4,pitch:number,yaw:number,fade:number) {
+function adjust(q:Quat4,pitch:number,yaw:number,fade:number,full=false) {
   if(!fade||(!pitch&&!yaw)) return q;
   const n=Math.hypot(q.x,q.y,q.z,q.w);
   if(!Number.isFinite(n)||n<1e-7) throw Error('足 IK 旋转无效');
@@ -55,12 +58,14 @@ function adjust(q:Quat4,pitch:number,yaw:number,fade:number) {
     return current+(target-current)*fade;
   };
   const nextX=limit(x,pitch,-limits.down,limits.up);
-  const nextY=limit(y,yaw,-limits.left,limits.right);
+  // full：俯仰仍按上下限修正；偏转直接叠加，越界不钳制也不反向。
+  const nextY=full?y+yaw*fade:limit(y,yaw,-limits.left,limits.right);
   return nextX===x&&nextY===y?q:eulerDegToQuat(nextX,nextY,z);
 }
 
 export function refineToe(clip:Clip,edit:Edit,start:number,end:number,rig:RigBone[]) {
-  const {side,toeKeys,fade}=edit,span=end-start;
+  const {side,toeKeys,fade,toeRange}=edit,span=end-start;
+  const full=toeRange==='full';
   if(side!=='左'&&side!=='右'&&side!=='双') throw Error('请选择左、右或双脚');
   if(typeof fade!=='number'||!Number.isSafeInteger(fade)||fade<1||fade*2>span||span>600) throw Error('脚尖区间需 3–601 帧且容纳过渡');
   checkToeKeys(toeKeys,start,end);
@@ -71,8 +76,8 @@ export function refineToe(clip:Clip,edit:Edit,start:number,end:number,rig:RigBon
     rotations[name]=Array.from({length:span+1},(_,i)=>{
       const frame=start+i;
       if(stateAt(clip.ikTracks[name],frame)?.enabled===false) throw Error(`${s}足 IK 已关闭`);
-      const {pitch,yaw}=sample(toeKeys,frame);
-      return adjust(sampleBoneTrack(track,frame)!.rotation,pitch,yaw,envelope(i,span,fade));
+      const {pitch,yaw}=sample(toeKeys,frame,full);
+      return adjust(sampleBoneTrack(track,frame)!.rotation,pitch,yaw,envelope(i,span,fade),full);
     });
   }
   return applyPatch(clip,start,end,{rotations});

@@ -8,7 +8,7 @@ import type { Clip, Quat4 as Q, Vec3Like as V } from './types.ts';
 
 export type BodyKey={frame:number;weights:Record<string,Record<string,number>>};
 type Axis=keyof V;
-type Channel={group:string;part:string;axis:Axis;positive:string;negative:string;max:number;min:number;sign:number};
+type Channel={group:string;part:string;axis:Axis;positive:string;negative:string;max:number;min:number;sign:number;limit?:boolean};
 const channels:Channel[]=[];
 function channel(group:string,part:string,axis:Axis,positive:string,negative:string,max:number,min:number,sign=1) {
   channels.push({group,part,axis,positive,negative,max,min,sign});
@@ -33,6 +33,28 @@ for(const group of ['left','right']) {
   channel(group,'ひじ','z','pronation','supination',80,80,-s);
   channel(group,'手首','x','wrist_extend','wrist_flex',60,65,-s);
   channel(group,'手首','y','radial','ulnar',20,30);
+}
+// V2 补充轴：只进入动作编解码表，不进入编辑器通道表。全部按 ±180° 归一化，
+// limit=false 表示不参与 limitSwing 的椭圆摆动限幅（ひじ 的 flex 下限为 0，混入会除零）。
+const codecChannels:Channel[]=[];
+function codecChannel(group:string,part:string,axis:Axis,positive:string,negative:string,sign=1) {
+  codecChannels.push({group,part,axis,positive,negative,max:180,min:180,sign,limit:false});
+}
+for(const group of ['left','right']) {
+  const s=group==='left'?1:-1;
+  codecChannel(group,'ひじ','x','elbow_swing_up','elbow_swing_down',-s);
+  codecChannel(group,'肩','z','shoulder_twist_in','shoulder_twist_out',-s);
+  codecChannel(group,'手首','z','wrist_twist_in','wrist_twist_out',-s);
+}
+
+for(const [axis,pos,neg] of [['x','pitch_backward','pitch_forward'],['y','yaw_right','yaw_left'],['z','roll_right','roll_left']] as const)
+  codecChannel('waist','腰',axis,pos,neg);
+
+// V2 素材的摆动量程；V1 和精修始终使用原始通道表。
+export function captureChannel(c:Channel):Channel {
+  if(c.part==='肩'&&c.axis!=='z') return {...c,min:45,max:45,limit:false};
+  if(c.part==='手首'&&c.axis==='y') return {...c,min:60,max:60,limit:false};
+  return c;
 }
 
 type Curve={c:Channel;keys:{frame:number;value:number}[]};
@@ -69,10 +91,20 @@ function curves(keys:unknown,start:number,end:number,mode:unknown) {
   }
   return [...result.values()];
 }
+export const rotationChannels:readonly Readonly<Channel>[]=channels.filter(c=>!isDisplacement(c));
+/** 动作编解码专用通道表：V1 编辑器表加上补充轴，V1 自身limits不变。 */
+export const motionRotationChannels:readonly Readonly<Channel>[]=
+  [...channels,...codecChannels].filter(c=>!isDisplacement(c));
+export type MotionChannel=typeof motionRotationChannels[number];
+/** 逐节修正权重的归一化上界（度）。 */
+export const correctionBound=180;
+function degrees(c:Channel,v:number) {
+  return c.sign*v*(v<0?c.min:c.max);
+}
 function sample({keys,c}:Curve,frame:number) {
   const i=keys.findIndex(k=>k.frame>=frame),b=i<0?keys[keys.length-1]:keys[i],a=i>0?keys[i-1]:b;
   const v=a===b?a.value:a.value+(b.value-a.value)*(frame-a.frame)/(b.frame-a.frame);
-  return c.sign*v*(v<0?c.min:c.max);
+  return degrees(c,v);
 }
 
 type Basis={x:V;y:V;z:V};
@@ -118,6 +150,7 @@ function controller(c:Channel,rig:RigBone[],warnings?:Set<string>,plan?:TorsoPla
   const has=(name:string)=>rig.some(b=>b.name===name);
   const link=(name:string,x=1,y=x,z=x)=>{rest(name);links.push({name,share:{x,y,z}});};
   if(c.group==='pelvis') link('センター');
+  else if(c.group==='waist') link('腰');
   else if(c.group==='leftFootIk'||c.group==='rightFootIk') link(c.group==='leftFootIk'?'左足ＩＫ':'右足ＩＫ');
   else if(c.part==='head') {
     if(has('首')) link('首',.4);
@@ -151,6 +184,100 @@ function controller(c:Channel,rig:RigBone[],warnings?:Set<string>,plan?:TorsoPla
     if(rig[rest(links[i].name).bone.parentIndex]?.name!==links[i-1].name) throw Error('非标准躯干父链，无法可靠分离上身旋转');
   }
   return {links,basis};
+}
+
+/** 逆向读取每条链的净旋转。各节分摊不唯一，逐骨误差由重建实验单独测量。 */
+export function neutralRotationReader(rig:RigBone[],clip:Clip,neutral:Record<string,Q>,warnings:Set<string>) {
+  const plans:{links:Link[];basis:Basis;axes:MotionChannel[];split:(q:Q)=>V}[]=[];
+  const names=new Set<string>();
+  const overflow:{group:string;part:string;axis:string;bound:number;value:number}[]=[];
+  for(const c of motionRotationChannels) {
+    const axes=motionRotationChannels.filter(a=>a.group===c.group&&a.part===c.part);
+    if(c!==axes[0]||(c.group==='waist'&&!clip.boneTracks['腰']?.length)) continue;
+    try {
+      const {links,basis}=controller(c,rig,warnings);
+      if(!links.some(l=>clip.boneTracks[l.name]?.length)) continue;
+      for(const l of links) names.add(l.name);
+      const split=c.group==='left'||c.group==='right'?splitSwingTwist:quatToEulerDeg;
+      plans.push({links,basis,axes,split});
+    } catch(e) {
+      warnings.add(`${c.group}.${c.part} 未覆盖：${String(e)}`);
+    }
+  }
+  function read(frame:number) {
+    const weights:BodyKey['weights']={};
+    for(const {links,basis,axes,split} of plans) {
+      let net=identity;
+      for(const {name} of links) {
+        const q=sampleBoneTrack(clip.boneTracks[name]??[],frame)?.rotation??identity;
+        net=mul(net,mul(inv(neutral[name]??identity),q));
+      }
+      const angles=split(project(net,basis));
+      for(const a of axes) {
+        const value=angles[a.axis]*a.sign;
+        const negative=value<0&&!!a.negative;
+        const range=captureChannel(a);
+        const limit=value<0?range.min:range.max;
+        if(Math.abs(value)>limit+1e-4) warnings.add(`${a.group}.${negative?a.negative:a.positive} 超出权重范围`);
+        // 同一轴正反向上限可能不同，分开统计，避免用首帧的上限判断全片。
+        const hit=overflow.find(o=>o.group===a.group&&o.part===a.part&&o.axis===a.axis&&o.bound===limit);
+        if(hit) hit.value=Math.max(hit.value,Math.abs(value));
+        else overflow.push({group:a.group,part:a.part,axis:a.axis,bound:limit,value:Math.abs(value)});
+        const group=weights[a.group]??={};
+        group[negative?a.negative:a.positive]=limit?Math.min(1,Math.abs(value)/limit):0;
+      }
+    }
+    return weights;
+  }
+  return {names,read,overflow};
+}
+
+/** 新建姿势：零权重相对 neutral，绝不套用精修的边界淡入淡出或读取用户轨道。 */
+export function neutralRotationSolver(rig:RigBone[],neutral:Record<string,Q>,active:MotionChannel[],warnings:Set<string>,capture=false) {
+  const groups=new Map<string,MotionChannel[]>();
+  for(const c of active) {
+    const id=c.group+c.part;
+    groups.set(id,[...groups.get(id)??[],c]);
+  }
+  const plans=[...groups.values()].map(axes=>{
+    const c=axes[0],arm=c.group==='left'||c.group==='right';
+    const {links,basis}=controller(c,rig,warnings);
+    // limit=false 的补充轴（如ひじ X）不参与椭圆摆动限幅。
+    return {axes,links,basis,compose:arm?swingTwist:rotation,swing:axes.filter(a=>(!capture||captureChannel(a).limit!==false)&&a.limit!==false&&(!arm||a.axis!=='z'))};
+  });
+  return (value:(c:MotionChannel)=>number)=>{
+    const joints={...neutral};
+    for(const {axes,links,basis,compose,swing} of plans) {
+      const angles={...zero};
+      for(const c of axes) angles[c.axis]=degrees(capture?captureChannel(c):c,value(c));
+      // 零权重严格恢复原始站姿；不再乘单位四元数并重复归一化。
+      if(angles.x===0&&angles.y===0&&angles.z===0) {
+        for(const link of links) joints[link.name]??=identity;
+        continue;
+      }
+      limitSwing(angles,swing,warnings);
+      let share=zero,previous=identity;
+      for(const [j,link] of links.entries()) {
+        share=j===links.length-1?full:add(share,link.share);
+        const next=restore(compose({x:angles.x*share.x,y:angles.y*share.y,z:angles.z*share.z}),basis);
+        joints[link.name]=mul(neutral[link.name]??identity,mul(inv(previous),next));
+        previous=next;
+      }
+    }
+    return joints;
+  };
+}
+
+/** 允许承载逐节修正的躯干／头部骨名。仅 torso 与 head 组，臂部不参与。 */
+export function correctionBones(rig:RigBone[]) {
+  const names=new Set<string>();
+  for(const c of motionRotationChannels) {
+    if(c.part!=='torso'&&c.part!=='head') continue;
+    try {
+      for(const {name} of controller(c,rig).links) names.add(name);
+    } catch { /* 该组不可用时不计入允许列表 */ }
+  }
+  return names;
 }
 
 export function upperBodyEdit(args:Record<string,unknown>,range:{start:number;end:number;fade:number},rig:RigBone[],index:(n:string)=>number,resolveTorso=()=>torsoChain(rig)):Edit {

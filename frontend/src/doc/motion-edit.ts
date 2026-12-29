@@ -19,6 +19,8 @@ export interface Edit {
   patch?:Patch; sourceReceipt?:MotionTarget; sourceEnd?:number; report?:Record<string,unknown>;
   mode?: 'set'|'add'; bodyKeys?: BodyKey[]; torsoPlan?: import('./torso-chain.ts').TorsoPlan;
   preset?: HandPreset; initialPreset?: InitialPreset; handKeys?: HandWeightKey[]; toeKeys?: ToeWeightKey[];
+  // full：左右满量程 180°、不锁转身；仅由 tools.ts 分发器标记，未标记的内部操作保持旧 ±15°。
+  toeRange?:'full';
   side?: '左'|'右'|'双'; height?: number; joints?:Record<string,Quat4>;
   rotationDeg?: number; positionError?: number;
   start?: number; end?: number; bones?: string[]; morphs?: string[];

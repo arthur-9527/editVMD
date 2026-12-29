@@ -18,7 +18,7 @@ export const capabilities = motionCapabilities(import.meta.env?.VITE_MOTION_DISA
 
 export function checkMotionTool(tool: string, args: Record<string, unknown>, _writes: boolean, flags = capabilities) {
   const candidate = poseWrites.has(tool) || tool === 'refine_hands';
-  if (!flags.motion_inspect && (poseReads.has(tool) || ['inspect_motion', 'motion_report', 'wrist_events', 'get_pose_at_frame'].includes(tool))) {
+  if (!flags.motion_inspect && (poseReads.has(tool) || ['get_motion_reference', 'inspect_motion', 'motion_report', 'wrist_events', 'get_pose_at_frame'].includes(tool))) {
     throw Error('动作检查已停用');
   }
   if (!flags.motion_edit_preview && (candidate || ['preview_motion', 'transfer_video_face', 'import_capture'].includes(tool) || tool === 'finish_motion' && args.action !== 'discard')) {

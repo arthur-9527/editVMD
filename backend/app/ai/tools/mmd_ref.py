@@ -376,14 +376,15 @@ PMX 每个 morph 有一个 panel 字节：**1=眉 2=目 3=口 4=その他**（MM
 每个选中的 morph 每次默认从 0 升至 1，再回落到 0。微笑的嘴角也要到 1。仅用户要求半睁眼等特殊幅度时对相应部位降低峰值。
 眨眼(瞬时4帧)：n=0, n+1=1, n+3=1, n+4=0（约 1.8 秒一次）。
 ★ 权重 0..1；无插值曲线；没有的表情不能凭空造。
-★ 纯表情需求用 `generate_emotion`（后端表情小模型）；带表情的完整 VMD 用 `generate_vmd`。
+★ 旧路径：纯表情用 `generate_emotion`（后端表情小模型），带表情的完整 VMD 用 `generate_vmd`；新路径直接用 `generate_motion` 的 morphTracks/lastFrame 创作。
 """
 
 _EXPRESSION_TEXT = """\
 # 表情生成规范（★ 表情原理参考 · 人工整理语义表）
 #
 # ★ 生成表情不需要你自己算：后端已内嵌 text2motion 表情小模型。
-#   AI 工具 generate_emotion 负责「只动脸」；generate_vmd 负责「动作 + 表情合并」。
+#   旧路径：AI 工具 generate_emotion 负责「只动脸」；generate_vmd 负责「动作 + 表情合并」。
+#   新路径：直接用 generate_motion 的 morphTracks/lastFrame 写表情，不经过这两个工具。
 #   输入自然口语即可（开心 / 生气 / 翻白眼 / 苦笑 / 缓缓闭上眼…）。
 #   下面的槽位 / 候选 / 配方是原理与排查参考（手工微调、看某个表情为何没出来时用）。
 
@@ -512,10 +513,10 @@ _EXPRESSION_TEXT = """\
 - 自主眨眼独立叠加：`まばたき`，`n=0, n+1=1, n+3=1, n+4=0`（闭 2 + 持 1 + 睁 5），间隔 55±18 帧；
   `笑い` 等闭眼类表情提前归零后，眨眼会自动恢复
 
-## 7. 用法
+## 7. 用法（旧路径；新路径直接用 generate_motion 的 morphTracks/lastFrame）
 - AI 工具：`generate_emotion(text, frames?, duration?, blink?, seed?, name?)`
   → 仅 morph 的表情片段（进动作片段库，可在编排里与骨骼动作**叠加合并**）
-- AI 工具：`generate_vmd(text, expression?, video?, name?, duration?, frames?, blink?, seed?)`
+- AI 工具：`generate_vmd(text, expression?, name?, duration?, frames?, blink?, seed?)`
   → 动作 VMD + 情绪 VMD **合并**后的最终 VMD（骨骼 + 表情同文件）
 - 单帧手写：`set_morph_weight(morph, frame, weight)`（0..1）
 - 分组用 PMX `panel`（1眉/2目/3口/4その他），**不要按名字猜**（实测偏差 45%~60%）
@@ -546,7 +547,7 @@ AI 编辑腿部只用 IK。踝目标转到 足ＩＫ 父坐标系后减静止局
 掌面 roll：腕-中指根-小指根叉乘定标。
 scale auto = 0.98×MMD腿长/源髋踝距离；ref_frame=0 保持首帧自然站姿。
 脚打滑/脚位偏 = 视频动捕固有误差。
-视频动捕使用固定首帧 pose.png，适用于真实位移、高精度或动捕需求、动作库无法覆盖或返回 needs_video 的情况。
+视频动捕使用固定首帧 pose.png，适用于真实位移、高精度或动捕需求。
 """
 
 _APP_TEXT = """\
@@ -562,12 +563,12 @@ _APP_TEXT = """\
 
 _TOOLS_TEXT = """\
 # 本机工具（完整见 docs/mmd/11-local-tools.md）
-- 生成身体动作优先 generate_action，给 text2motion 一句简短中文动作口令，原地踏步、转圈也适用。
-- 走动等真实位移、明确高精度或动捕、明显超出动作库能力，或收到 needs_video 时，按原需求写连续动作描述给 generate_action_from_text。
-- 新建带表情的动作统一用 generate_vmd，text 只写身体，expression 写表情。需要视频时设 video=true，只交付一份合并的 VMD。
-- 纯表情用 generate_emotion，只生成 morph 轨道。
-- 参数化生成：generate_motion / generate_walk_cycle / generate_idle_breath。
-生成成功即入动作库，不再检查或精修。失败时如实告知。
+- 新建身体动作：get_motion_reference 用简短中文口令取临时参考（source=local 默认），回执带本轮 referenceId，分页须用 motion_page 读完最后一页凭证才生效；source=expression 取表情参考 morphTracks/lastFrame。逐段对照参考的关节主次、支撑、节奏与次数设计关键姿势、重心与落脚，段内保持等值首尾键，用 generate_motion(motion=..., referenceSegments=[{action,referenceId,from,to}]) 保存成品；走路等依赖落脚的段标 requiresFootwork=true，不能用 rotation_only 参考。参考不足换口令重试一次，仍不足则停止并说明。
+- 新建带表情的动作：generate_motion 同传 motion 与 morphTracks/lastFrame（表情名用 list_morphs 查模型实有名）；纯表情只传 morphTracks+lastFrame。
+- 用户明确要小模型原始成品用 generate_action。
+- 旧路径：合成身体和表情用 generate_vmd（text 只写身体，expression 写表情）；纯表情用 generate_emotion，只生成 morph 轨道。
+- 参数化补间或循环：generate_motion(keyposes=..., referenceSegments=...) / generate_walk_cycle / generate_idle_breath。
+以实际保存回执确认入库，不重复提交。失败时如实告知。
 仅用户要求改动已有动作时，用 inspect_motion 读取 @ 引用或明确的续改目标，
 角度配方仅供参考。常规上身摆姿先采样，再用 set_upper_body_pose 试改（pelvis 旋转和位移均写センター，不写腰）。命名手型用 set_hand_shape，指节和按模型单位移腕用 refine_hands。试改须用户确认后才入库，不得用 preview_motion 代替。仅非候选类普通编辑合并为一次 preview_motion，直接另存新文件，不替换原件和编排。
 有歧义先提问。辅助图像仅供内部分析。仅明确要求下载时用 export_vmd。

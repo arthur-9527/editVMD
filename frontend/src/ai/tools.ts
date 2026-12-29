@@ -20,6 +20,7 @@
 
 import { createElement, useCallback, useEffect, useRef, useState } from "react";
 import { adaptGenerated, type Adaptation } from '../doc/generated-adaptation.ts';
+import { createExpressionTracks, createGeneratedMotion, describeExpressionReference, describeMotionExample } from './motion-creation.ts';
 import { HandPreview, type PreviewAction } from './HandPreview.tsx';
 import { advancedWrites } from '../doc/pose-tracks.ts';
 import { advancedPose } from './advanced-pose.ts';
@@ -196,6 +197,12 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
       const tool = call.tool;
       const a = call.args ?? {};
       const currentFrame = () => Math.round(frameRef.current);
+      const creationRig = () => {
+        const runtime = engine?.getEngine();
+        if (!runtime || !engine?.getModelName()) throw Error('请先加载角色');
+        return {bones:engine.getSkeleton(), ikEnabled:runtime.getIKEnabled(),
+          mapping:engine.getBoneMap()?.mapping, realNames:engine.getRealBoneNames()};
+      };
 
       const saveEntry = async (entry:LibraryClip, label:string) => {
         await syncLibraryEntries([entry]);
@@ -308,6 +315,8 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
           case 'refine_hands': {
             if(!engine?.getModelName()) throw Error('请先加载角色');
             if(saving.current||capture.current) throw Error('正在保存或采样，请稍后再试');
+            // full 模式由分发器统一标记，不接受模型传入的值。
+            if(tool==='set_toe_pose') a.toeRange='full';
             const result=previewPose(tool,a,st,drafts.current,engine,call.request_id);
             setPending(drafts.current.pending);
             return ok(result);
@@ -797,10 +806,33 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
 
           // ============================================================ 聚合：生成 → 进库
           case "generate_motion": {
-            const keyposes = arr(a.keyposes) as KeyPose[];
-            if (!keyposes.length) return { ok: false, error: "缺少 keyposes" };
             const opts = obj(a.opts) ?? {};
             const name = str(opts.name, "AI 生成动作");
+            const hasMotion = 'motion' in a;
+            const hasExpression = a.morphTracks != null || a.lastFrame != null;
+            if (hasMotion && 'keyposes' in a) throw Error('motion 和 keyposes 只能选择一种');
+            if (hasExpression && 'keyposes' in a) throw Error('keyposes 与 morphTracks/lastFrame 不能合并');
+            if (hasMotion) {
+              const {clip, diagnostics, slimming} = createGeneratedMotion(a.motion, creationRig());
+              let merged = clip;
+              if (hasExpression) {
+                // 混合：共用时间轴，frameCount 覆盖身体与表情两侧
+                const known = engine?.getModelName() ? engine.getMorphNames() : null;
+                const expression = createExpressionTracks(a.morphTracks, known, a.lastFrame);
+                merged = {...clip, morphTracks: expression.morphTracks, frameCount: Math.max(clip.frameCount, expression.frameCount)};
+              }
+              const result = await addGenerated(name, merged);
+              return result.ok ? ok({...result.data as object, diagnostics, slimming}) : result;
+            }
+            if (hasExpression) {
+              // 纯表情：不依赖身体骨架，不走 creationRig
+              const known = engine?.getModelName() ? engine.getMorphNames() : null;
+              const expression = createExpressionTracks(a.morphTracks, known, a.lastFrame);
+              const clip: Clip = {...emptyClip(), morphTracks: expression.morphTracks, frameCount: expression.frameCount};
+              return await addGenerated(name, clip);
+            }
+            const keyposes = arr(a.keyposes) as KeyPose[];
+            if (!keyposes.length) return { ok: false, error: "缺少 motion 或 keyposes" };
             const clip = generateFromKeyposes(keyposes, {
               name,
               dense: bool(opts.dense, true),
@@ -987,6 +1019,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
             });
           }
 
+          case "get_motion_reference":
           case "import_vmd_bytes":
           case "import_emotion_vmd_bytes": {
             const emotionOnly = tool === 'import_emotion_vmd_bytes';
@@ -999,6 +1032,23 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
               bytes.byteOffset + bytes.byteLength,
             ) as ArrayBuffer;
             const parsed = parseVmd(raw);
+            if (tool === 'get_motion_reference') {
+              // 后端内部传入 referenceKind='expression'：只读转换 parseVmd 的表情轨，不入库
+              if (a.referenceKind === 'expression') {
+                return ok(describeExpressionReference(parsed.clip));
+              }
+              if (!engine || capture.current) throw Error('引擎不可用或正在采样');
+              const rig = creationRig();
+              const adapted = adaptGenerated(parsed.clip, a.adaptation as Adaptation, st.model, rig.bones);
+              // 先保守精简适配后的骨轨再描述参考；时间长度与 IK 检查不变，不改原件
+              const slimmed = simplifyClipAdvanced(adapted.clip, {
+                rotationDeg: 0.5, translation: 0.02, maxRotationDeg: 1.5, maxTranslation: 0.05, smoothSigma: 0,
+              });
+              slimmed.clip.frameCount = adapted.clip.frameCount;
+              const reference = describeMotionExample(slimmed.clip, rig, engine.sampleFrame);
+              if (adapted.issue) reference.warnings.push(adapted.issue);
+              return ok(reference);
+            }
             const {clip, kept, dropped, morphCheck} = checkMorphs(parsed.clip,
               engine?.getModelName() ? engine.getMorphNames() : null);
             const morphCount = kept.length;
@@ -1313,7 +1363,7 @@ const EDITOR_TOOLS = new Set([
   ...poseReads, ...poseWrites,
   'refine_hands', 'import_capture', 'transfer_video_face',
   'get_model_info','list_bones','list_morphs','get_pose_at_frame','schedule_motion',
-  'wrist_events','spatial_proposal','motion_report','inspect_motion','preview_motion',
+  'wrist_events','spatial_proposal','motion_report','inspect_motion','preview_motion','get_motion_reference',
   'capture_pose_image','capture_motion_sheet','import_vmd_bytes','import_emotion_vmd_bytes',
   'generate_walk_cycle','generate_idle_breath','generate_motion','export_vmd',
 ]);
