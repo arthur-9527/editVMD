@@ -1,8 +1,11 @@
 """每个聊天会话独立持有动作引用。只接受输入框绑定和成功写入动作库的回执。"""
 from __future__ import annotations
 
+import base64
 import json
 import re
+import secrets
+from pathlib import Path
 from typing import Any
 
 from .video_input import VideoImages
@@ -38,6 +41,12 @@ SAVE_TOOLS = frozenset({
     'import_capture', 'transfer_video_face',
     'generate_motion', 'generate_walk_cycle', 'generate_idle_breath',
 })
+
+# 本轮看图凭证：图片工具落盘后登记 ticket → {path, media_type}，
+# relay 只把最新工具结果里的已授权凭证换成图片块；每轮 begin() 清空，跨会话不共享。
+# 凭证与注入块数量不设上限（latest-only 注入天然限制单轮块数），仅保留单文件大小上限。
+_MAX_IMAGE_BYTES = 8 * 1024 * 1024
+_IMAGE_MEDIA_TYPES = ('image/png', 'image/jpeg')
 
 # 视频→动作适合度评分（AI 视觉启发式，不是客观计算机视觉测量）。
 # 阈值：score≥80 直接动捕；50-79 先征得用户同意再付费重生；<50 建议先修复素材。
@@ -76,6 +85,9 @@ class MotionScope:
         # 新会话会创建新的 MotionScope，因此不会跨会话泄漏。
         self.video_context: dict[str, Any] | None = None
         self.images = VideoImages()
+        # 本轮待看图凭证：ticket → {path, media_type}。relay 在最新工具结果上
+        # 把已授权凭证换成图片块；begin() 每轮清空，旧轮凭证立即失效。
+        self.image_tickets: dict[str, dict] = {}
         # 任务围栏：切换/清空视频或会话中断时递增，与同视频预览图缓存解耦。
         self.turn_epoch: int = 0
         self.saved: dict[tuple[str, str], dict] = {}
@@ -146,6 +158,41 @@ class MotionScope:
     def _reset_images(self) -> None:
         self.images.close()
         self.images = VideoImages()
+
+    def register_image(self, path, media_type: str = 'image/png') -> str | None:
+        """登记已落盘图片的看图凭证：只接受常规文件且非符号链接，返回随机 ticket。"""
+        if media_type not in _IMAGE_MEDIA_TYPES or not isinstance(path, str):
+            return None
+        file = Path(path)
+        if not file.is_file() or file.is_symlink():
+            return None
+        ticket = secrets.token_hex(16)
+        self.image_tickets[ticket] = {'path': str(file), 'media_type': media_type}
+        return ticket
+
+    def image_blocks(self, tickets) -> list[dict]:
+        """凭证换成 Anthropic 图片块；伪造、跨会话或失效凭证一律忽略，数量不设上限。"""
+        blocks: list[dict] = []
+        for ticket in tickets or ():
+            if not isinstance(ticket, str):
+                continue
+            entry = self.image_tickets.get(ticket)
+            if not isinstance(entry, dict):
+                continue
+            media_type = entry.get('media_type')
+            file = Path(entry.get('path') or '')
+            if media_type not in _IMAGE_MEDIA_TYPES or not file.is_file() or file.is_symlink():
+                continue
+            try:
+                data = file.read_bytes()
+            except OSError:
+                continue
+            if not data or len(data) > _MAX_IMAGE_BYTES:
+                continue
+            blocks.append({'type': 'image', 'source': {
+                'type': 'base64', 'media_type': media_type,
+                'data': base64.b64encode(data).decode('ascii')}})
+        return blocks
 
     def bind_video_choices(self, content: str) -> None:
         self._video_choices = {}
@@ -225,6 +272,8 @@ class MotionScope:
         self.checked.clear()
         self.sampled.clear()
         self.without_candidate.clear()
+        # 本轮图片凭证随轮次作废：旧工具结果里的 ticket 不再注入图片。
+        self.image_tickets.clear()
         # 切断上轮回执：本轮之前发放的参考凭证与分页映射全部失效（含跨轮分页/并发）。
         # ref_epoch 递增：begin 清映射后，await 期间迟到的旧轮回执按代数拒发/作废。
         self.motion_refs.clear()

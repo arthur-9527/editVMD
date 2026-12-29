@@ -1,9 +1,11 @@
 import type { EngineHostHandle } from '../engine/EngineHost.ts';
 import { mainSkeleton } from './skeleton-image.ts';
 import { sampleAt, videoTimeline, type FrameSource } from '../doc/motion-checks.ts';
+import { anglePose, focusPose, quadPoses, type CameraPoseLike, type CaptureAngle } from './pose-camera.ts';
 
-export function captureColor(engine:EngineHostHandle,r:FrameSource,frame:number,overlay:string,focus?:string) {
-  const {image,points,positions}=sampleAt(r,frame,(clip,f)=>engine.sampleFrame(clip,f,true));
+/** 单次色彩截取：pose 给了就临时覆盖相机（EngineHost.sampleFrame 保证还原）。 */
+function captureOne(engine:EngineHostHandle,r:FrameSource,frame:number,overlay:string,focus?:string,pose?:CameraPoseLike|null) {
+  const {image,points,positions}=sampleAt(r,frame,(clip,f)=>pose?engine.sampleFrame(clip,f,true,pose):engine.sampleFrame(clip,f,true));
   const ctx=image?.getContext('2d');
   if (!image||!ctx||!points) throw Error('没有可用的彩色画面');
   const pixels=ctx.getImageData(0,0,image.width,image.height).data;
@@ -37,6 +39,62 @@ export function captureColor(engine:EngineHostHandle,r:FrameSource,frame:number,
   const size=Math.min(image.width,image.height)/2;
   crop.getContext('2d')!.drawImage(image,Math.max(0,Math.min(image.width-size,center.x-size/2)),Math.max(0,Math.min(image.height-size,center.y-size/2)),size,size,0,0,512,512);
   return crop;
+}
+
+/** quad 拼图：2×2 等格、保持宽高比居中，左上角标相对当前视角的转角。 */
+function composeQuad(cells:{label:string;image:HTMLCanvasElement}[]):HTMLCanvasElement {
+  const CELL=512;
+  const canvas=document.createElement('canvas');
+  canvas.width=CELL*2; canvas.height=CELL*2;
+  const ctx=canvas.getContext('2d');
+  if (!ctx) throw Error('无法拼图四视图');
+  ctx.fillStyle='#000'; ctx.fillRect(0,0,canvas.width,canvas.height);
+  cells.forEach(({label,image},i)=>{
+    const x=(i%2)*CELL, y=Math.floor(i/2)*CELL;
+    const s=Math.min(CELL/image.width,CELL/image.height);
+    const w=image.width*s, h=image.height*s;
+    ctx.drawImage(image,x+(CELL-w)/2,y+(CELL-h)/2,w,h);
+    ctx.font='24px sans-serif';
+    const tw=ctx.measureText(label).width;
+    ctx.fillStyle='rgba(0,0,0,0.6)'; ctx.fillRect(x+8,y+8,tw+16,32);
+    ctx.fillStyle='#fff'; ctx.fillText(label,x+16,y+31);
+  });
+  return canvas;
+}
+
+/** 骨架尺度：全部骨点世界坐标的包围盒对角线（focus 特写距离用）。 */
+function skeletonScale(positions: Float32Array) {
+  let minX=Infinity,minY=Infinity,minZ=Infinity,maxX=-Infinity,maxY=-Infinity,maxZ=-Infinity;
+  for(let i=0;i+2<positions.length;i+=3) {
+    minX=Math.min(minX,positions[i]); maxX=Math.max(maxX,positions[i]);
+    minY=Math.min(minY,positions[i+1]); maxY=Math.max(maxY,positions[i+1]);
+    minZ=Math.min(minZ,positions[i+2]); maxZ=Math.max(maxZ,positions[i+2]);
+  }
+  if (!Number.isFinite(minX)) return 1;
+  return Math.max(Math.hypot(maxX-minX,maxY-minY,maxZ-minZ),1e-3);
+}
+
+/**
+ * 色彩视口截图。六个角度全部走色彩视口（后端 _POSE_ANGLE_VIEWS 全映射 color）：
+ *   current/front → 当前视角；side → +90°；top → 自顶向下；angle45 → +45°（anglePose 处理）；
+ *   quad → 0°/90°/180°/270° 四格拼图。focus 非空时先采样目标帧取骨点世界坐标，
+ *   相机特写该骨点（target=骨点、distance 按骨架尺度缩短、保留符号），四格与所有角度共用此近景相机。
+ * 相机覆盖由 EngineHost.sampleFrame 的 withCameraPose 保证还原。
+ */
+export function captureColor(engine:EngineHostHandle,r:FrameSource,frame:number,overlay:string,focus?:string,angle?:CaptureAngle) {
+  const base=engine.getCameraPose();
+  let root=base;
+  if (focus) {
+    const {positions}=sampleAt(r,frame,(clip,f)=>engine.sampleFrame(clip,f));
+    const bones=engine.getSkeleton();
+    const i=bones.findIndex(b=>b.name===focus);
+    if (i<0) throw Error(`focus 骨骼不存在：${focus}`);
+    root=focusPose(base,{x:positions[i*3]??0,y:positions[i*3+1]??0,z:positions[i*3+2]??0},skeletonScale(positions));
+  }
+  if (angle==='quad') {
+    return composeQuad(quadPoses(root).map(({label,pose})=>({label,image:captureOne(engine,r,frame,overlay,focus,pose)})));
+  }
+  return captureOne(engine,r,frame,overlay,focus,anglePose(root,angle??'current')??undefined);
 }
 
 // WebM 单视频轨，时间单位 1 ms。最长 10 秒，一个 Cluster 即可容纳所有时间偏移。

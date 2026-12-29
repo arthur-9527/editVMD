@@ -75,13 +75,16 @@ class VideoJobs(unittest.IsolatedAsyncioTestCase):
         facts = await call('inspect_video', reference=ref)
         self.assertEqual(facts['media']['frame_count'], 27)
         preview = await call('extract_video_frames', reference=ref, frames=[0])
-        with patch('app.ai.video_input.describe_preview', return_value='第一帧'):
-            info = await call('view_image', reference=ref, path=preview['frames'][0]['path'])
-            self.assertEqual(info['observation'], '第一帧')
+        # view_image 回执只含路径与看图凭证；凭证由 relay 在最新工具结果上换成图片块。
+        info = await call('view_image', reference=ref, path=preview['frames'][0]['path'])
+        self.assertEqual(info['path'], preview['frames'][0]['path'])
+        self.assertIn(info['image_ticket'], self.scope.image_tickets)
+        self.assertEqual([b['source']['media_type'] for b in self.scope.image_blocks([info['image_ticket']])],
+                         ['image/jpeg'])
         comparison = self.ws.compare(dict(reference=ref, original_reference=ref, frames=27))
         self.assertEqual(comparison['frames'], [0, 9, 17, 26])
-        with patch('app.ai.video_input.describe_preview', return_value='对照'):
-            await call('view_image', reference=ref, path=comparison['path'])
+        shot = await call('view_image', reference=ref, path=comparison['path'])
+        self.assertIn(shot['image_ticket'], self.scope.image_tickets)
         self.scope.begin('', '其他问题')
         continued = await call('inspect_video', reference=ref)
         self.assertEqual(continued['media']['frame_count'], 27)

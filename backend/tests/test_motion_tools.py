@@ -1,5 +1,4 @@
 """Offline tool contracts. No requests to model or video services."""
-import base64
 import json
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -7,7 +6,6 @@ from unittest.mock import AsyncMock, patch
 from app import gen_client
 from app.ai.prompts import build_static_prefix
 from app.ai.tools import expression_model, server
-from app.ai.tools.vision_probe import VisionProbe
 from app.ai.tools.bridge import EDITOR_PREFIX
 from app.media.prompt import build_i2v_prompt, build_refine_prompt
 
@@ -48,7 +46,7 @@ class MotionTools(unittest.IsolatedAsyncioTestCase):
             self.assertIs(schemas[name]['target'], dict)
         prefix = build_static_prefix()
         self.assertEqual(prefix, build_static_prefix())
-        for rule in ('只用只读工具', 'importReceipt.target', 'blink=false', 'preview_motion', 'vision_status'):
+        for rule in ('只用只读工具', 'importReceipt.target', 'blink=false', 'preview_motion'):
             self.assertIn(rule, prefix)
 
     def test_t14_t28_target_contract_and_export_routing(self):
@@ -142,29 +140,64 @@ class MotionTools(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(text), data)
         self.assertTrue((await self.forward('motion_page', cursor))['is_error'])
 
-    async def test_t13_text_only(self):
-        with patch('app.ai.tools.vision_probe.make_sheet', side_effect=ImportError):
-            self.assertTrue((await self.forward('vision_probe', {}))['is_error'])
-        for name in server._IMAGE_TOOLS:
+    async def test_t13_image_tools_without_blind_gate(self):
+        # 盲测已移除：vision_status / vision_probe / vision_answer 不再注册。
+        for name in ('vision_status', 'vision_probe', 'vision_answer'):
             self.assertTrue((await self.forward(name, {}))['is_error'])
-        self.bridge.call.assert_not_awaited()
+        # 图片工具不再检查识图能力，直接转发前端。
         self.bridge.call.return_value = {'ok': True, 'data': {'frames': [0, 15]}}
-        self.assertEqual(payload(await self.forward('inspect_motion', {}))['frames'], [0, 15])
+        data = payload(await self.forward('capture_pose_image',
+                                          {'target': {'kind': 'clip', 'id': 'B'}, 'frame': 0}))
+        self.assertEqual(data['frames'], [0, 15])
+        # view_image reference 可选：无有效视频引用 → 复读会话姿态图，无需重新 @。
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from app.ai.motion_scope import MotionScope
+        from app.config import settings
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(settings, 'ai_workdir', Path(tmp)):
+                bridge = SimpleNamespace(scope=MotionScope(), session_id='session', call=AsyncMock())
+                forward = server.make_forward(bridge)
+                # 姿态图目录之外的绝对路径一律拒绝（防穿越），不要求重新 @。
+                missing = await forward('view_image', {'reference': 'a' * 32, 'path': '/tmp/none.jpg'})
+                self.assertTrue(missing['is_error'])
+                self.assertIn('仅可查看本会话姿态图目录内的 PNG/JPEG 文件', missing['content'][0]['text'])
+                # 目录内相对路径：落盘后复读，重新登记看图凭证，question 原样透传。
+                folder = Path(tmp) / 'session' / 'tmp' / 'pose_images'
+                folder.mkdir(parents=True)
+                (folder / 'pose.png').write_bytes(b'\x89PNG\r\n\x1a\n' + b'\x00' * 16)
+                got = payload(await forward('view_image', {'path': 'pose.png', 'question': '看手'}))
+                self.assertEqual(got['question'], '看手')
+                self.assertIsInstance(got.get('image_ticket'), str)
+                self.assertTrue(got['path'].endswith('pose.png'))
 
-    def test_t31_probe_scoring_and_replay(self):
-        probe = VisionProbe()
-        data = probe.start()
-        self.assertTrue(base64.b64decode(data['image_base64']).startswith(b'\x89PNG'))
-        token = probe.challenge
-        answers = [dict(side=side, direction=direction, columns=[1, 4]) for side, direction in probe.cases]
-        result = probe.answer(token, answers)
-        self.assertTrue(result['sheet'])
-        self.assertFalse(result['video'])
-        self.assertEqual(result['evaluatedPose'], 'unverified')
-        with self.assertRaises(ValueError):
-            probe.answer(token, answers)
-        probe.start()
-        self.assertFalse(probe.answer(probe.challenge, [])['sheet'])
-        probe.start()
-        wrong = [dict(side=s, direction=d, columns=[2, 3]) for s, d in probe.cases]
-        self.assertFalse(probe.answer(probe.challenge, wrong)['sheet'])
+    async def test_pose_angle_maps_view_and_forwards_receipt(self):
+        # 六个角度全部映射色彩视口（前端实现固定视角：front 正视/side 转90°/top 顶视）；回执 angle 按原角度透传。
+        import base64
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from app.ai.motion_scope import MotionScope
+        from app.config import settings
+        png = base64.b64encode(b'\x89PNG\r\n\x1a\n' + b'\x00' * 16).decode()
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(settings, 'ai_workdir', Path(tmp)):
+                bridge = SimpleNamespace(scope=MotionScope(), session_id='pose', call=AsyncMock())
+                forward = server.make_forward(bridge)
+                bridge.call.return_value = {'ok': True, 'data': {'image_base64': png}}
+                for angle in ('current', 'front', 'side', 'top', 'angle45', 'quad'):
+                    data = payload(await forward('capture_pose_image',
+                                                 {'target': {'kind': 'clip', 'id': 'B'}, 'angle': angle}))
+                    name, args = bridge.call.await_args.args
+                    self.assertEqual(name, 'capture_pose_image')
+                    self.assertEqual(args['view'], 'color')
+                    self.assertEqual(data['angle'], angle)
+                # 非法角度拒绝；旧 view 原样透传，不做映射（front/side/top 仍走骨架投影）。
+                self.assertTrue((await forward('capture_pose_image', {'angle': 'diagonal'}))['is_error'])
+                data = payload(await forward('capture_pose_image', {'view': 'color'}))
+                self.assertEqual(bridge.call.await_args.args[1]['view'], 'color')
+                self.assertNotIn('angle', data)
+                data = payload(await forward('capture_pose_image', {'view': 'side'}))
+                self.assertEqual(bridge.call.await_args.args[1]['view'], 'side')
+                self.assertNotIn('angle', data)

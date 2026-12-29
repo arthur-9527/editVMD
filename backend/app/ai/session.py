@@ -103,6 +103,8 @@ class AISession:
         self._video_relay = None
         # MCP server 配置（构造后缓存，避免重复 build）
         self._mcp_servers: dict[str, Any] | None = None
+        # ★ 看图工具是否已注册（视觉自检失败时 start() 会隐藏；send() 据此决定是否按轮补提示）。
+        self._image_tools_active = True
 
         # 当前消息的聚合缓冲
         self._current_message_id: str | None = None
@@ -176,11 +178,14 @@ class AISession:
         except Exception as exc:  # noqa: BLE001 - 目录建不出也不阻断连接
             log.warning("[ai] 创建会话目录失败 %s: %s", self.session_id, exc)
 
+        exclude = self._hidden_image_tools()
+        self._image_tools_active = not exclude
         opts = opt.build_options(
             resume=self._resume,
-            mcp_servers=self._build_mcp_servers(),
-            extra_allowed_tools=self._mcp_allowed_tools(),
+            mcp_servers=self._build_mcp_servers(exclude),
+            extra_allowed_tools=self._mcp_allowed_tools(exclude),
             cwd=self.cwd,
+            with_image_tools=not exclude,
         )
         from .video_input import VideoRelay
         if self._bridge is not None:
@@ -203,11 +208,32 @@ class AISession:
         if relay:
             await asyncio.to_thread(relay.close)
 
-    def _build_mcp_servers(self) -> dict[str, Any] | None:
+    def _vision_check_failed(self) -> bool:
+        """模型视觉自检是否失败。只读已保存状态，不重新发起探测。"""
+        try:
+            from . import model_check
+
+            return model_check.state(opt.settings).get('status') == 'failed'
+        except Exception:  # noqa: BLE001 - 状态读不出按未失败处理
+            return False
+
+    def _hidden_image_tools(self) -> frozenset[str]:
+        """视觉自检失败时不注册的看图工具名；否则为空。"""
+        if not self._vision_check_failed():
+            return frozenset()
+        try:
+            from .tools.server import image_tool_names
+
+            return image_tool_names()
+        except Exception:  # noqa: BLE001
+            return frozenset()
+
+    def _build_mcp_servers(self, exclude: frozenset[str] = frozenset()) -> dict[str, Any] | None:
         """构造「本会话专属」的编辑器工具 server。
 
         ★ 每会话一个实例：它的 bridge 捕获本会话的 session_id，
           因此工具请求只会发给本会话所属的浏览器标签。
+        ★ exclude（视觉自检失败时的看图工具）不注册。
         ★ 构造失败（如 SDK 无 create_sdk_mcp_server）时返回 None，
           会话照常可用，只是没有编辑器工具 —— 不能因为工具挂不上就断开对话。
         """
@@ -224,19 +250,19 @@ class AISession:
                     await self._notify_status()
 
             self._bridge.capture_progress = capture_progress
-            server = build_server(self._bridge)
+            server = build_server(self._bridge, exclude)
             self._mcp_servers = {"editvmd": server}
         except Exception as exc:  # noqa: BLE001
             log.exception("[ai] 编辑器工具初始化失败（对话继续，但无编辑能力）: %s", exc)
             self._mcp_servers = {}
         return self._mcp_servers or None
 
-    def _mcp_allowed_tools(self) -> list[str]:
-        """编辑器工具在 allowed_tools 里的全名。"""
+    def _mcp_allowed_tools(self, exclude: frozenset[str] = frozenset()) -> list[str]:
+        """编辑器工具在 allowed_tools 里的全名；exclude 中的不给。"""
         try:
             from .tools.server import mcp_tool_names
 
-            return mcp_tool_names()
+            return mcp_tool_names(exclude)
         except Exception:  # noqa: BLE001
             return []
 
@@ -298,6 +324,19 @@ class AISession:
         存库分两份：content 是用户原文，raw 里另存 editor_context，
         这样历史回放时不会把上下文标记当成用户说过的话。
         """
+        # ★ 视觉自检状态相对连接时发生变化：用既有 resume 逻辑在空闲窗口刷新
+        #   （stop+start，带 sdk_session_id 保留历史，工具按新 exclude 重建）。
+        #   不打断在途请求：streaming 时跳过，留到下一次空闲 send 再刷新。
+        if self.is_connected and self.is_idle and self._vision_check_failed() != (not self._image_tools_active):
+            try:
+                if self.sdk_session_id:
+                    self._resume = self.sdk_session_id
+                self._mcp_servers = None  # 置空缓存，让工具按新 exclude 重建
+                await self.stop()
+                await self.start()
+            except Exception as exc:  # noqa: BLE001 - 刷新失败不阻断本轮，按轮提示兜底
+                log.warning("[ai] 视觉状态刷新重连失败 session=%s: %s", self.session_id, exc)
+
         if not self.is_connected:
             raise RuntimeError("会话未连接")
 
@@ -356,6 +395,13 @@ class AISession:
             + (dim_block + "\n" if dim_block else "")
             + f"[用户消息] {prompt}"
         )
+        # ★ 每轮只读视觉自检状态（不重新探测）；自检失败且看图工具仍注册时
+        #   （空闲刷新被在途请求挡住或刷新失败），按轮补一句提示兜底。
+        #   系统提示保持连接时定型的稳定变体，前缀缓存不受影响。
+        if self._image_tools_active and self._vision_check_failed():
+            from . import prompts
+
+            full_prompt = prompts.VISION_UNAVAILABLE_NOTE + "\n" + full_prompt
 
         # 消息泵可能在 query 返回前就收到首个工具调用。
         self._state = SessionState.STREAMING

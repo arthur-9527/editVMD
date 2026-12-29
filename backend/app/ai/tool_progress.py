@@ -68,9 +68,6 @@ TOOL_LABELS = {
     "WebSearch": "正在联网查找资料…",
     "capture_pose_image": "正在截取姿势画面…",
     "capture_motion_sheet": "正在生成动作分解图…",
-    "vision_status": "正在检查识图能力状态…",
-    "vision_probe": "正在测试识图能力…",
-    "vision_answer": "正在核对识图测试结果…",
 }
 
 _EDIT_LABELS = {

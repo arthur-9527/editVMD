@@ -34,6 +34,7 @@ import type { Clip, ControlPoint } from "../doc/types.ts";
 import { emptyClip } from "../doc/types.ts";
 import { analyzePoints, boneStatus, sampleAt, sheetFrames, sourceFrame } from '../doc/motion-checks.ts';
 import { captureColor, encodePreview } from './motion-media.ts';
+import { isCaptureAngle } from './pose-camera.ts';
 import { spatialProposal, type SpatialInput } from '../doc/motion-spatial.ts';
 import { scheduleEvents, wristExcursions, type MotionEvent } from '../doc/motion-events.ts';
 import type { StudioState } from "../state/studio-store.tsx";
@@ -614,13 +615,19 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
               if(tool==='capture_pose_image') {
                 const frame=a.frame as number;
                 sourceFrame(r,frame);
+                // angle（新）优先于旧 view：六个角度全部走色彩视口（后端 _POSE_ANGLE_VIEWS
+                // 全映射 color，front/side/top 由 anglePose 实现固定视角）；旧 view=front/side/top
+                // 仍走骨架投影，行为不变。
+                const angle=isCaptureAngle(a.angle)?a.angle:undefined;
                 let canvas, fallback;
                 if(a.view==='color') {
-                  try {canvas=captureColor(engine,r,frame,overlay,str(a.focus,''));}
+                  try {canvas=captureColor(engine,r,frame,overlay,str(a.focus,''),angle);}
                   catch(err) {fallback=String(err);}
                 }
                 canvas??=drawSkeleton(snapshot(frame),view);
-                return ok({image_base64:canvasToBase64(canvas),note:JSON.stringify({target,frame,view:fallback?view:a.view,fallback})});
+                // 回执写明实际视角与降级：色彩视口失败 → 落到骨架投影（view 已被 viewOf 归一）。
+                const viewed=fallback?view:(angle??(a.view==='color'?'current':String(a.view)));
+                return ok({image_base64:canvasToBase64(canvas),note:JSON.stringify({target,frame,viewed,view:fallback?view:a.view,fallback,degraded:fallback?'色彩视口不可用，降级为骨架投影':undefined})});
               }
               const page=sheetFrames(from,to,(a.count ?? 6) as number,a.step===0?undefined:a.step as number);
               sourceFrame(r,to);

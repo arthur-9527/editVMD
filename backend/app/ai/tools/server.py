@@ -100,19 +100,9 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
     ),
     # ============================================================ 看图
     (
-        "vision_status", "查询本会话的图集盲测、视频与姿态验证状态。", {},
-    ),
-    (
-        "vision_probe", "仅在用户要求检查识图能力时启动匿名图集盲测。", {},
-    ),
-    (
-        "vision_answer", "提交四行观察，每行 {side: left或right, direction: up或down, columns: [首列,末列]}，列从1开始。无法查看返回空数组。",
-        {"challenge": str, "answers": list},
-    ),
-    (
         "capture_pose_image",
-        "指定 target 的内部 PNG。view 可选 front/side/top 骨架或 color 视口。overlay 为 none/main/all，focus 为特写骨名或空串。检查 fallback。",
-        {"target": dict, "view": str, "frame": int, "overlay": str, "focus": str},
+        "指定 target 的内部图。angle 可选 current/front/side/top/angle45/quad，全部走色彩视口全彩色渲染：front 为当前正视、side 转 90°、top 自顶向下、angle45 转 45°、quad 四格拼图，回执 angle 按原角度透传；overlay none/main/all；focus 为特写骨名或空串（非空时相机特写该骨点，对所有角度生效）。旧 view=front/side/top 仍渲染骨架投影，兼容。检查回执 fallback。",
+        {"target": dict, "frame": int, "angle": str, "overlay": str, "focus": str, "view": str},
     ),
     (
         "capture_motion_sheet",
@@ -469,7 +459,7 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
         {'reference': str, 'seconds': list, 'frames': list},
     ),
     (
-        'view_image', '按本轮授权路径独立读取预览，只返回文字观察。question 可指定观察重点或上下排对照要求。',
+        'view_image', '按路径查看图片：带本轮授权 reference 时查视频预览缓存；不带 reference 时复读会话已落盘姿态图（pose_images，无需重新 @）。回执只含路径与元数据，图片本身随本轮工具结果直接可见。question 可指定观察重点或上下排对照要求。',
         {'reference': str, 'path': str, 'question': str},
     ),
     (
@@ -679,6 +669,16 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
 
 # 只有这里列出的能力会注册到 SDK，旧版原地编辑、列库及任意路径接口不可调用。
 _IMAGE_TOOLS = {"capture_pose_image", "capture_motion_sheet"}
+# 视觉自检失败时整体不注册的看图/视频画面工具：除姿态截图外，还包含九宫格、
+# 抽帧、截图读取 view_image 与面向抓拍的图像分析，避免模型在无法看图时被引导使用。
+_VISION_BLOCKED_TOOLS = _IMAGE_TOOLS | {
+    "make_contact_sheet", "extract_video_frames", "analyze_video_for_capture", "view_image",
+}
+# angle → 前端 view：六个角度全部走色彩视口（全彩色），front/side/top 由前端实现固定相机视角。
+# 旧 view=front/side/top（不带 angle）仍走骨架投影；viewOf 只认 front/side/top，其余回退 front。
+# 回执 angle 按原角度透传。
+_POSE_ANGLE_VIEWS = {"current": "color", "front": "color", "side": "color", "top": "color",
+                     "angle45": "color", "quad": "color"}
 # 上肢姿势精修（一期）：4 个只读 + 8 个候选写工具（含脚尖修正 set_toe_pose、整体初始姿势 set_initial_pose），全部薄转发到前端。
 _POSE_REFINE_TOOLS = {
     'describe_rig', 'analyze_pose', 'find_motion_events', 'compare_motion',
@@ -706,7 +706,7 @@ _ENABLED = _IMAGE_TOOLS | _POSE_REFINE_TOOLS | _ADVANCED_POSE_TOOLS | {
     'inspect_video', 'analyze_video_for_capture', 'capture_video_motion', 'capture_video_segments', 'transfer_video_face', 'generate_action_from_video',
     'detect_video_cuts', 'measure_video_quality', 'suggest_capture_segments', 'list_video_assets', 'inspect_capture_quality',
     'get_model_info', 'list_bones', 'list_morphs', 'get_pose_at_frame', 'get_mmd_knowledge',
-    'vision_status', 'vision_probe', 'vision_answer', 'schedule_motion', 'wrist_events',
+    'schedule_motion', 'wrist_events',
     'spatial_proposal', 'motion_report', 'inspect_motion', 'motion_page', 'refine_hands', 'preview_motion',
     'get_motion_reference', 'generate_action', 'generate_action_from_text', 'generate_vmd', 'generate_emotion',
     'generate_walk_cycle', 'generate_idle_breath', 'generate_motion', 'export_vmd',
@@ -762,6 +762,103 @@ def _to_content(tool: str, data: Any) -> dict[str, Any]:
         else:
             return _err(f'{tool} 结果过大，请缩小范围')
     return _ok([{"type": "text", "text": text}])
+
+
+def _save_pose_image(tool: str, data: dict, bridge: ToolBridge) -> dict[str, Any]:
+    """姿态截图落盘会话 tmp/pose_images（数量不限），MCP 回执只含路径与元数据文本。
+
+    登记本轮看图凭证，relay 在最新工具结果上换成图片块；base64 绝不进 SDK 历史。"""
+    from uuid import uuid4
+    from ...storage import ai_tmp_dir
+
+    session_id = bridge.session_id
+    if not isinstance(session_id, str) or not session_id:
+        return _err('会话未就绪，无法保存姿态图')
+    try:
+        image = base64.b64decode(data['image_base64'], validate=True)
+    except (ValueError, TypeError):
+        return _err('图像数据不合法，请重新截取')
+    if not image:
+        return _err('图像数据为空，请重新截取')
+    if image.startswith(b'\x89PNG'):
+        media_type, ext = 'image/png', '.png'
+    elif image.startswith(b'\xff\xd8\xff'):
+        media_type, ext = 'image/jpeg', '.jpg'
+    else:
+        return _err('仅支持 PNG 或 JPEG 图像')
+    if len(image) > 8 * 1024 * 1024:
+        return _err('图像过大，请缩小取样范围')
+    try:
+        folder = ai_tmp_dir(session_id) / 'pose_images'
+        folder.mkdir(parents=True, exist_ok=True)
+        file = folder / (uuid4().hex + ext)
+        file.write_bytes(image)
+    except OSError:
+        return _err('姿态图落盘失败，请检查会话目录')
+    meta: dict[str, Any] = {}
+    note = data.get('note')
+    if isinstance(note, str) and note.strip():
+        try:
+            parsed = json.loads(note)
+            meta = parsed if isinstance(parsed, dict) else {'note': note[:400]}
+        except ValueError:
+            meta = {'note': note[:400]}
+    elif isinstance(note, dict):
+        meta = note
+    meta.pop('image_base64', None)
+    if isinstance(data.get('angle'), str):
+        meta['angle'] = data['angle']
+    register = getattr(bridge.scope, 'register_image', None)
+    ticket = register(str(file), media_type) if callable(register) else None
+    if isinstance(ticket, str):
+        meta['image_ticket'] = ticket
+    meta['path'] = str(file)
+    return _to_content(tool, meta)
+
+
+def _view_session_image(bridge: ToolBridge, args: dict) -> dict[str, Any]:
+    """view_image 无有效视频引用时的姿态图复读：仅读会话 tmp/pose_images 内的常规 PNG/JPEG。
+
+    相对路径拼接到 pose_images，绝对路径 resolve 后校验目录包含（防路径穿越），
+    按文件头识别类型并重新登记本轮看图凭证；不要求用户重新 @ 视频。"""
+    from ...storage import ai_tmp_dir
+
+    session_id = bridge.session_id
+    if not isinstance(session_id, str) or not session_id:
+        return _err('会话未就绪，无法查看姿态图')
+    raw = args.get('path')
+    if not isinstance(raw, str) or not raw.strip():
+        return _err('view_image 需要 path：视频预览路径或姿态图路径')
+    folder = ai_tmp_dir(session_id) / 'pose_images'
+    try:
+        resolved = (folder / raw).resolve()
+        root = folder.resolve()
+    except OSError:
+        return _err('姿态图路径不合法')
+    if not resolved.is_relative_to(root) or resolved.suffix.lower() not in ('.png', '.jpg', '.jpeg'):
+        return _err('仅可查看本会话姿态图目录内的 PNG/JPEG 文件')
+    if not resolved.is_file():
+        return _err('姿态图不存在，请重新截取')
+    try:
+        with resolved.open('rb') as fh:
+            head = fh.read(8)
+    except OSError:
+        return _err('姿态图读取失败，请重新截取')
+    if head.startswith(b'\x89PNG'):
+        media_type = 'image/png'
+    elif head.startswith(b'\xff\xd8\xff'):
+        media_type = 'image/jpeg'
+    else:
+        return _err('仅支持 PNG 或 JPEG 图像')
+    register = getattr(bridge.scope, 'register_image', None)
+    ticket = register(str(resolved), media_type) if callable(register) else None
+    meta: dict[str, Any] = {'path': str(resolved)}
+    if isinstance(ticket, str):
+        meta['image_ticket'] = ticket
+    question = str(args.get('question') or '').strip()
+    if question:
+        meta['question'] = question[:400]
+    return _to_content('view_image', meta)
 
 
 def _ref_store(scope: Any, attr: str) -> dict | None:
@@ -1502,8 +1599,6 @@ def make_forward(bridge: ToolBridge, mcp: bool = False):
     """
 
     from uuid import uuid4
-    from .vision_probe import VisionProbe
-    vision = VisionProbe()
     pages: dict[str, tuple[str, int]] = {}  # cursor → (剩余文本, 发放轮次代数)
 
     def page(text: str, ref_id: str | None = None, epoch: int = 0) -> dict[str, Any]:
@@ -1527,17 +1622,6 @@ def make_forward(bridge: ToolBridge, mcp: bool = False):
             if isinstance(cred, dict):
                 cred['valid'] = True
         return _to_content("motion_page", {"jsonPart": text[:6000], "cursor": cursor})
-
-    async def describe_sheet(tool, data):
-        from ..video_input import describe_preview
-        from ...media import MediaError
-        try:
-            image = base64.b64decode(data['image_base64'], validate=True)
-            note = data.get('note') or '描述骨架各帧的姿势与动作方向'
-            observation = await asyncio.to_thread(describe_preview, image, note)
-            return _to_content(tool, {'note': note, 'observation': observation})
-        except (MediaError, ValueError, TypeError):
-            return _err('骨架读图失败，请改用数值工具')
 
     async def forward(tool: str, args: dict[str, Any]) -> dict[str, Any]:
         if tool not in _ENABLED:
@@ -1585,6 +1669,29 @@ def make_forward(bridge: ToolBridge, mcp: bool = False):
                         })
                     return _to_content(tool, data)
                 path = None
+                if tool == 'view_image':
+                    # reference 可选：授权的视频引用走预览缓存（行为不变）；
+                    # 缺失/未授权时复读会话落盘姿态图，不要求重新 @。
+                    authorized = isinstance(ref, str) and ref in bridge.scope.videos
+                    if not authorized and isinstance(ref, str):
+                        try:
+                            capture_jobs.Workspace(bridge).video(ref)
+                            authorized = True
+                        except (MediaError, OSError):
+                            authorized = False
+                    if not authorized:
+                        return _view_session_image(bridge, args)
+                    image = bridge.scope.images.lookup(ref, args.get('path'))
+                    if not image:
+                        return _err('预览图已不在当前缓存中，请直接重新调用 make_contact_sheet 或 extract_video_frames 生成新预览后再 view_image；无需让用户重新 @ 视频。')
+                    meta = {'path': args['path'], 'reference': ref}
+                    ticket = bridge.scope.register_image(args['path'], 'image/jpeg')
+                    if isinstance(ticket, str):
+                        meta['image_ticket'] = ticket
+                    question = str(args.get('question') or '').strip()
+                    if question:
+                        meta['question'] = question[:400]
+                    return _to_content(tool, meta)
                 if not isinstance(ref, str) or ref not in bridge.scope.videos:
                     if not bridge.scope.videos or tool in ('capture_video_motion', 'transfer_video_face'):
                         return _err('当前会话未绑定该上传视频，请用 @ 重新选择视频')
@@ -1595,13 +1702,6 @@ def make_forward(bridge: ToolBridge, mcp: bool = False):
                             return _to_content(tool, {'reference': ref, 'media': facts})
                     data = await asyncio.to_thread(uploaded_video.analyze, ref, False)
                     return _to_content(tool, data)
-                if tool == 'view_image':
-                    from ..video_input import describe_preview
-                    image = bridge.scope.images.lookup(ref, args.get('path'))
-                    if not image:
-                        return _err('预览图已不在当前缓存中，请直接重新调用 make_contact_sheet 或 extract_video_frames 生成新预览后再 view_image；无需让用户重新 @ 视频。')
-                    observation = await asyncio.to_thread(describe_preview, image, args.get('question', ''))
-                    return _to_content(tool, {'path': args['path'], 'reference': ref, 'observation': observation})
                 if tool in ('analyze_video_for_capture', 'make_contact_sheet', 'extract_video_frames'):
                     data = await asyncio.to_thread(uploaded_video.preview, ref, tool, args, bridge.scope.images, path)
                     return _to_content(tool, data)
@@ -1623,20 +1723,6 @@ def make_forward(bridge: ToolBridge, mcp: bool = False):
             except Exception:
                 log.exception('上传视频处理失败')
                 return _err('视频处理失败，请检查视频格式和动捕依赖')
-        if tool == "vision_status":
-            return _to_content(tool, vision.status())
-        if tool == "vision_probe":
-            try:
-                return await describe_sheet(tool, vision.start())
-            except (ImportError, OSError):
-                return _err("图集不可用，请使用 inspect_motion")
-        if tool == "vision_answer":
-            try:
-                return _to_content(tool, vision.answer(args.get('challenge'), args.get('answers')))
-            except ValueError as exc:
-                return _err(str(exc))
-        if tool in _IMAGE_TOOLS and not vision.status()['sheet']:
-            return _err("本会话未通过图集盲测，请使用 inspect_motion 或 motion_report，不能声称已看图")
         if tool == "motion_page":
             cursor = str(args.get("cursor"))
             item = pages.pop(cursor, None)
@@ -1748,6 +1834,14 @@ def make_forward(bridge: ToolBridge, mcp: bool = False):
                     op['weight'] = weight
                 operations.append(op)
             args = {**args, 'operations': operations}
+        if tool == 'capture_pose_image':
+            # 六个角度全部映射到色彩视口（前端实现固定视角）；旧 view 原样透传。
+            angle = str(args.get('angle') or '').strip().lower()
+            if angle:
+                view = _POSE_ANGLE_VIEWS.get(angle)
+                if view is None:
+                    return _err('angle 仅支持 current/front/side/top/angle45/quad')
+                args = {**args, 'view': view}
         result = await bridge.call(tool, args)
         if not result.get("ok"):
             return _err(f"工具 {tool} 执行失败：{result.get('error', '未知原因')}")
@@ -1755,7 +1849,9 @@ def make_forward(bridge: ToolBridge, mcp: bool = False):
         if isinstance(data, dict) and 'image_base64' in data:
             if tool not in _IMAGE_TOOLS:
                 return _err('非预览工具不得返回图片')
-            return await describe_sheet(tool, data)
+            if tool == 'capture_pose_image' and args.get('angle'):
+                data = {**data, 'angle': str(args['angle']).strip().lower()}
+            return _save_pose_image(tool, data, bridge)
         ref_id = None
         if tool == 'get_motion_reference':
             kind = data.get('kind') if isinstance(data, dict) else None
@@ -1814,7 +1910,7 @@ _REQUIRED = {
     'detect_video_cuts': ['reference'], 'measure_video_quality': ['reference'],
     'suggest_capture_segments': ['reference'], 'list_video_assets': [],
     'inspect_capture_quality': ['job_id'],
-    'make_contact_sheet': ['reference'], 'extract_video_frames': ['reference'], 'view_image': ['reference', 'path'],
+    'make_contact_sheet': ['reference'], 'extract_video_frames': ['reference'], 'view_image': ['path'],
     'generate_motion': [], 'generate_walk_cycle': [], 'generate_idle_breath': [],
     'inspect_motion': ['target'], 'refine_hands': ['target', 'operations'], 'preview_motion': ['target', 'operations'],
     'export_vmd': ['target'], 'save_vmd_to_storage': ['target', 'name'],
@@ -1990,11 +2086,12 @@ def _tool_schema(name: str, fields: dict[str, type]) -> dict[str, Any]:
     return {'type': 'object', 'properties': properties, 'required': _REQUIRED.get(name, list(fields))}
 
 
-def build_server(bridge: ToolBridge):
+def build_server(bridge: ToolBridge, exclude: frozenset[str] = frozenset()):
     """构造该会话专用的 in-process MCP server。
 
     ★ 每个会话一个实例：闭包捕获它自己的 bridge，工具因此只会把请求
       发给"这个会话所属的那些浏览器标签"。
+    ★ exclude 中的工具（如视觉自检失败时的看图工具）不注册。
     """
     from claude_agent_sdk import create_sdk_mcp_server, tool
 
@@ -2002,6 +2099,8 @@ def build_server(bridge: ToolBridge):
 
     tools = []
     for name, description, schema in TOOL_SPECS:
+        if name in exclude:
+            continue
         # 闭包捕获 name（默认参数避免 late-binding 陷阱）
         def _make(tool_name: str):
             async def _handler(args: dict[str, Any]) -> dict[str, Any]:
@@ -2019,9 +2118,14 @@ def build_server(bridge: ToolBridge):
 MCP_SERVER_NAME = "editvmd"
 
 
-def mcp_tool_names() -> list[str]:
-    """全部编辑器工具的 CLI 全名（喂给 allowed_tools）。"""
-    return [f"mcp__{MCP_SERVER_NAME}__{name}" for name, _, _ in TOOL_SPECS]
+def mcp_tool_names(exclude: frozenset[str] = frozenset()) -> list[str]:
+    """编辑器工具的 CLI 全名（喂给 allowed_tools）；exclude 中的工具不给出。"""
+    return [f"mcp__{MCP_SERVER_NAME}__{name}" for name, _, _ in TOOL_SPECS if name not in exclude]
 
 
-__all__ = ["build_server", "TOOL_SPECS", "mcp_tool_names", "MCP_SERVER_NAME", "bone_ref", "mmd_ref"]
+def image_tool_names() -> frozenset[str]:
+    """视觉自检失败时不注册的看图/视频画面工具名（含 view_image 截图读取等）。"""
+    return frozenset(_VISION_BLOCKED_TOOLS)
+
+
+__all__ = ["build_server", "TOOL_SPECS", "mcp_tool_names", "image_tool_names", "MCP_SERVER_NAME", "bone_ref", "mmd_ref"]

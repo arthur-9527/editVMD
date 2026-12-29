@@ -1,4 +1,4 @@
-"""主 SDK 只收到预览路径和文本，独立视觉请求不携带会话历史。"""
+"""主 SDK 只收到预览路径和文本；图片由 relay 在最新工具结果上换成授权图片块，不进 SDK 历史。"""
 import asyncio
 import json
 import os
@@ -187,18 +187,20 @@ class PreviewTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([f['frame'] for f in frames], [10, 25])
                 self.assertEqual((await run('extract_video_frames', frames=[12]))['frames'][0]['time_ms'], 1200)
                 self.assertTrue(Path(sheet['path']).is_file())
-                with patch('app.ai.video_input.requests.post') as post:
-                    post.return_value.json.return_value = {'content': [{'type': 'text', 'text': '单人'}]}
-                    result = await run('view_image', path=sheet['path'])
-                    self.assertEqual(result['observation'], '单人')
-                    self.assertNotIn('base64', json.dumps(result))
-                    self.assertEqual(len(post.call_args.kwargs['json']['messages']), 1)
+                # view_image 不再独立读图：回执只含路径与元数据，凭证由 relay 换图片块。
+                result = await run('view_image', path=sheet['path'])
+                self.assertNotIn('observation', result)
+                self.assertEqual(result['path'], sheet['path'])
+                ticket = result['image_ticket']
+                self.assertIn(ticket, self.scope.image_tickets)
+                self.assertEqual([b['source']['media_type'] for b in self.scope.image_blocks([ticket])], ['image/jpeg'])
+                self.assertEqual(self.scope.image_blocks(['forged']), [])
                 self.assertIsNone(self.scope.images.lookup('other', sheet['path']))
                 # 同一视频再次 @ 保留当前预览缓存；非法路径仍被拒绝。
                 self.scope.begin(json.dumps([VIDEO]), '')
-                with patch('app.ai.video_input.requests.post') as post:
-                    post.return_value.json.return_value = {'content': [{'type': 'text', 'text': '仍可读'}]}
-                    self.assertEqual((await run('view_image', path=sheet['path']))['observation'], '仍可读')
+                again = await run('view_image', path=sheet['path'])
+                self.assertIn(again['image_ticket'], self.scope.image_tickets)
+                self.assertEqual(self.scope.image_blocks([ticket]), [])  # 上轮凭证随轮次作废
                 self.assertTrue((await self.forward('view_image', {'reference': REF, 'path': '../clip.avi'}))['is_error'])
                 # 缓存失效（如重启后内存预览已丢）时，报错提示直接重生成而非要求用户重新 @。
                 self.scope._reset_images()
@@ -219,9 +221,71 @@ class PreviewTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('old-', json.dumps(messages))
         self.assertIn('preview.jpg', json.dumps(messages))
 
+    async def test_ticket_injection_latest_only(self):
+        from app.ai.video_input import inject_ticket_images
+        with TemporaryDirectory() as root:
+            first = Path(root) / 'a.png'
+            first.write_bytes(b'\x89PNG\r\n\x1a\n' + b'a' * 16)
+            second = Path(root) / 'b.jpg'
+            second.write_bytes(b'\xff\xd8\xff' + b'b' * 16)
+            ticket = self.scope.register_image(str(first))
+            batch = self.scope.register_image(str(second), 'image/jpeg')
+            old = {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 't0', 'content': [
+                {'type': 'text', 'text': json.dumps({'image_ticket': 'stale'})}]}]}
+            latest = {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 't1', 'content': [
+                {'type': 'text', 'text': json.dumps({'path': str(first),
+                                                     'image_tickets': [ticket, batch, 'forged']})}]}]}
+            inject_ticket_images([{'role': 'user', 'content': 'plain'}, old, latest], self.scope)
+            # 只最新一条工具结果注入；批量凭证按登记顺序换块，伪造凭证忽略。
+            self.assertEqual([b['type'] for b in old['content'][0]['content']], ['text'])
+            blocks = latest['content'][0]['content']
+            self.assertEqual([b['type'] for b in blocks], ['text', 'image', 'image'])
+            self.assertEqual([b['source']['media_type'] for b in blocks[1:]], ['image/png', 'image/jpeg'])
+
+    async def test_ticket_session_scope_and_reread(self):
+        with TemporaryDirectory() as root:
+            file = Path(root) / 'pose.png'
+            file.write_bytes(b'\x89PNG\r\n\x1a\n' + b'x' * 16)
+            ticket = self.scope.register_image(str(file))
+            self.assertIsInstance(ticket, str)
+            # 非法路径不登记：符号链接、不存在、非允许格式。
+            link = Path(root) / 'link.png'
+            link.symlink_to(file)
+            self.assertIsNone(self.scope.register_image(str(link)))
+            self.assertIsNone(self.scope.register_image(str(Path(root) / 'missing.png')))
+            self.assertIsNone(self.scope.register_image(str(file), 'image/gif'))
+            # 凭证随轮次作废，跨会话不可用。
+            self.scope.begin('', '继续')
+            self.assertEqual(self.scope.image_blocks([ticket]), [])
+            other = ToolBridge(lambda: 'other-session', broadcast=None).scope
+            self.assertEqual(self.scope.image_blocks([other.register_image(str(file))]), [])
+            # 文件删除后读回跳过，不报错。
+            other_ticket = other.register_image(str(file))
+            file.unlink()
+            self.assertEqual(other.image_blocks([other_ticket]), [])
+
+    async def test_strip_then_inject_latest(self):
+        from app.ai.video_input import inject_ticket_images, strip_media
+        with TemporaryDirectory() as root:
+            file = Path(root) / 'pose.png'
+            file.write_bytes(b'\x89PNG\r\n\x1a\n' + b'x' * 16)
+            ticket = self.scope.register_image(str(file))
+            messages = [
+                {'role': 'user', 'content': [{'type': 'tool_result', 'content': [
+                    {'type': 'image', 'source': 'old-image'}, {'type': 'text', 'text': 'old.jpg'}]}]},
+                {'role': 'user', 'content': [{'type': 'tool_result', 'content': json.dumps({'image_ticket': ticket})}]},
+            ]
+            strip_media(messages)
+            inject_ticket_images(messages, self.scope)
+            # 旧历史真实图片块被剥离；仅最新工具结果换上授权图片。
+            self.assertNotIn('old-image', json.dumps(messages))
+            self.assertIn('媒体已省略', json.dumps(messages, ensure_ascii=False))
+            self.assertIn('image/png', json.dumps(messages[-1]))
+            blocks = messages[-1]['content'][0]['content']
+            self.assertEqual([b['type'] for b in blocks], ['text', 'image'])
+
     @unittest.skipUnless(os.getenv('EDITVMD_TEST_VIDEO_SDK') == '1', '显式启用 bundled CLI 本机回放')
-    @patch('app.ai.video_input.describe_preview', return_value='单人')
-    async def test_sdk_history(self, describe):
+    async def test_sdk_history(self):
         import numpy as np
         from claude_agent_sdk import ClaudeSDKClient, ClaudeAgentOptions
         path = self.scope.images.save(REF, np.zeros((64, 64, 3), dtype=np.uint8))
@@ -284,8 +348,8 @@ class PreviewTest(unittest.IsolatedAsyncioTestCase):
                             self.assertFalse(reply.is_error, reply.result)
                             sid = reply.session_id
                             self.scope.begin('', '')
-                describe.assert_called_once()
-                self.assertEqual(counts, [0, 0, 0, 0])
+                # 仅带工具结果的那一次请求被 relay 注入图片；SDK 历史始终只有路径与文本。
+                self.assertEqual(counts, [0, 1, 0, 0])
                 history = ''.join(f.read_text(encoding='utf8') for f in Path(root).rglob('*.jsonl'))
                 self.assertIn(path, history)
                 self.assertNotIn('image/jpeg', history)

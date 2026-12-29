@@ -120,7 +120,7 @@ def sdk_available() -> bool:
     return ClaudeAgentOptions is not None
 
 
-def build_system_append(workdir: Path | None = None) -> str:
+def build_system_append(workdir: Path | None = None, *, with_image_tools: bool = True) -> str:
     """系统提示追加段（**纯静态**）。
 
     ★ 关键设计：返回值必须对所有会话**逐字节相同**，否则供应商的前缀缓存
@@ -128,12 +128,13 @@ def build_system_append(workdir: Path | None = None) -> str:
       所以这里**不再拼接 workdir / 时间 / 会话 id** —— 那些动态状态一律
       走 user message 的 `[编辑器上下文]`（见 session.py::send）。
     ★ workdir 参数仅为兼容旧调用点保留，**刻意不参与拼接**。
+    ★ with_image_tools=False 时用视觉自检失败的稳定变体（不指引看图工具）。
     ★ 具体文案见 `ai/prompts.py`（单一真源）：内核 / 人设 / 用户功能清单 /
       规则 / 路线判定 + MMD 领域速查 + 用户自定义追加。
     """
     from . import prompts
 
-    return prompts.build_static_prefix()
+    return prompts.build_static_prefix(with_image_tools=with_image_tools)
 
 
 def _log_cli(line: str) -> None:
@@ -336,6 +337,7 @@ def build_options(
     mcp_servers: dict[str, Any] | None = None,
     extra_allowed_tools: list[str] | None = None,
     cwd: Path | None = None,
+    with_image_tools: bool = True,
 ) -> Any:
     """构造 ClaudeAgentOptions。
 
@@ -345,30 +347,41 @@ def build_options(
         mcp_servers: 编辑器工具 server（由 session 按会话构造，见 tools/server.py）。
         extra_allowed_tools: 额外放行的工具名（如 `mcp__editvmd__*`）。
         cwd: 本会话专属工作目录（沙箱根）。为空时回落到全局 ai_workdir。
+        with_image_tools: 视觉自检失败时传 False，系统提示用无图工具稳定变体。
     """
 
     if ClaudeAgentOptions is None:  # pragma: no cover
         raise RuntimeError("claude-agent-sdk 未安装")
 
-    # 永远不继承 .env 中可能遗留的通用 Agent 权限。
-    allowed = ["WebSearch"]
+    # ★ 工具白/黑名单全部由配置提供（EDITVMD_AI_TOOLS / EDITVMD_AI_ALLOWED_TOOLS /
+    #   EDITVMD_AI_DENY_TOOLS）；deny 优先并去重。永远不继承 .env 中可能遗留的通用 Agent 权限。
+    deny = list(dict.fromkeys(settings.ai_deny_tools_list))
+    deny_set = set(deny)
+
+    def _permit(names) -> list[str]:
+        """按 deny 过滤并去重，保持原有顺序。"""
+        kept: list[str] = []
+        for name in names:
+            if name not in deny_set and name not in kept:
+                kept.append(name)
+        return kept
+
+    allowed = _permit(settings.ai_allowed_tools_list)
     if extra_allowed_tools:
-        allowed.extend(
-            tool for tool in extra_allowed_tools
-            if tool.startswith("mcp__editvmd__") and tool not in allowed
-        )
+        # 额外放行只认本项目编辑器 MCP 工具，其余一律过滤。
+        allowed = _permit([*allowed, *(t for t in extra_allowed_tools if t.startswith("mcp__editvmd__"))])
 
     kwargs: dict[str, Any] = {
         "env": cli_env(),
         "model": settings.ai_model,
         "max_turns": settings.ai_max_turns,
         "permission_mode": "dontAsk",
-        # 只提供检索和本项目的专用 MCP 工具，不加载编码 Agent 工具。
-        "tools": ["WebSearch"],
+        # 基础工具白名单由配置提供，不加载编码 Agent 工具。
+        "tools": _permit(settings.ai_tools_list),
         # 自动放行（不走审批）；含 mcp__editvmd__* 编辑器工具
         "allowed_tools": allowed,
         # ★ 显式禁用：双保险，即使白名单写错也不会派生后台子 agent
-        "disallowed_tools": ["WebFetch", "Task", "Agent", "Bash", "Read", "Write", "Edit", "Glob", "Grep"],
+        "disallowed_tools": deny,
         # ★ 唯一可读写根：文件工具都被限制在这里（另有沙箱钩子兜住 Bash）
         "cwd": Path(cwd) if cwd is not None else Path(settings.ai_workdir),
         # 只加载我们显式给的 MCP，不让 CLI 自行读 .mcp.json
@@ -380,7 +393,7 @@ def build_options(
         # ★ append 必须是**会话无关的常量**（见 prompts.build_static_prefix），
         #   否则供应商的前缀缓存跨会话失效。当前模型 / 片段 / 帧 / 工作目录
         #   一律走 user message 的 `[编辑器上下文]`（session.py::send）。
-        "system_prompt": build_system_append(),
+        "system_prompt": build_system_append(with_image_tools=with_image_tools),
     }
 
     # ★ 编辑器工具：in-process MCP server（按会话构造，闭包绑定该会话的 bridge）。

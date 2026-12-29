@@ -28,6 +28,7 @@ import {
   type OverlayPrimitive,
 } from "reze-engine";
 import type { CameraKeyframe, Clip, ModelRef, Quat4, Vec3Like } from "../doc/types.ts";
+import { withCameraPose, type CameraPoseLike } from "../ai/pose-camera.ts";
 import { EngineClipStore } from "./clip-store.ts";
 import { getPreset, type LiveSettings } from "./render-presets.ts";
 import { applyLiveSettings, loadSettings } from "./render-settings.ts";
@@ -104,7 +105,13 @@ export interface EngineHostHandle {
   /** 引擎侧骨骼名（PMX 骨架顺序） */
   getBoneNames: () => string[];
   getRealBoneNames: () => string[];
-  sampleFrame: (clip: Clip, frame: number, color?: boolean) => {
+  /** 当前相机姿态（target/欧拉/距离/fov），多角度截图的基准。 */
+  getCameraPose: () => CameraPoseLike;
+  /**
+   * 采样一帧。pose 给了就临时覆盖相机（仅色彩分支生效），finally 保证还原：
+   * 截图失败也不留残相机。骨架坐标与视角无关，color 分支才需要相机正确。
+   */
+  sampleFrame: (clip: Clip, frame: number, color?: boolean, pose?: CameraPoseLike | null) => {
     positions: Float32Array;
     evaluatedFrame: number;
     image?: HTMLCanvasElement;
@@ -722,8 +729,9 @@ export default function EngineHost({ onReady, onStatus, onRaycast, onGizmoDrag }
           },
 
           getRealBoneNames: () => getModel()?.getSkeleton().bones.map(b => b.name) ?? [],
+          getCameraPose: () => engine.getCameraPose(),
           // 独立注册名，单帧同步借用模型，绝不跨 await 持有视口。
-          sampleFrame: (clip, frame, color) => {
+          sampleFrame: (clip, frame, color, pose) => {
             const model = getModel();
             if (!model || !Number.isSafeInteger(frame) || frame < 0 || frame > clip.frameCount) {
               throw Error("没有模型或采样帧越界");
@@ -738,7 +746,7 @@ export default function EngineHost({ onReady, onStatus, onRaycast, onGizmoDrag }
               cached = {resolver, store: new EngineClipStore(clip, resolver)};
               samples.set(clip, cached);
             }
-            try {
+            const capture = () => {
               model.loadClip(key, cached.store.getMap());
               model.show(key);
               model.seek(frame / 30);
@@ -763,6 +771,11 @@ export default function EngineHost({ onReady, onStatus, onRaycast, onGizmoDrag }
                 return p ? {x:p.x*image.width/rect.width,y:p.y*image.height/rect.height} : null;
               });
               return {positions,evaluatedFrame,image,points};
+            };
+            try {
+              // ★ 多角度：pose 临时覆盖相机，withCameraPose 的 finally 还原为覆盖前
+              //   的值（null = 释放，orbit / 相机 VMD 接管）。抛错也不留残相机。
+              return color && pose ? withCameraPose(engine, pose, capture) : capture();
             } finally {
               if (before.animationName) {
                 model.show(before.animationName);
