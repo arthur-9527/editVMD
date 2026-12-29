@@ -1,5 +1,6 @@
 import { advancedWrites } from './pose-tracks.ts';
-import { armChain, upperJoint, type RigBone } from './hand-refine.ts';
+import { armChain, dot, length as norm, scale, sub, upperJoint, type RigBone } from './hand-refine.ts';
+import { bodyHeights, fingerBones, palmNormal, round, worldReader, xyz } from './pose-measurements.ts';
 import { checkHandKeys } from './hand-weights.ts';
 import { torsoChain } from './torso-chain.ts';
 import { upperBodyEdit } from './upper-body-pose.ts';
@@ -11,10 +12,9 @@ import type { Edit } from './motion-edit.ts';
 import type { Clip } from './types.ts';
 
 export const poseWrites = new Set([...advancedWrites,'adjust_joint_pose','move_effector','orient_palm','set_hand_shape','set_toe_pose','set_upper_body_pose','set_initial_pose','retime_body_part']);
-export const poseReads = new Set(['find_support_intervals','find_motion_artifacts','describe_rig','analyze_pose','find_motion_events','compare_motion']);
+export const poseReads = new Set(['find_support_intervals','find_motion_artifacts','describe_rig','analyze_pose','measure_hands','find_motion_events','compare_motion']);
 const sides = ['左','右'] as const;
 type Side = typeof sides[number];
-const fingers = (s:Side) => [...'親人中薬小'].flatMap(f=>[...(f==='親'?'０１２':'１２３')].map(i=>s+f+'指'+i));
 
 /** 用统一的映射和祖先链检查构建工具能力，缺指不阻塞移动腕点。 */
 export function poseRig(rig:RigBone[],real:string[],mapping:Record<string,string|null>={}) {
@@ -29,7 +29,7 @@ export function poseRig(rig:RigBone[],real:string[],mapping:Record<string,string
   const joints=[...indices.keys()].filter(n=>upperJoint.test(n)&&index(n)>=0);
   const arms=sides.map(side=>{
     const bones=['肩','腕','ひじ','手首'].map(n=>side+n);
-    const missingFingers=fingers(side).filter(n=>index(n)<0);
+    const missingFingers=fingerBones(side).flatMap(f=>f.bones).filter(n=>index(n)<0);
     let chainError:string|undefined;
     try {
       armChain(rig,side);
@@ -123,40 +123,25 @@ export function poseEdit(tool:string,args:Record<string,unknown>,model:PoseRig,c
   return {op:'retime',side,start,end,bones,speed,anchor};
 }
 
-const sub=(a:Point,b:Point)=>({x:a.x-b.x,y:a.y-b.y,z:a.z-b.z});
-const dot=(a:Point,b:Point)=>a.x*b.x+a.y*b.y+a.z*b.z;
-const norm=(a:Point)=>Math.hypot(a.x,a.y,a.z);
-const scale=(a:Point,k:number)=>({x:a.x*k,y:a.y*k,z:a.z*k});
-const cross=(a:Point,b:Point)=>({x:a.y*b.z-a.z*b.y,y:a.z*b.x-a.x*b.z,z:a.x*b.y-a.y*b.x});
-const round=(n:number)=>Math.round(n*100000)/100000;
-const xyz=(p:Point)=>({x:round(p.x),y:round(p.y),z:round(p.z)});
 const angle=(a:Point,b:Point)=>round(Math.acos(Math.min(1,Math.max(-1,dot(a,b)/(norm(a)*norm(b)))))*180/Math.PI);
 
 /** 只使用运行时求值后的世界骨点。掌面由指根平面估计，不冒充腕骨世界四元数。 */
 export function measurePose(model:PoseRig,positions:ArrayLike<number>) {
-  const get=(name:string)=>{
-    const i=model.index(name)*3;
-    if(i<0||i+2>=positions.length) return null;
-    const p={x:positions[i],y:positions[i+1],z:positions[i+2]};
-    if(!Number.isFinite(norm(p))) throw Error(`骨点无效 ${name}`);
-    return p;
-  };
+  const get=worldReader(model.index,positions);
   const arm=(side:Side)=>{
     const a=get(side+'腕'),b=get(side+'ひじ'),w=get(side+'手首');
     if(!a||!b||!w||model.arms.find(m=>m.side===side)?.chainError) return null;
     const upper=sub(b,a),lower=sub(w,b);
     if(Math.min(norm(upper),norm(lower))<1e-6) return null;
-    const i=get(side+'人指１'),m=get(side+'中指１'),little=get(side+'小指１');
-    const normal=i&&m&&little?cross(sub(i,little),sub(m,w)):null;
     const shoulder=get(side+'肩');
     return {wrist:xyz(w),armLength:round(norm(upper)+norm(lower)),elbowFlexDeg:angle(upper,lower),
       wristFromShoulder:xyz(sub(w,shoulder??a)),shoulderReference:side+(shoulder?'肩':'腕'),
-      palmNormalEstimate:normal&&norm(normal)>1e-7?xyz(scale(normal,(side==='左'?1:-1)/norm(normal))):null};
+      palmNormalEstimate:palmNormal(get,side)};
   };
   const neck=get('首'),base=get('上半身');
   const tilt=neck&&base&&distance(neck,base)>1e-5?angle(sub(neck,base),{x:0,y:1,z:0}):null;
   const points=Object.fromEntries(['頭','首','左足首','右足首'].map(n=>{const p=get(n);return [n,p?xyz(p):null];}));
-  return {左:arm('左'),右:arm('右'),torsoTiltFromVerticalDeg:tilt,points};
+  return {左:arm('左'),右:arm('右'),...bodyHeights(get),torsoTiltFromVerticalDeg:tilt,points};
 }
 
 type Pose=ReturnType<typeof measurePose>;

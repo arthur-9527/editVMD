@@ -28,6 +28,7 @@ TOOL_LABELS = {
     "refine_hands": "正在试摆手部姿势…",
     "describe_rig": "正在查看模型骨架…",
     "analyze_pose": "正在测量姿态…",
+    "measure_hands": "正在测量双手…",
     "find_motion_events": "正在查找抬手与往返事件…",
     "compare_motion": "正在对比试改候选…",
     "adjust_joint_pose": "正在试调关节姿势…",
@@ -68,6 +69,7 @@ TOOL_LABELS = {
     "WebSearch": "正在联网查找资料…",
     "capture_pose_image": "正在截取姿势画面…",
     "capture_motion_sheet": "正在生成动作分解图…",
+    "capture_hand_section": "正在生成手部剖面图…",
 }
 
 _EDIT_LABELS = {

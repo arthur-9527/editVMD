@@ -144,21 +144,40 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
     #
     # 流程：自然语言 → inspect_motion(frames) 采样 → 只读理解 → 组合试改 → compare_motion → 用户确认。
     # 统一参数 target（原 clip/placement），所有帧都落在目标时间线、含首尾。
-    # 4 个只读工具按 inspect_motion 的目标权限；8 个候选写工具像 refine_hands（含脚尖修正 set_toe_pose
-    # 与整体初始姿势 set_initial_pose）：要求已 inspect 采样和版本校验、拒绝未授权来源，
-    # 只产生内存候选，绝不直接入库（不进 SAVE_TOOLS）。
+    # 5 个只读工具按 inspect_motion 的目标权限（measure_hands 双手测量跟随 analyze_pose）；
+    # 8 个候选写工具像 refine_hands（含脚尖修正 set_toe_pose 与整体初始姿势 set_initial_pose）：
+    # 要求已 inspect 采样和版本校验、拒绝未授权来源，只产生内存候选，绝不直接入库（不进 SAVE_TOOLS）。
     (
         "describe_rig",
-        "只读。读取模型骨架结构：上半身骨名（頭/肩/腕/ひじ/手首 等）、父子层级与可转动轴。"
+        "只读。读取模型骨架结构：上半身骨名（頭/肩/腕/ひじ/手首 等）、父子层级与可转动轴；"
+        "dimensions 给出静止肩/髋关节宽度（左右腕/足横向跨度）、腰高（腰Y）、髋高（左右足平均Y）、左右分段四肢长与躯干长。"
         "调关节、移手之前先了解模型能动哪些骨。",
         {"target": dict},
     ),
     (
         "analyze_pose",
         "只读姿态测量。分析 target 在 frames（1至24个帧号，目标时间线，含首尾）的："
-        "臂长、腕相对肩的位置、肘弯曲角、掌面法向估计；local 给出各帧 センター 与左右足ＩＫ 的骨轨位移，null 表示无该骨轨。"
+        "臂长、腕相对肩的位置、肘弯曲角、掌面法向估计；每帧另给 waistHeight/hipHeight（地面Y=0，腰/左右足高度，不是足首或 IK）；"
+        "local 给出各帧 センター 与左右足ＩＫ 的骨轨位移，null 表示无该骨轨。"
         "传 pendingVersion 时改为分析试改候选而非原件。",
         {"target": dict, "frames": list, "pendingVersion": str},
+    ),
+    (
+        "measure_hands",
+        "只读。测量 target 在 frame（单帧非负整数）的双手：指关节世界坐标、相邻关节间长度、末节关节近似指尖、"
+        "掌心、单位法向、掌宽与所选指对距离。pairs 省略返回全部45对；传则为1至45个由两个不同指名组成的二元数组，"
+        "指名为 左/右 + 拇指/食指/中指/无名指/小指。缺失/null 不以0代替；仅骨点几何，无真实皮肤或穿模判断。"
+        "传 pendingVersion 时改为测量试改候选而非原件。",
+        {"target": dict, "frame": int, "pendingVersion": str, "pairs": list},
+    ),
+    (
+        "capture_hand_section",
+        "只读。生成 target 在 frame（单帧非负整数）、side（左/右）的真实蒙皮网格手掌剖面图，"
+        "view 取 longitudinal/transverse/both（默认 both），scale 取 overview/normal/detail（默认 normal）。"
+        "三档比例对应每模型单位 100/200/400 像素，长度按图上比例尺估算；回执 right 为估计的掌心朝向。"
+        "左手蓝色、右手橙色、其他部位深灰（蒙皮权重近似）。传 pendingVersion 时改为剖面试改候选而非原件。"
+        "仅两个剖面，不能凭单剖面断言接触或穿模。",
+        {"target": dict, "frame": int, "side": str, "view": str, "scale": str, "pendingVersion": str},
     ),
     (
         "find_motion_events",
@@ -668,7 +687,7 @@ TOOL_SPECS: list[tuple[str, str, dict[str, Any]]] = [
 ]
 
 # 只有这里列出的能力会注册到 SDK，旧版原地编辑、列库及任意路径接口不可调用。
-_IMAGE_TOOLS = {"capture_pose_image", "capture_motion_sheet"}
+_IMAGE_TOOLS = {"capture_pose_image", "capture_motion_sheet", "capture_hand_section"}
 # 视觉自检失败时整体不注册的看图/视频画面工具：除姿态截图外，还包含九宫格、
 # 抽帧、截图读取 view_image 与面向抓拍的图像分析，避免模型在无法看图时被引导使用。
 _VISION_BLOCKED_TOOLS = _IMAGE_TOOLS | {
@@ -679,9 +698,10 @@ _VISION_BLOCKED_TOOLS = _IMAGE_TOOLS | {
 # 回执 angle 按原角度透传。
 _POSE_ANGLE_VIEWS = {"current": "color", "front": "color", "side": "color", "top": "color",
                      "angle45": "color", "quad": "color"}
-# 上肢姿势精修（一期）：4 个只读 + 8 个候选写工具（含脚尖修正 set_toe_pose、整体初始姿势 set_initial_pose），全部薄转发到前端。
+# 上肢姿势精修（一期）：5 个只读（含 measure_hands 双手测量）+ 8 个候选写工具
+# （含脚尖修正 set_toe_pose、整体初始姿势 set_initial_pose），全部薄转发到前端。
 _POSE_REFINE_TOOLS = {
-    'describe_rig', 'analyze_pose', 'find_motion_events', 'compare_motion',
+    'describe_rig', 'analyze_pose', 'measure_hands', 'find_motion_events', 'compare_motion',
     'adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape', 'retime_body_part',
     'set_toe_pose', 'set_upper_body_pose', 'set_initial_pose',
 }
@@ -1919,6 +1939,8 @@ _REQUIRED = {
     # 上肢姿势精修（一期）：可选字段（pendingVersion / fade / threshold / x-y-z / preserveFrom / transitionFrames）不进 required。
     'describe_rig': ['target'],
     'analyze_pose': ['target', 'frames'],
+    'measure_hands': ['target', 'frame'],
+    'capture_hand_section': ['target', 'frame', 'side'],
     'find_motion_events': ['target', 'from', 'to', 'side'],
     'compare_motion': ['target', 'pendingVersion', 'frames'],
     'adjust_joint_pose': ['target', 'start', 'end', 'bone', 'axis', 'degrees'],
@@ -2055,6 +2077,25 @@ def _tool_schema(name: str, fields: dict[str, type]) -> dict[str, Any]:
         # preserveFrom 是目标时间线上的绝对帧号；transitionFrames 限定 3..60（默认自适应）。
         properties['preserveFrom'].update(minimum=0)
         properties['transitionFrames'].update(minimum=3, maximum=60)
+    if name == 'measure_hands':
+        # frame 为单帧非负整数；pairs 可选：1–45 个指对，每对恰为两个指指名（十指枚举）。
+        # 省略 pairs 时前端返回全部 45 对。仅本工具生效，不影响其他工具。
+        properties['frame'].update(minimum=0)
+        fingers = [f'{side}{finger}' for side in ('左', '右')
+                   for finger in ('拇指', '食指', '中指', '无名指', '小指')]
+        properties['pairs'].update(minItems=1, maxItems=45, items={
+            'type': 'array', 'minItems': 2, 'maxItems': 2,
+            'items': {'enum': fingers},
+        })
+    if name == 'capture_hand_section':
+        # 单只手单帧剖面：frame 非负整数；side 左/右；view 默认 both，scale 默认 normal。
+        # 枚举只属于本工具，不影响其他工具的 view/scale；本工具没有 angle，不以角度代替 view。
+        properties['frame'].update(minimum=0)
+        properties['side']['enum'] = ['左', '右']
+        properties['view']['enum'] = ['longitudinal', 'transverse', 'both']
+        properties['view']['default'] = 'both'
+        properties['scale']['enum'] = ['overview', 'normal', 'detail']
+        properties['scale']['default'] = 'normal'
     if 'peaks' in properties:
         properties['peaks']['additionalProperties'] = {'type': 'number', 'minimum': 0, 'maximum': 1}
     if 'operations' in properties:

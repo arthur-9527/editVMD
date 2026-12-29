@@ -514,6 +514,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
           case 'find_support_intervals':
           case 'describe_rig':
           case 'analyze_pose':
+          case 'measure_hands':
           case 'find_motion_events':
           case 'compare_motion':
           case 'spatial_proposal':
@@ -521,6 +522,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
           case 'motion_report':
           case 'capture_preview':
           case 'capture_pose_image':
+          case 'capture_hand_section':
           case 'capture_motion_sheet': {
             if (!engine) throw Error('模型未加载');
             if (capture.current) throw Error('正在采样，请等待或取消');
@@ -552,7 +554,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
                 setPending(drafts.current.pending);
                 return ok(result);
               }
-              if (poseReads.has(tool)) {
+              if (poseReads.has(tool) || tool==='capture_hand_section') {
                 if(!engine.getModelName()) throw Error('请先加载角色');
                 return ok(await inspectPose(tool,a,st,drafts.current,engine,check));
               }
@@ -1364,6 +1366,6 @@ const EDITOR_TOOLS = new Set([
   'refine_hands', 'import_capture', 'transfer_video_face',
   'get_model_info','list_bones','list_morphs','get_pose_at_frame','schedule_motion',
   'wrist_events','spatial_proposal','motion_report','inspect_motion','preview_motion','get_motion_reference',
-  'capture_pose_image','capture_motion_sheet','import_vmd_bytes','import_emotion_vmd_bytes',
+  'capture_pose_image','capture_hand_section','capture_motion_sheet','import_vmd_bytes','import_emotion_vmd_bytes',
   'generate_walk_cycle','generate_idle_breath','generate_motion','export_vmd',
 ]);

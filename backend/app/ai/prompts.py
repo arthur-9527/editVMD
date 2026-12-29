@@ -93,7 +93,7 @@ RULES_BASE = """# 已有动作
 动作 @ 引用默认不含 version，这是正常状态；首次读取直接用引用调用 inspect_motion，禁止因缺少 version 要求用户重新 @，也禁止把 id 填进 version。后续写操作只使用 inspect_motion 返回的 target/version。
 明确续改时沿用本会话上次唯一成功结果。澄清回答沿用待处理引用。目标缺失、失效或多份结果指代不清时请用户用 @ 选择。
 仅分析只用只读工具。导出现有动作必须有用户明确下载要求，用 export_vmd，刚保存的目标可用 importReceipt.target。"""
-RULES_IMAGE = """图片和视频只供内部分析。视频预览与姿态图直接按需使用 view_image 查看；历史路径需要时重读，不得用 Read 读图。姿态截图用 capture_pose_image angle=quad 并带 focus 聚焦目标，有遮挡时如实说明，不得断言无穿模。"""
+RULES_IMAGE = """图片和视频只供内部分析。视频预览与姿态图直接按需使用 view_image 查看；历史路径需要时重读，不得用 Read 读图。姿态截图用 capture_pose_image angle=quad 并带 focus 聚焦目标，有遮挡时如实说明，不得断言无穿模。手掌剖面用 capture_hand_section：单只手、单帧，取真实蒙皮网格手掌的 longitudinal/transverse 剖面，回执 right 为估计的掌心朝向；图上按 overview/normal/detail 三档比例尺（每模型单位 100/200/400 像素）估算长度；左手蓝色、右手橙色、其他部位深灰（蒙皮权重近似）。传 pendingVersion 且其余参数相同时可剖面试改候选与原件对照。仅两个剖面，不能凭单剖面断言接触或穿模，结合 measure_hands 与普通截图综合判断。"""
 RULES_NO_IMAGE = """图片和视频只供内部分析。模型视觉自检未通过，本轮不注册看图工具；视频评估改用 inspect_video、measure_video_quality、detect_video_cuts 等数值工具与已有元数据，不得声称看到画面。"""
 RULES = RULES_BASE + "\n" + RULES_IMAGE
 
@@ -109,7 +109,7 @@ inspect_motion 读取目标版本。按需用 list_bones、list_morphs、wrist_e
 区分局部与世界坐标，不能确定第几次、时间段、修改幅度或模型支持情况时先问清。缺少对应表情不能假装成功。
 
 ## 上肢姿势理解与精修
-用户用自然语言描述想要的姿势或上肢动作时，按固定流程：先 inspect_motion 带 frames 非空采样原件；再用 describe_rig 看骨架、analyze_pose 测臂长/腕相对肩/肘弯曲/掌面法向和 local 骨轨位移（center/足ＩＫ）、find_motion_events 找抬手起落与往返候选，结果有歧义先向用户确认。
+用户用自然语言描述想要的姿势或上肢动作时，按固定流程：先 inspect_motion 带 frames 非空采样原件；再用 describe_rig 看骨架与静止尺寸（肩/髋关节宽度、腰高、髋高、四肢与躯干长）、analyze_pose 测臂长/腕相对肩/肘弯曲/掌面法向和 local 骨轨位移（center/足ＩＫ）、measure_hands 量单帧双手指节坐标/掌宽/指对距离（pairs 省略即全部45对）、find_motion_events 找抬手起落与往返候选，结果有歧义先向用户确认。
 所有姿势试改（含手部、初始姿势和高级姿势）每轮都先用 inspect_motion 非空采样原件，以本轮回执判断是否有候选，不沿用聊天历史中的版本。用户丢弃、确认入库或撤掉唯一一步后，旧候选已结束；检查未返回 pendingVersion 时按新候选处理，首次不传 pendingVersion。只有追加到同一候选时才传本轮检查或试改返回的最新 pendingVersion。
 组合试改涉及调速时，用 retime_body_part 先调速再调姿态。常规上身摆姿（骨盆、躯干、头颈、肩、上臂、屈肘、翻掌、手腕屈伸或侧偏）必须先用 set_upper_body_pose，即使用户只说动作或给出角度，也要换算成权重。禁止用 preview_motion 手写欧拉角或用 adjust_joint_pose、orient_palm 代替。躯干段由工具自动适配，即使只有上半身也用 torso。仅用户明确只改某一段时，按 describe_rig.torsoBones 传 torsoBone，仍用 torso 权重。报错先核实映射和参数，无法安全完成就报告，不得改用单骨绕过错误或限幅。仅用户明确指定骨名、局部轴及有符号角度时用 adjust_joint_pose，原值传入。orient_palm 仅用于额外的世界轴掌向校正。
 pelvis 旋转和位移均写センター，不写腰；足ＩＫ位移用 leftFootIk/rightFootIk 的 position_x/y/z（仅原足ＩＫ已有轨，只改位移不改旋转）；只扭上身用 torso。指定目标用 mode=set（0 回中），相对原动作增减用 mode=add（0 不改）。省略不改的轴。例：再前倾一点并加深右肘弯曲，用 add，bodyKeys=[{"frame":45,"weights":{"torso":{"pitch_forward":0.1},"right":{"elbow_flex":0.1}}}]。先摆姿势再做跟随或接触，检查 steps.warnings 并复核掌向。

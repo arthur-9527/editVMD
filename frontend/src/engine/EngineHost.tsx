@@ -30,6 +30,7 @@ import {
 import type { CameraKeyframe, Clip, ModelRef, Quat4, Vec3Like } from "../doc/types.ts";
 import { withCameraPose, type CameraPoseLike } from "../ai/pose-camera.ts";
 import { EngineClipStore } from "./clip-store.ts";
+import { sectionMesh } from "./section-mesh.ts";
 import { getPreset, type LiveSettings } from "./render-presets.ts";
 import { applyLiveSettings, loadSettings } from "./render-settings.ts";
 import { hitTestBoneMarkers, type BoneMarkerPoint } from "../lib/bone-overlay.ts";
@@ -111,9 +112,11 @@ export interface EngineHostHandle {
    * 采样一帧。pose 给了就临时覆盖相机（仅色彩分支生效），finally 保证还原：
    * 截图失败也不留残相机。骨架坐标与视角无关，color 分支才需要相机正确。
    */
-  sampleFrame: (clip: Clip, frame: number, color?: boolean, pose?: CameraPoseLike | null) => {
+  sampleFrame: (clip: Clip, frame: number, color?: boolean, pose?: CameraPoseLike | null, handBones?: Int8Array) => {
     positions: Float32Array;
     evaluatedFrame: number;
+    /** 仅手掌剖面请求在同一次求值中读取蒙皮，普通采样不复制网格。 */
+    mesh?: ReturnType<typeof sectionMesh>;
     image?: HTMLCanvasElement;
     points?: ({x:number; y:number} | null)[];
   };
@@ -731,7 +734,7 @@ export default function EngineHost({ onReady, onStatus, onRaycast, onGizmoDrag }
           getRealBoneNames: () => getModel()?.getSkeleton().bones.map(b => b.name) ?? [],
           getCameraPose: () => engine.getCameraPose(),
           // 独立注册名，单帧同步借用模型，绝不跨 await 持有视口。
-          sampleFrame: (clip, frame, color, pose) => {
+          sampleFrame: (clip, frame, color, pose, handBones) => {
             const model = getModel();
             if (!model || !Number.isSafeInteger(frame) || frame < 0 || frame > clip.frameCount) {
               throw Error("没有模型或采样帧越界");
@@ -757,6 +760,7 @@ export default function EngineHost({ onReady, onStatus, onRaycast, onGizmoDrag }
               if (clock.animationName !== key || evaluatedFrame !== frame) throw Error("引擎未到达请求帧");
               const positions = Float32Array.from(boneMarkerPositions(model));
               if (!positions.length || !positions.every(Number.isFinite)) throw Error("骨架坐标无效");
+              if (handBones) return {positions, evaluatedFrame, mesh: sectionMesh(model, handBones)};
               if (!color) return {positions, evaluatedFrame};
               const image = document.createElement("canvas");
               const scale = Math.min(1, 960 / Math.max(canvas.width, canvas.height));

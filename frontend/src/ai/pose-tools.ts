@@ -4,6 +4,9 @@ import type { DraftSession } from '../doc/motion-draft.ts';
 import type { Edit } from '../doc/motion-edit.ts';
 import { resolveMotion, type MotionState, type MotionTarget } from '../doc/motion-target.ts';
 import { comparePose, findRaises, measurePose, poseEdit, poseRig } from '../doc/pose-refinement.ts';
+import { fingerPairs, measureHands, rigDimensions } from '../doc/pose-measurements.ts';
+import { handLabels, handSections, sectionOptions } from '../doc/hand-section.ts';
+import { sectionImage } from './hand-section-image.ts';
 import type { EngineHostHandle } from '../engine/EngineHost.tsx';
 
 export type PoseEngine=Pick<EngineHostHandle,'getSkeleton'|'getRealBoneNames'|'getBoneMap'|'sampleFrame'>&{getEngine?:()=>{getIKEnabled:()=>boolean}|null};
@@ -60,7 +63,32 @@ export function previewPose(tool:string,args:Args,st:MotionState,session:DraftSe
 export async function inspectPose(tool:string,args:Args,st:MotionState,session:DraftSession,engine:PoseEngine,check:()=>void) {
   const source=sourceOf(st,args),target=source.receipt;
   const model=poseRig(engine.getSkeleton(),engine.getRealBoneNames(),engine.getBoneMap()?.mapping);
-  if(tool==='describe_rig') return {target,...model.description};
+  if(tool==='describe_rig') return {target,...model.description,dimensions:rigDimensions(model.rig,model.index)};
+  if(tool==='measure_hands'||tool==='capture_hand_section') {
+    const {frame,pendingVersion}=args;
+    if(typeof frame!=='number'||!Number.isSafeInteger(frame)||frame<0) throw Error('请指定非负整数帧 frame');
+    let input:FrameSource=source;
+    if(pendingVersion!==undefined) {
+      const draft=pendingOf(session,source,pendingVersion);
+      if(!draft) throw Error('需要当前试改候选版本');
+      input=session.read(st,draft.receipt.draft);
+    }
+    check();
+    if(tool==='capture_hand_section') {
+      const options=sectionOptions(args);
+      const labels=handLabels(model);
+      const sample=sampleAt(input,frame,(clip,f)=>engine.sampleFrame(clip,f,false,null,labels));
+      if(!sample.mesh) throw Error('采样引擎未提供当前帧网格，不能生成掌心剖面');
+      const sections=handSections(sample.mesh,sample.positions,model.index,options);
+      const {image_base64,metadata}=sectionImage(sections,options,pendingVersion!==undefined);
+      check();
+      return {image_base64,note:JSON.stringify({target,pendingVersion,evaluatedFrame:sample.evaluatedFrame,...metadata})};
+    }
+    const pairs=fingerPairs(args.pairs);
+    const sample=sampleAt(input,frame,engine.sampleFrame);
+    return {target,pendingVersion,frame,evaluatedFrame:sample.evaluatedFrame,space:'world',
+      units:'模型单位；null 表示缺少可靠骨点或方向不确定',...measureHands(model.index,sample.positions,pairs)};
+  }
   const take=(r:FrameSource,frame:number)=>measurePose(model,sampleAt(r,frame,engine.sampleFrame).positions);
   // local 读数为 clip 骨轨平移（非引擎世界点）：null=无该骨轨，0=原位移；与 world 度量分开报告。
   const local=(r:FrameSource,frame:number)=>{
@@ -90,7 +118,7 @@ export async function inspectPose(tool:string,args:Args,st:MotionState,session:D
   }
   const {frames,pendingVersion}=args;
   if(!Array.isArray(frames)||!frames.length||frames.length>24) throw Error('请指定 1–24 帧');
-  const meta={target,pendingVersion,space:'world',units:'模型单位，角度为度；null 表示缺少可靠骨点',
+  const meta={target,pendingVersion,space:'world',units:'模型单位，地面 Y=0，角度为度；null 表示缺少可靠骨点',
     local:'clip 骨轨平移（center/leftFootIk/rightFootIk），模型单位；null 表示无该骨轨，0 表示原位移'};
   if(tool==='analyze_pose'&&pendingVersion===undefined) {
     for(const f of frames) sourceFrame(source,f);

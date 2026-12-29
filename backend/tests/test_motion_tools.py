@@ -201,3 +201,90 @@ class MotionTools(unittest.IsolatedAsyncioTestCase):
                 data = payload(await forward('capture_pose_image', {'view': 'side'}))
                 self.assertEqual(bridge.call.await_args.args[1]['view'], 'side')
                 self.assertNotIn('angle', data)
+
+    def test_hand_section_schema_required_and_defaults(self):
+        # 必需参数 target/frame/side；view/scale/pendingVersion 可选，与 measure_hands 同约定。
+        specs = {name: fields for name, _, fields in server.TOOL_SPECS}
+        schema = server._tool_schema('capture_hand_section', specs['capture_hand_section'])
+        self.assertEqual(schema['required'], ['target', 'frame', 'side'])
+        self.assertEqual(schema['properties']['target']['required'], ['kind', 'id'])
+        self.assertEqual(schema['properties']['frame'], {'type': 'integer', 'minimum': 0})
+        self.assertEqual(schema['properties']['side'], {'type': 'string', 'enum': ['左', '右']})
+        self.assertEqual(schema['properties']['view'],
+                         {'type': 'string', 'enum': ['longitudinal', 'transverse', 'both'],
+                          'default': 'both'})
+        self.assertEqual(schema['properties']['scale'],
+                         {'type': 'string', 'enum': ['overview', 'normal', 'detail'],
+                          'default': 'normal'})
+        self.assertNotIn('angle', schema['properties'])
+        # 枚举只属于本工具：其他工具的 view 不被加枚举，也没有 scale。
+        for name in ('capture_pose_image', 'capture_motion_sheet', 'measure_hands', 'wrist_events'):
+            other = server._tool_schema(name, specs[name])['properties']
+            self.assertNotIn('scale', other, name)
+            self.assertNotIn('enum', other.get('view', {}), name)
+
+    async def test_hand_section_forwards_verbatim_and_saves_image(self):
+        # 薄转发：frame/side/view/scale/pendingVersion 原样送达；回执只含路径+元数据+看图凭证。
+        import base64
+        import tempfile
+        from pathlib import Path
+        from app.config import settings
+        png = base64.b64encode(b'\x89PNG\r\n\x1a\n' + b'\x00' * 16).decode()
+        target = {'kind': 'clip', 'id': 'B', 'version': 'v1'}
+        note = {'side': '右', 'view': 'transverse', 'scale': 'detail', 'pendingVersion': 'pv1'}
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(settings, 'ai_workdir', Path(tmp)):
+                captured = {}
+                holder = {}
+
+                async def broadcast(event, data):
+                    captured['tool'] = data['tool']
+                    captured['args'] = data['args']
+                    holder['bridge'].resolve(data['request_id'], True,
+                                             {'image_base64': png, 'note': note})
+
+                bridge = server.ToolBridge(lambda: 'session', broadcast=broadcast, timeout=0.5)
+                holder['bridge'] = bridge
+                bridge.scope.begin(json.dumps([target]), '剖面')
+                forward = server.make_forward(bridge)
+                args = {'target': {'kind': 'clip', 'id': 'B'}, 'frame': 5, 'side': '右',
+                        'view': 'transverse', 'scale': 'detail', 'pendingVersion': 'pv1'}
+                result = await forward('capture_hand_section', args)
+                self.assertFalse(result.get('is_error'))
+                self.assertEqual(captured['tool'], EDITOR_PREFIX + 'capture_hand_section')
+                sent = captured['args']
+                self.assertEqual(sent['frame'], 5)
+                self.assertEqual(sent['side'], '右')
+                self.assertEqual(sent['view'], 'transverse')
+                self.assertEqual(sent['scale'], 'detail')
+                self.assertEqual(sent['pendingVersion'], 'pv1')
+                self.assertEqual(sent['target'], target)  # version 由 @ 引用补齐
+                data = payload(result)
+                self.assertTrue(data['path'].endswith('.png'))
+                self.assertIsInstance(data['image_ticket'], str)
+                self.assertEqual(data['side'], '右')
+                self.assertEqual(data['scale'], 'detail')
+                self.assertNotIn('image_base64', json.dumps(data))
+
+    async def test_hand_section_rejects_without_ref(self):
+        # 无 @ 引用：授权拒绝，不广播到前端。
+        holder = {}
+
+        async def broadcast(event, data):
+            holder['called'] = True
+
+        bridge = server.ToolBridge(lambda: 'session', broadcast=broadcast, timeout=0.5)
+        holder['bridge'] = bridge
+        forward = server.make_forward(bridge)
+        result = await forward('capture_hand_section',
+                               {'target': {'kind': 'clip', 'id': 'B'}, 'frame': 0, 'side': '左'})
+        self.assertTrue(result['is_error'])
+        self.assertIn('请用 @ 选择', result['content'][0]['text'])
+        self.assertNotIn('called', holder)
+
+    def test_hand_section_hidden_when_vision_unavailable(self):
+        # 视觉自检失败：不注册、不发放 CLI 名，提示也不提及该工具。
+        self.assertIn('capture_hand_section', server.image_tool_names())
+        self.assertIn('mcp__editvmd__capture_hand_section', server.mcp_tool_names())
+        self.assertIn('capture_hand_section', build_static_prefix())
+        self.assertNotIn('capture_hand_section', build_static_prefix(with_image_tools=False))

@@ -56,7 +56,7 @@ class VisionCheckHiding(unittest.TestCase):
     """模型视觉自检失败：提示改用无图工具稳定变体，看图工具不注册、不发放。"""
 
     IMAGE_TOOLS = frozenset({
-        'capture_pose_image', 'capture_motion_sheet',
+        'capture_pose_image', 'capture_motion_sheet', 'capture_hand_section',
         'make_contact_sheet', 'extract_video_frames', 'analyze_video_for_capture', 'view_image',
     })
 
@@ -65,7 +65,8 @@ class VisionCheckHiding(unittest.TestCase):
         blind = prompts.build_static_prefix(with_image_tools=False)
         self.assertNotEqual(normal, blind)
         # 失败变体全文不出现看图工具名，也不含旧的独立读图指引。
-        for name in ('view_image', 'make_contact_sheet', 'capture_pose_image', 'extract_video_frames'):
+        for name in ('view_image', 'make_contact_sheet', 'capture_pose_image', 'extract_video_frames',
+                     'capture_hand_section'):
             self.assertNotIn(name, blind)
         self.assertNotIn('独立读图', blind)
         # 正常变体去掉 vision_status，并给出 view_image / quad 姿态截图指引。

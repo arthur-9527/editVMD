@@ -13,9 +13,10 @@ from .video_input import VideoImages
 TARGET_TOOLS = frozenset({
     'inspect_motion', 'refine_hands', 'preview_motion', 'get_pose_at_frame', 'schedule_motion',
     'spatial_proposal', 'wrist_events', 'motion_report', 'capture_pose_image',
-    'capture_motion_sheet', 'export_vmd', 'transfer_video_face',
-    # 上肢姿势精修（一期）：统一 target，全部要求授权原 target（含脚尖修正 set_toe_pose、整体初始姿势 set_initial_pose）。
-    'describe_rig', 'analyze_pose', 'find_motion_events', 'compare_motion',
+    'capture_motion_sheet', 'capture_hand_section', 'export_vmd', 'transfer_video_face',
+    # 上肢姿势精修（一期）：统一 target，全部要求授权原 target（含双手测量 measure_hands、
+    # 脚尖修正 set_toe_pose、整体初始姿势 set_initial_pose）。
+    'describe_rig', 'analyze_pose', 'measure_hands', 'find_motion_events', 'compare_motion',
     'adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape', 'retime_body_part',
     'set_toe_pose', 'set_upper_body_pose', 'set_initial_pose',
     # 高级姿势（二期）：统一 target，全部要求授权原 target。

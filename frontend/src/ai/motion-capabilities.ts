@@ -25,7 +25,7 @@ export function checkMotionTool(tool: string, args: Record<string, unknown>, _wr
     throw Error('动作精修和 AI 文档写入已停用');
   }
   // 候选面板会采集原版/精修版图像；沿用精修预览和对照工具的采集权限。
-  if (!flags.visual_capture && (candidate || ['capture_pose_image', 'capture_motion_sheet', 'compare_motion'].includes(tool))) {
+  if (!flags.visual_capture && (candidate || ['capture_pose_image', 'capture_hand_section', 'capture_motion_sheet', 'compare_motion'].includes(tool))) {
     throw Error('图像采集已停用，请使用数值检查');
   }
   if (!flags.video_capture && tool === 'capture_preview') throw Error('视频采集已停用');

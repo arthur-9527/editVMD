@@ -16,6 +16,9 @@ import { motionRotationChannels, rotationChannels } from '../src/doc/upper-body-
 import { parseVmd, writeVmd } from '../src/io/vmd.ts';
 import { runReconstruction } from '../src/doc/motion-codec/reconstruction.ts';
 import { encodeMotionWeights } from '../src/doc/motion-codec/encoder.ts';
+import { poseRig } from '../src/doc/pose-refinement.ts';
+import { handLabels, handSections, sectionOptions } from '../src/doc/hand-section.ts';
+import { sectionMesh } from '../src/engine/section-mesh.ts';
 
 // 两个旋转之间的夹角（度），用于重建误差断言。
 const angleDeg = (a: Quat4, b: Quat4) =>
@@ -122,6 +125,45 @@ for (const [source,buffer] of sources) {
         assert.ok(report.orientation.every(x=>x.p95<=10));
       }
     }
+  });
+  // 掌心剖面：只在授权模型下注册；掌轴与轮廓必须随骨姿态更新。
+  if (source==='provided'&&process.env.MOTION_TEST_PMX) test(`${source} / PMX palm sections / 掌轴与剖面随骨更新`,t=>{
+    const pose=poseRig(rig.bones,bones.map(b=>b.name),mapping);
+    const labels=handLabels({rig:pose.rig,index:pose.index});
+    const options=sectionOptions({frame:0,side:'左'});
+    const at=(p:Float32Array,name:string)=>{
+      const i=3*bones.findIndex(b=>b.name===name);
+      assert.ok(i>=0,name);
+      return {x:p[i],y:p[i+1],z:p[i+2]};
+    };
+    const mid=(p:Float32Array,side:'左'|'右')=>{
+      const a=at(p,side+'手首'),b=at(p,side+'中指１');
+      return {x:(a.x+b.x)/2,y:(a.y+b.y)/2,z:(a.z+b.z)/2};
+    };
+    // sectionMesh 只在本次求值窗口内读取；转腕后必须重新取网格。
+    const sections=(positions:Float32Array)=>{
+      const mesh=sectionMesh(model,labels);
+      const check=(side:'左'|'右')=>{
+        const s=handSections(mesh,positions,pose.index,{...options,side});
+        const error=length(sub(s.origin,mid(positions,side)));
+        assert.ok(error<1e-5,`${side}掌心偏移 ${error}`);
+        const counts=s.panels.map(p=>p.lines.filter(l=>l.part===side).length);
+        assert.equal(counts.length,2);
+        assert.ok(counts.every(n=>n>0),`${side}手轮廓缺失 ${counts}`);
+        t.diagnostic(JSON.stringify({side,counts,error}));
+        return s;
+      };
+      return {left:check('左'),right:check('右')};
+    };
+    const first=sections(sample(emptyClip(),0).positions);
+    const clip=emptyClip();clip.frameCount=1;
+    clip.boneTracks['左手首']=[makeBoneKeyframe('左手首',0,{rotation:eulerDegToQuat(0,0,25)})];
+    const turned=sample(clip,0);
+    const second=sections(turned.positions);
+    assert.ok(length(sub(second.right.origin,first.right.origin))<1e-5);
+    const moved=Math.hypot(second.left.origin.x-first.left.origin.x,second.left.origin.y-first.left.origin.y,second.left.origin.z-first.left.origin.z);
+    assert.ok(moved>1e-4,String(moved));
+    t.diagnostic(JSON.stringify({originShift:moved,turnedLines:second.left.panels.map(p=>p.lines.length)}));
   });
   for (const [name,ir] of Object.entries(experiments)) test(`${source} PMX / ${name} / IK + VMD`,t=>{
     const {before,after,roundtrip,diagnostics}=runExperiment(ir,rig,sample);
