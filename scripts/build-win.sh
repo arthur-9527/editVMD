@@ -3,6 +3,13 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/desktop-env.sh"
 desktop_env
+dir_only=0
+for arg in "$@"; do
+  case $arg in
+    --dir-only) dir_only=1 ;;
+    *) fail "未知参数：$arg" ;;
+  esac
+done
 require bun pnpm python3 mountpoint sha256sum "$BIN/electron-builder"
 exec 8>"$STATE/build-win.lock"
 flock -n 8 || fail '已有 Windows 构建在运行'
@@ -66,7 +73,7 @@ WSLENV="${WSLENV:+$WSLENV:}EDITVMD_SOURCE/p" EDITVMD_SOURCE="$ROOT/backend" "${p
   if (!(Test-Path $py)) { uv venv --python 3.11 "$b\cp311"; if ($LASTEXITCODE) {exit $LASTEXITCODE} }
   uv pip install --python $py -r "$src\requirements-windows.txt"
   if ($LASTEXITCODE) {exit $LASTEXITCODE}
-  & $py -I -m PyInstaller --log-level WARN --noconfirm --workpath "$b\work" --distpath "$b\dist" "$src\desktop.spec"
+  & $py -I -m PyInstaller --clean --log-level WARN --noconfirm --workpath "$b\work" --distpath "$b\dist" "$src\desktop.spec"
   if ($LASTEXITCODE) {exit $LASTEXITCODE}
   $env:PATH="$env:SystemRoot\System32;$env:SystemRoot"
   & "$b\dist\editvmd-backend\editvmd-backend.exe" --self-test
@@ -82,7 +89,9 @@ export npm_config_offline=true COREPACK_ENABLE_NETWORK=0 CSC_IDENTITY_AUTO_DISCO
 node -e 'require("node:child_process").execFileSync("bun",["run","build:desktop"],{cwd:process.argv[1],stdio:"inherit"})' "$FRONT"
 stage=$(mktemp -d "$out/.build-XXXXXXXX")
 echo "[editVMD] 临时目录：$stage"
-"$BIN/electron-builder" --projectDir "$FRONT" --win dir nsis --x64 --publish never \
+targets=(dir)
+[[ $dir_only ]] || targets+=(nsis)
+"$BIN/electron-builder" --projectDir "$FRONT" --win "${targets[@]}" --x64 --publish never \
   --config.directories.output="$stage" --config.electronDist="$runtime" \
   --config.npmRebuild=false
 new="$stage/win-unpacked"
@@ -119,14 +128,17 @@ with (package / 'resources/app.asar').open('rb') as f:
         print('MATCH', name)
 PY
 setup="editVMD_Setup_$(node -p 'require(process.argv[1]).version' "$FRONT/package.json").exe"
-[[ -s $stage/$setup ]] || fail '缺少 NSIS 安装包'
+[[ $dir_only ]] || [[ -s $stage/$setup ]] || fail '缺少 NSIS 安装包'
 diff -qr "$STATE/windows/editvmd-backend" "$new/resources/editvmd-backend" || fail '后端资源不完整'
 WSLENV="${WSLENV:+$WSLENV:}EDITVMD_TEST_EXE/p" EDITVMD_TEST_EXE="$new/resources/editvmd-backend/editvmd-backend.exe" "${ps[@]}" -NoProfile -NonInteractive -Command '
   $ErrorActionPreference="Stop"
   $env:PATH="$env:SystemRoot\System32;$env:SystemRoot"
-  & $env:EDITVMD_TEST_EXE --self-test
-  exit $LASTEXITCODE
-' || fail '发布包自检失败'
+  $out = & $env:EDITVMD_TEST_EXE --self-test
+  $code = $LASTEXITCODE
+  foreach ($line in $out) { Write-Host $line }
+  if ($code -ne 0 -or ($out -join "`n") -notmatch "L1_DUAL_REFERENCE_OK") { exit 1 }
+  exit 0
+' || fail '发布包自检失败（退出非0或缺少 L1_DUAL_REFERENCE_OK）'
 # 只切换打包目录，不动 D:\editvmd 下的其他文件。保留旧目录以便回退。
 check_process no
 if [[ -e $target ]]; then
@@ -145,12 +157,14 @@ if ! mv -T -- "$new" "$target"; then
   fail '替换失败，请检查目录占用和备份'
 fi
 [[ -s $target/editVMD.exe && -s $target/resources/app.asar && -s $target/resources/editvmd-backend/editvmd-backend.exe ]] || fail '最终产物不完整'
-mkdir -p "$FRONT/release"
-for file in "$setup" "$setup.blockmap"; do
-  [[ -s $stage/$file ]] || continue
-  if [[ -e $FRONT/release/$file ]]; then cp -- "$FRONT/release/$file" "$stage/previous-$file"; fi
-  cp -- "$stage/$file" "$FRONT/release/$file.tmp"
-  mv -T -- "$FRONT/release/$file.tmp" "$FRONT/release/$file"
-done
-echo "安装包：$FRONT/release/$setup"
+if ! [[ $dir_only ]]; then
+  mkdir -p "$FRONT/release"
+  for file in "$setup" "$setup.blockmap"; do
+    [[ -s $stage/$file ]] || continue
+    if [[ -e $FRONT/release/$file ]]; then cp -- "$FRONT/release/$file" "$stage/previous-$file"; fi
+    cp -- "$stage/$file" "$FRONT/release/$file.tmp"
+    mv -T -- "$FRONT/release/$file.tmp" "$FRONT/release/$file"
+  done
+  echo "安装包：$FRONT/release/$setup"
+fi
 echo '免安装版已更新：D:\editvmd\win-unpacked\editVMD.exe（必须保留整个 win-unpacked 目录）'

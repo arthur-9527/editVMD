@@ -23,6 +23,29 @@ import { contentDigest, modelFingerprint } from "./fingerprints.ts";
 
 export type Origin = "uploaded" | "generated";
 
+/**
+ * 列表接口附带的 L1 分析摘要（后端 `asset_summaries` 的子集）。
+ *
+ * ★ 无索引行的资源没有这个对象（`analysis` 为 undefined/null）——
+ *   展示时必须按「待分析」兼容缺失，不能假设它一定存在。
+ */
+export interface VmdAnalysisSummary {
+  /** MOTION_INDEX_STATES 之一：pending/queued/extracting/analyzing/indexing/ready/partial/failed/unsupported/stale */
+  status: string;
+  revision: number;
+  segment_count: number;
+  /** 失败 / 部分完成的原因；悬停展示 */
+  error: string | null;
+  tags: string[] | null;
+  category: string | null;
+  /** 参考质量 0–100；`source === "program"` 时是程序估算值 */
+  quality: number | null;
+  /** text / vision / program；program = AI 不可用时的程序降级 */
+  source: string | null;
+  /** false = 用户已禁用该资源作为参考 */
+  reference_enabled: boolean | null;
+}
+
 export interface ModelAsset {
   id: string;
   name: string;
@@ -63,6 +86,8 @@ export interface VmdAsset {
   sha256: string | null;
   /** 服务端命中同 sha256 记录时为 true（没有重复写盘） */
   reused?: boolean;
+  /** L1 分析摘要；无索引行时缺失（展示为「待分析」） */
+  analysis?: VmdAnalysisSummary | null;
 }
 
 // ---------------------------------------------------------------- 模型

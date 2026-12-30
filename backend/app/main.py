@@ -79,10 +79,24 @@ async def lifespan(app: FastAPI):
     #   动作/表情生成走 text2motion，视频动捕走 motioncap（offline 模式）。
     _probe_remote_services()
 
+    # ★ L1 后台分析 worker：启动时 reconcile 自愈（含历史补建，重试有上限），
+    #   之后每 2s 串行轮询 queued 任务。失败只记日志，不阻断启动。
+    try:
+        from .motion_index import worker
+        await worker.start()
+    except Exception as exc:  # noqa: BLE001
+        log.warning('[motion] worker 启动失败：%s', type(exc).__name__)
+
     yield
     # 关闭时停掉所有 AI 会话（子进程），避免 uvicorn --reload 留下僵尸 CLI
     try:
         await ai_router.shutdown_manager()
+    except Exception:  # noqa: BLE001 - 收尾失败不应阻止退出
+        pass
+    # ★ 停 L1 worker（取消轮询任务并等待退出）。
+    try:
+        from .motion_index import worker
+        await worker.stop()
     except Exception:  # noqa: BLE001 - 收尾失败不应阻止退出
         pass
 

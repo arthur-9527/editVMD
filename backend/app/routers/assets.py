@@ -26,13 +26,14 @@ from sqlalchemy.orm import Session
 
 from ..config import settings
 from ..db import get_session
-from ..models import ModelAsset, VmdAsset
+from ..models import ModelAsset, MotionAssetIndex, MotionSegmentIndex, VmdAsset
 from ..schemas import (
     ModelAssetOut,
     ModelFilesOut,
     ModelUploadIn,
     Origin,
     StorageInfo,
+    VmdAnalysisOut,
     VmdAssetOut,
     VmdOverwriteIn,
     VmdRenameIn,
@@ -54,6 +55,8 @@ from ..storage import (
 )
 from ..upload_identity import lock_upload, package_digest
 from ..vmd_meta import parse_vmd_meta
+from ..motion_index import catalog, records
+from ..motion_index.service import asset_summaries
 
 router = APIRouter(prefix="/api", tags=["assets"])
 
@@ -285,6 +288,7 @@ def upload_vmd(payload: VmdUploadIn, session: Session = Depends(get_session)) ->
         sha256=digest,
     )
     session.add(asset)
+    catalog.mark_changed(session, asset.id)  # 与资产写入同事务入队 L1 分析
     session.commit()
     return _vmd_out(asset)
 
@@ -300,7 +304,9 @@ def save_vmd(payload: VmdSaveIn, session: Session = Depends(get_session)) -> Vmd
     # 「保存到系统」也可能反复保存同一份未改动的动作 —— 内容相同就不必再存一份。
     # ★ 但「改名另存」必须真的产生新文件（force_new）：内容可能没变，
     #   若复用旧记录，用户起的新名字会被静默丢掉。
-    digest = payload.sha256 or hashlib.sha256(data).hexdigest()
+    # ★ 一律按真实字节算哈希：客户端给的 sha256 可能与实际内容不符，
+    #   信任它会让查重命中错误记录、L1 索引与内容错配。
+    digest = hashlib.sha256(data).hexdigest()
     if not payload.force_new:
         existing = session.scalars(
             select(VmdAsset).where(VmdAsset.sha256 == digest)
@@ -325,6 +331,7 @@ def save_vmd(payload: VmdSaveIn, session: Session = Depends(get_session)) -> Vmd
         sha256=digest,
     )
     session.add(asset)
+    catalog.mark_changed(session, asset.id)  # 与资产写入同事务入队 L1 分析
     session.commit()
     return _vmd_out(asset)
 
@@ -363,11 +370,31 @@ def overwrite_vmd(
     asset.frame_count = payload.frame_count if payload.frame_count is not None else meta["frame_count"]
     asset.bone_count = payload.bone_count if payload.bone_count is not None else meta["bone_count"]
     asset.morph_count = payload.morph_count if payload.morph_count is not None else meta["morph_count"]
-    asset.sha256 = payload.sha256 or hashlib.sha256(data).hexdigest()
+    # ★ 同上：覆盖后的 sha256 必须来自真实字节，否则 L1 索引按错误哈希失效/复用
+    asset.sha256 = hashlib.sha256(data).hexdigest()
     # 用户编辑后保存的产物一律算「系统生成」
     asset.origin = "generated"
 
+    # 失效前记下旧 generation 目录：提交成功后只回收它们，不碰新任务
+    idx = session.get(MotionAssetIndex, asset_id)
+    stale_generations: set[int] = set()
+    if idx is not None:
+        stale_generations.add(idx.generation)
+        stale_generations.update(
+            session.scalars(
+                select(MotionSegmentIndex.generation).where(
+                    MotionSegmentIndex.asset_id == asset_id)
+            )
+        )
+
+    job = catalog.mark_changed(session, asset.id)  # 内容变了：升 generation 重新入队
     session.commit()
+    if job is not None:  # 未真正失效（同 hash 复用）时不动任何派生目录
+        for generation in stale_generations:
+            try:
+                records.discard(asset_id, generation)
+            except (PathEscapeError, OSError):
+                pass  # 回收失败不影响保存结果；残留目录留待人工 / reconcile 处理
     return _vmd_out(asset)
 
 
@@ -388,6 +415,9 @@ def rename_vmd(
     if asset is None:
         raise HTTPException(404, "VMD 不存在")
     asset.name = payload.name
+    idx = session.get(MotionAssetIndex, asset_id)
+    if idx is not None:
+        idx.revision += 1  # 元数据变化：递增索引 revision（内容哈希不动）
     session.commit()
     return _vmd_out(asset)
 
@@ -401,7 +431,16 @@ def list_vmd(
     if origin is not None:
         stmt = stmt.where(VmdAsset.origin == origin)
     rows = session.scalars(stmt).all()
-    return [_vmd_out(r) for r in rows]
+    # ★ 一次批量取 L1 分析摘要（以 asset_id 为键）；无索引行的资源不在 map 里
+    summaries = asset_summaries(session, [r.id for r in rows])
+    out = []
+    for r in rows:
+        item = _vmd_out(r)
+        summary = summaries.get(r.id)
+        if summary is not None:
+            item.analysis = VmdAnalysisOut.model_validate(summary)
+        out.append(item)
+    return out
 
 
 @router.get("/vmd/{asset_id}/raw")
@@ -423,6 +462,11 @@ def remove_vmd(asset_id: str, session: Session = Depends(get_session)) -> dict:
         raise HTTPException(404, "VMD 不存在")
     rel = asset.rel_path
     session.delete(asset)
+    catalog.remove_asset(session, asset_id)  # 同事务删掉四张索引表行
     session.commit()
     delete_vmd(rel)
+    try:
+        records.discard(asset_id)  # 只清本资源的派生目录，不遍历 storage
+    except PathEscapeError:
+        pass  # symlink / 越权目录不动，留给人工处理
     return {"ok": True}

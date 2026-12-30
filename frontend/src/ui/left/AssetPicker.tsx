@@ -20,6 +20,7 @@ import {
   uploadModelFolder,
   uploadVmd,
   type ModelAsset,
+  type VmdAnalysisSummary,
   type VmdAsset,
 } from "../../io/assets.ts";
 import { fmtBytes } from "../../io/api.ts";
@@ -27,6 +28,37 @@ import { cn } from "../cn.ts";
 
 type Tab = "models" | "vmd" | "videos";
 const stateLabels = { queued: "待动捕", converting: "转换中", ready: "已生成动作", failed: "动捕失败" };
+
+/** L1 分析状态的中文展示（MOTION_INDEX_STATES 全覆盖；未知状态回退原文） */
+const analysisStates: Record<string, { label: string; cls: string }> = {
+  pending: { label: "待分析", cls: "bg-white/[0.08] text-dim" },
+  queued: { label: "排队", cls: "bg-white/[0.08] text-dim" },
+  extracting: { label: "提取中", cls: "bg-accent/15 text-accent" },
+  analyzing: { label: "分析中", cls: "bg-accent/15 text-accent" },
+  indexing: { label: "建索引中", cls: "bg-accent/15 text-accent" },
+  ready: { label: "已分析", cls: "bg-ok/15 text-ok" },
+  partial: { label: "已提取待 AI", cls: "bg-warn/15 text-warn" },
+  failed: { label: "失败", cls: "bg-danger/15 text-danger" },
+  unsupported: { label: "不支持", cls: "bg-white/[0.08] text-dim" },
+  stale: { label: "已过期", cls: "bg-warn/15 text-warn" },
+};
+/** 在办状态（排队 / 运行中 / 过期待重排）：存在其一才轮询 VMD 列表 */
+const ACTIVE_ANALYSIS = new Set(["pending", "queued", "extracting", "analyzing", "indexing", "stale"]);
+
+/** 悬停提示：失败原因优先，其次分类 / 来源 / 禁用 / 标签 */
+function analysisHint(a: VmdAnalysisSummary): string {
+  const parts: string[] = [];
+  if (a.error) parts.push(a.error);
+  if (a.category) parts.push(`分类：${a.category}`);
+  if (a.source) {
+    parts.push(a.source === "program" ? "来源：程序估算"
+      : a.source === "vision" ? "来源：AI 看图"
+      : a.source === "text" ? "来源：AI 文本" : `来源：${a.source}`);
+  }
+  if (a.reference_enabled === false) parts.push("已禁用：不作为参考");
+  if (a.tags?.length) parts.push(`标签：${a.tags.join("、")}`);
+  return parts.join(" · ");
+}
 
 export interface AssetPickerProps {
   open: boolean;
@@ -125,6 +157,28 @@ export function AssetPicker({
     }, 3000);
     return () => { cancelled = true; window.clearTimeout(timer); };
   }, [open, tab, videos, pending, loading]);
+
+  // ★ 窗口可见性：后台标签页不轮询
+  const [visible, setVisible] = useState(() => document.visibilityState === "visible");
+  useEffect(() => {
+    const onChange = () => setVisible(document.visibilityState === "visible");
+    document.addEventListener("visibilitychange", onChange);
+    return () => document.removeEventListener("visibilitychange", onChange);
+  }, []);
+
+  // ★ 仅在「窗口可见 且 有分析任务在办」时轮询 VMD 列表（3s 一轮）：
+  //   串行定时防重叠；卸载 / 切 tab / 关弹窗时经 cancelled 丢弃在途过期响应；
+  //   全部到达终态（ready/partial/failed/unsupported）后自动停止。只刷 VMD，不动模型 / 视频 / L2 / L3。
+  useEffect(() => {
+    if (!open || tab !== "vmd" || pending || loading || !visible) return;
+    if (!vmd.some(a => a.analysis && ACTIVE_ANALYSIS.has(a.analysis.status))) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      listVmd().then(rows => { if (!cancelled) setVmd(rows); })
+        .catch(err => { if (!cancelled) setError(String(err)); });
+    }, 3000);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [open, tab, vmd, pending, loading, visible]);
 
   useEffect(() => {
     if (selected && !pending) selectedRow.current?.scrollIntoView({ block: "nearest" });
@@ -364,6 +418,34 @@ export function AssetPicker({
                   <span className="shrink-0 font-mono text-[10px] tabular-nums text-faint">
                     {asset.frame_count ?? 0} 帧 · {fmtBytes(asset.size_bytes)}
                   </span>
+                  {asset.analysis ? (
+                    <span className="flex shrink-0 items-center gap-1.5 text-[10px] text-faint" title={analysisHint(asset.analysis)}>
+                      <span
+                        className={cn(
+                          "rounded-full px-1.5 py-px font-mono text-[9.5px]",
+                          analysisStates[asset.analysis.status]?.cls ?? "bg-white/[0.08] text-dim",
+                        )}
+                      >
+                        {analysisStates[asset.analysis.status]?.label ?? asset.analysis.status}
+                      </span>
+                      {asset.analysis.segment_count > 0 && (
+                        <span className="tabular-nums">{asset.analysis.segment_count} 段</span>
+                      )}
+                      {asset.analysis.quality != null && (
+                        <span className="tabular-nums">
+                          质量 {asset.analysis.quality}{asset.analysis.source === "program" ? "（估算）" : ""}
+                        </span>
+                      )}
+                      {asset.analysis.reference_enabled === false && <span className="text-dim">禁用</span>}
+                      {asset.analysis.tags?.length ? (
+                        <span className="max-w-[72px] truncate">
+                          {asset.analysis.tags.slice(0, 2).join("、")}{asset.analysis.tags.length > 2 ? "…" : ""}
+                        </span>
+                      ) : null}
+                    </span>
+                  ) : (
+                    <span className="shrink-0 font-mono text-[9.5px] text-faint" title="尚未建立 L1 索引">待分析</span>
+                  )}
                   <button
                     type="button"
                     title={vmdMode === "library" ? "加入动作库" : "打开这份动作"}

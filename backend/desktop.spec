@@ -28,6 +28,7 @@ a = Analysis([str(root / 'desktop.py')], pathex=[str(root)],
              hiddenimports=['sqlalchemy.dialects.sqlite', 'uvicorn.logging',
                             'uvicorn.loops.asyncio', 'uvicorn.protocols.http.h11_impl',
                             'uvicorn.lifespan.on', 'anyio._backends._asyncio',
+                            'app.motion_index.extract', 'app.motion_index.service', 'app.motion_index.worker',
                             'onnxruntime', 'tokenizers', 'scipy.special', 'encodings.cp932'],
              excludes=['jax', 'jaxlib', 'torch', 'tensorflow', 'IPython', 'tkinter'])
 pyz = PYZ(a.pure)

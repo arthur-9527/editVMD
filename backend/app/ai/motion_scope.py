@@ -96,8 +96,9 @@ class MotionScope:
         self.sampled = set()
         self.without_candidate: set[tuple[str, str]] = set()
         self.download = False
-        # 本轮参考凭证：get_motion_reference(source=local) 成功且含可用动作键才发放 referenceId。
-        # begin() 每轮清空以切断上轮回执；分页结果读完最后一页才 valid=True。
+        # 本轮参考凭证：get_motion_reference(source=local) 双路（小模型 / 存盘索引 L1）成功
+        # 且含可用动作键才发放 referenceId。begin() 每轮清空以切断上轮回执；
+        # 小模型路分页读完最后一页才 valid=True，存盘索引路凭证即时生效并携带 storage 绑定供创作时复核。
         # 纯表情、视频、失败与空数据不发放，不能作为身体生成的参考。
         self.motion_refs: dict[str, dict] = {}
         self._ref_cursor: dict[str, str] = {}  # 分页 cursor → referenceId

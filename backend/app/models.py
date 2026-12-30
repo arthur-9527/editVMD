@@ -26,6 +26,7 @@ from sqlalchemy import (
     JSON,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -328,4 +329,135 @@ class AiMessage(Base):
 
     __table_args__ = (
         Index("ix_ai_messages_session_created", "session_id", "created_at"),
+    )
+
+
+# ---------------------------------------------------------------- L1 动作离线分析索引
+#
+# ★ 四张新表全部由 `create_all` 建出（不 ALTER 任何既有表）。
+#   派生文件落 storage/motion_index/<asset_id>/<generation>/，DB 只存状态与
+#   相对路径；写入顺序永远是「先文件后 DB」，失败不留脏行。
+
+MOTION_INDEX_STATES = (
+    "pending", "queued", "extracting", "analyzing", "indexing",
+    "ready", "partial", "failed", "unsupported", "stale",
+)
+MOTION_JOB_STAGES = ("extract", "semantic", "index")
+MOTION_JOB_STATUSES = ("queued", "running", "ready", "partial", "failed", "unsupported", "cancelled")
+
+
+class MotionAssetIndex(Base):
+    """一份 VMD 的 L1 分析索引状态（与 `VmdAsset` 1:1）。
+
+    state 取值见 MOTION_INDEX_STATES；`generation` 随内容变化自增，
+    派生文件按 generation 分目录，旧 generation 的文件由 cleanup 回收。
+    `source_sha256` 是最近一次成功分析时的内容哈希（去重 / stale 判定依据）。
+    """
+
+    __tablename__ = "motion_asset_index"
+
+    asset_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("vmd_assets.id", ondelete="CASCADE"), primary_key=True
+    )
+    generation: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    state: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    source_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    summary: Mapped[dict] = mapped_column(JSON_TYPE, nullable=False, default=dict)
+    segment_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_now, onupdate=_now, nullable=False
+    )
+
+
+class MotionSegmentIndex(Base):
+    """一条已分析段的元信息（段本体 JSON / JPEG 在磁盘，这里只存指针）。
+
+    segment_id 形如 's0001'；(asset_id, generation, segment_id) 唯一，
+    重跑同一 generation 时按该键覆盖（UPSERT），不产生重复行。
+    """
+
+    __tablename__ = "motion_segment_index"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    asset_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("vmd_assets.id", ondelete="CASCADE"), nullable=False
+    )
+    generation: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    segment_id: Mapped[str] = mapped_column(String(16), nullable=False)
+    start_frame: Mapped[int] = mapped_column(Integer, nullable=False)
+    end_frame: Mapped[int] = mapped_column(Integer, nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    features: Mapped[dict] = mapped_column(JSON_TYPE, nullable=False, default=dict)
+    analysis: Mapped[dict] = mapped_column(JSON_TYPE, nullable=False, default=dict)
+    search_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # 相对 storage 根：motion_index/<asset_id>/<generation>/<segment_id>.{json,jpg}
+    json_rel_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    sheet_rel_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("asset_id", "generation", "segment_id", name="uq_motion_segment"),
+        Index("ix_motion_segment_asset", "asset_id", "generation"),
+    )
+
+
+class MotionAnalysisJob(Base):
+    """分析任务队列（一行 = 一个 (asset, generation, stage) 任务）。
+
+    status 取值见 MOTION_JOB_STATUSES；stage 见 MOTION_JOB_STAGES。
+    `attempts` 支持重试上限；reconcile() 把崩溃遗留的 running 任务回收。
+    """
+
+    __tablename__ = "motion_analysis_jobs"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    asset_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("vmd_assets.id", ondelete="CASCADE"), nullable=False
+    )
+    generation: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    stage: Mapped[str] = mapped_column(String(16), nullable=False, default="extract")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
+    mode: Mapped[str] = mapped_column(String(16), nullable=False, default="full")
+    options: Mapped[dict] = mapped_column(JSON_TYPE, nullable=False, default=dict)
+    progress: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    batch_id: Mapped[str] = mapped_column(String(32), nullable=False, default=_uuid)
+    source_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_now, onupdate=_now, nullable=False
+    )
+
+    __table_args__ = (
+        Index("ix_motion_job_status", "status"),
+        Index("ix_motion_job_asset", "asset_id", "generation"),
+        Index("ix_motion_job_batch", "batch_id"),
+    )
+
+
+class MotionMetadataOverride(Base):
+    """用户元数据覆盖：**历史追加**，无唯一约束（同一 (asset, segment) 可多条）。
+
+    segment_id 为空串表示整份覆盖；读取时按 created_at 取最新一条。
+    """
+
+    __tablename__ = "motion_metadata_overrides"
+
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
+    asset_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("vmd_assets.id", ondelete="CASCADE"), nullable=False
+    )
+    segment_id: Mapped[str] = mapped_column(String(16), nullable=False, default="")
+    patch: Mapped[dict] = mapped_column(JSON_TYPE, nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, nullable=False)
+
+    __table_args__ = (
+        Index("ix_motion_override_asset", "asset_id"),
     )

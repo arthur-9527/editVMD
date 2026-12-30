@@ -87,6 +87,21 @@ def self_test(root: Path, samples: list[Path]) -> None:
         if not meta['bone_count']:
             raise RuntimeError('No captured bones')
         print('Capture:', meta, 'tracks:', len({data[i:i+15] for i in range(54, 54 + 111 * meta['bone_count'], 111)}))
+    # 新版能力自检：旧构建缓存可能缺 service/worker 与六个 L1 工具，逐项验证后打印唯一标记。
+    from app.ai.tools import server
+    from app.motion_index import references, service, worker
+    six = {'get_motion_index_status', 'list_storage_vmd', 'inspect_storage_vmd',
+           'view_storage_motion', 'reanalyze_storage_vmd', 'update_storage_vmd_info'}
+    specs = {name: fields for name, _, fields in server.TOOL_SPECS}
+    missing = six - specs.keys()
+    if missing:
+        raise RuntimeError(f'Missing motion index tools in TOOL_SPECS: {sorted(missing)}')
+    absent = {f'mcp__{server.MCP_SERVER_NAME}__{name}' for name in six} - set(server.mcp_tool_names())
+    if absent:
+        raise RuntimeError(f'mcp_tool_names missing motion index tools: {sorted(absent)}')
+    for name in sorted(six):
+        server._tool_schema(name, specs[name])
+    print('L1_DUAL_REFERENCE_OK')
     print('editVMD backend self-test OK')
 
 

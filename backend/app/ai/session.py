@@ -178,7 +178,7 @@ class AISession:
         except Exception as exc:  # noqa: BLE001 - 目录建不出也不阻断连接
             log.warning("[ai] 创建会话目录失败 %s: %s", self.session_id, exc)
 
-        exclude = self._hidden_image_tools()
+        exclude = self._excluded_tools()
         self._image_tools_active = not exclude
         opts = opt.build_options(
             resume=self._resume,
@@ -216,6 +216,14 @@ class AISession:
             return model_check.state(opt.settings).get('status') == 'failed'
         except Exception:  # noqa: BLE001 - 状态读不出按未失败处理
             return False
+
+    def _excluded_tools(self) -> frozenset[str]:
+        """在构造 MCP、授权白名单和提示词之前，统一处理编辑器和存盘视觉能力。"""
+        hidden = self._hidden_image_tools()
+        if not hidden:
+            return frozenset()
+        from .tools.server import STORAGE_IMAGE_TOOLS
+        return hidden | STORAGE_IMAGE_TOOLS
 
     def _hidden_image_tools(self) -> frozenset[str]:
         """视觉自检失败时不注册的看图工具名；否则为空。"""
