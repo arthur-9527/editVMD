@@ -24,6 +24,10 @@ test('同名视频与动作混合引用，状态变化保持绑定，删除或�
   assert.deepEqual(JSON.parse(context).map(t => t.id), [videos[1].id, 'c']);
   assert.throws(() => referenceContext(next, moved, [fresh[0], motion]));
   assert.throws(() => referenceContext(text, [], [...choices, motion]));
+  assert.throws(() => referenceContext('@视频:test 这个视频能看到吗', [], []));
+  assert.equal(referenceContext('@', [], []), '');
+  assert.equal(referenceContext('怎么老是 @ 过期', [], [...choices, motion]), '');
+  assert.equal(referenceContext('联系 a@b.com 看看 @，没问题', [], [...choices, motion]), '');
 });
 
 test('视频表情按动作时长映射并保留峰值、骨骼与其他表情', () => {

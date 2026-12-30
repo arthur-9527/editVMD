@@ -19,7 +19,7 @@
 * `/raw` 支持 HTTP Range（206），否则浏览器 `<video>` 无法 seek，
   历史视频会出现长时间黑屏 / 卡顿。
 
-上传用 JSON + base64（沿用项目惯例，本机无 python-multipart）。
+上传优先使用二进制流，兼容旧版 JSON + base64。
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Iterator
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -40,10 +41,13 @@ from sqlalchemy.orm import Session
 from ..config import settings
 from ..db import SessionLocal, get_session
 from ..models import VideoAsset
+from ..upload_identity import lock_upload
+from ..storage import sha256_of
 from ..schemas import VideoAssetOut, VideoUploadIn
 from ..storage import (
     PathEscapeError,
     capture_action_path,
+    capture_video_path,
     capture_video_rel_path,
     delete_capture_action,
     delete_capture_video,
@@ -200,6 +204,24 @@ def ranged_video_response(path: Path, request: Request) -> Response:
 # ---------------------------------------------------------------- 列表 / 预览
 
 
+@router.get("/capture/videos/lookup")
+def lookup_video(sha256: str, session: Session = Depends(get_session)) -> VideoAssetOut | None:
+    rows = session.scalars(select(VideoAsset).where(
+        VideoAsset.session_id.is_(None), VideoAsset.origin == 'uploaded', VideoAsset.sha256 == sha256,
+    ).order_by(VideoAsset.created_at.desc())).all()
+    # 历史重复项优先选有动作的，其次选转换中的，不改已有引用。
+    def priority(row: VideoAsset) -> int:
+        if row.status == 'ready' and _capture_action_file(row.id):
+            return 0
+        return 1 if row.status == 'converting' else 2
+
+    for row in sorted(rows, key=priority):
+        path = _capture_video_file(row)
+        if path and sha256_of(path) == sha256:
+            return _out(row).model_copy(update={'reused': True})
+    return None
+
+
 @router.get("/capture/videos", response_model=list[VideoAssetOut])
 def list_videos(session: Session = Depends(get_session)) -> list[VideoAssetOut]:
     """只列**参考视频窗口上传**的视频；AI 生成的视频不在此列。"""
@@ -217,6 +239,7 @@ def list_videos(session: Session = Depends(get_session)) -> list[VideoAssetOut]:
             row.status = "queued"
             row.frame_count = None
             row.error = None
+            row.warning = None
             changed = True
     if changed:
         session.commit()
@@ -271,30 +294,78 @@ def upload_video(payload: VideoUploadIn, session: Session = Depends(get_session)
     if not data:
         raise HTTPException(400, "空视频")
 
-    size_mb = len(data) / (1024 * 1024)
-    if size_mb > settings.video_max_mb:
-        raise HTTPException(400, f"视频过大（{size_mb:.0f}MB > {settings.video_max_mb}MB）")
-    if payload.duration_ms and payload.duration_ms > settings.video_max_seconds * 1000:
-        raise HTTPException(400, f"视频过长（超过 {settings.video_max_seconds}s）")
+    _check_limits(len(data), payload.duration_ms)
+    return _store_video(session, payload.name, payload.duration_ms, len(data), hashlib.sha256(data).hexdigest(), data)
 
+
+def _check_limits(size: int, duration_ms: int | None) -> None:
+    if size > settings.video_max_mb * 1024 * 1024:
+        raise HTTPException(400, f"视频大小不能超过 {settings.video_max_mb} MiB")
+    if duration_ms is not None and duration_ms > settings.video_max_seconds * 1000:
+        raise HTTPException(400, f"视频时长不能超过 {settings.video_max_seconds} 秒")
+
+
+@router.post("/capture/videos/upload-binary", response_model=VideoAssetOut)
+async def upload_binary(request: Request, name: str = "", duration_ms: int | None = None,
+                        session: Session = Depends(get_session)) -> VideoAssetOut:
+    _check_limits(int(request.headers.get("content-length", "0")), duration_ms)
+    folder = settings.capture_videos_dir
+    folder.mkdir(parents=True, exist_ok=True)
+    temp = folder / f"{uuid.uuid4().hex}.part"
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with temp.open("xb") as stream:
+            async for chunk in request.stream():
+                size += len(chunk)
+                _check_limits(size, duration_ms)
+                digest.update(chunk)
+                await run_in_threadpool(stream.write, chunk)
+        if not size:
+            raise HTTPException(400, "空视频")
+        return await run_in_threadpool(_store_video, session, name, duration_ms, size, digest.hexdigest(), temp)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _store_video(session: Session, name: str | None, duration_ms: int | None, size: int,
+                 digest: str, data: bytes | Path) -> VideoAssetOut:
+    if isinstance(data, Path) and not (duration_ms and duration_ms > 0):
+        from ..media.contact_sheet import open_video
+        try:
+            with open_video(data) as (_, info):
+                duration_ms = info['duration_ms']
+        except Exception as exc:
+            raise HTTPException(400, "无法读取视频时长，请检查视频格式") from exc
+        _check_limits(size, duration_ms)
+    lock_upload(session, digest)
+    existing = lookup_video(digest, session)
+    if existing:
+        return existing
     asset_id = uuid.uuid4().hex
-    write_capture_video(asset_id, data)
-    digest = hashlib.sha256(data).hexdigest()
-    name = (payload.name or "").strip() or f"参考视频 {asset_id[:6]}"
+    name = (name or "").strip() or f"参考视频 {asset_id[:6]}"
 
     asset = VideoAsset(
         id=asset_id,
         name=name,
         origin="uploaded",
         rel_path=capture_video_rel_path(asset_id),
-        size_bytes=len(data),
-        duration_ms=payload.duration_ms,
+        size_bytes=size,
+        duration_ms=duration_ms,
         status="queued",
         sha256=digest,
     )
-    session.add(asset)
-    session.commit()
-    log.info("[media] 上传参考视频 %s (%d KB)", asset_id, len(data) // 1024)
+    if isinstance(data, Path):
+        data.replace(capture_video_path(asset_id))
+    else:
+        write_capture_video(asset_id, data)
+    try:
+        session.add(asset)
+        session.commit()
+    except Exception:
+        capture_video_path(asset_id).unlink(missing_ok=True)
+        raise
+    log.info("[media] 上传参考视频 %s (%d KB)", asset_id, size // 1024)
     return _out(asset)
 
 
@@ -312,6 +383,7 @@ def _run_convert(video_id: str) -> None:
         if path is None:
             asset.status = "failed"
             asset.error = "视频文件已丢失"
+            asset.warning = None
             session.commit()
             return
         try:
@@ -320,12 +392,14 @@ def _run_convert(video_id: str) -> None:
         except MediaError as exc:
             asset.status = "failed"
             asset.error = str(exc)
+            asset.warning = None
             session.commit()
             log.warning("[media] 转换失败 %s: %s", video_id, exc)
             return
         except Exception as exc:  # noqa: BLE001
             asset.status = "failed"
             asset.error = f"转换异常：{exc}"
+            asset.warning = None
             session.commit()
             log.exception("[media] 转换异常 %s", video_id)
             return
@@ -335,6 +409,8 @@ def _run_convert(video_id: str) -> None:
 
         asset.status = "ready"
         asset.error = None
+        # ★ 转换成功的非致命提示（表情合并降级等）随产物落库，供前端展示
+        asset.warning = result.get("warning")
         asset.frame_count = result["frame_count"]
         # ★ vmd_asset_id 保持 null（生成物不落 storage/vmd，只旁挂字节）
         session.commit()
@@ -354,6 +430,7 @@ def convert_video(video_id: str, session: Session = Depends(get_session)) -> dic
 
     asset.status = "converting"
     asset.error = None
+    asset.warning = None
     session.commit()
 
     # 后台线程异步跑（动捕 1~3 分钟 + 转换十几秒），接口立即返回。
@@ -385,6 +462,7 @@ def discard_generated_action(video_id: str, session: Session = Depends(get_sessi
 
     asset.status = "queued"
     asset.error = None
+    asset.warning = None
     asset.frame_count = None
     asset.vmd_asset_id = None
     session.commit()
@@ -400,6 +478,8 @@ def delete_video_asset(video_id: str, session: Session = Depends(get_session)) -
     """删除视频，并**连带删除**它生成的动作文件。"""
     asset = _get_capture_video(session, video_id)
 
+    if asset.status == 'converting':
+        raise HTTPException(409, '视频正在转换，完成后才能删除')
     rel_video = asset.rel_path
     had_action = _capture_action_file(video_id) is not None
 
@@ -409,6 +489,10 @@ def delete_video_asset(video_id: str, session: Session = Depends(get_session)) -
     delete_capture_video(rel_video)
     delete_capture_action(video_id)
     delete_legacy_media_file(legacy_action_rel_path(video_id))
+    fixed_video_root = settings.capture_videos_dir.parent / video_id
+    if fixed_video_root.is_dir() and not fixed_video_root.is_symlink():
+        import shutil
+        shutil.rmtree(fixed_video_root, ignore_errors=True)
     legacy_video = legacy_media_video_path(video_id)
     if legacy_video.is_file():
         legacy_video.unlink(missing_ok=True)

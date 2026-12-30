@@ -48,6 +48,14 @@ class Settings(BaseSettings):
     # 也可用 EDITVMD_POSE_PATH 覆盖（Docker / 自定义资产场景）。
     pose_path: Path = _REPO_ROOT / "backend" / "app" / "media" / "pose.png"
 
+    # ------------------------------------------------------------ 人物分割模型
+    # 多人扫描 / 遮罩管线（media/person_mask.py）用的 YOLOv8n-seg ONNX，
+    # 随仓库分发于 backend/models/yolov8n-seg.onnx（COCO person = 类别 0，
+    # 许可归属见 backend/models/README.md）。用 EDITVMD_PERSON_SEG_MODEL 覆盖
+    # 路径；模型缺失或 onnxruntime 不可用时 person_mask 自动透明降级为
+    # OpenCV HOG（只有框、无像素 mask）。
+    person_seg_model: Path = _REPO_ROOT / "backend" / "models" / "yolov8n-seg.onnx"
+
     # ------------------------------------------------------------ 限制
     # 撤销栈最多保留多少步（需求：30 步，含导入 PMX / 导入 VMD）
     history_limit: int = 30
@@ -114,9 +122,9 @@ class Settings(BaseSettings):
     animchar_api_key: str = ""
     # ★ glb2vmd 已内嵌（backend/app/media/glb2vmd_core/），不再依赖外部目录/venv。
     #   目标 PMX 用「当前系统正在用的模型」，也不作为配置项。
-    # 参考视频时长 / 大小上限（超限拒绝上传，避免几十秒以上的动捕跑太久）
-    video_max_seconds: int = 30
-    video_max_mb: int = 200
+    # 上传参考视频的时长（秒）和文件大小（MiB）上限，含边界。
+    video_max_seconds: int = 300
+    video_max_mb: int = 800
 
     @property
     def mocap_is_offline(self) -> bool:

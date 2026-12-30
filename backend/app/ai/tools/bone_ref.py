@@ -10,9 +10,9 @@ AI 生成动作时最大的坑就是"不知道骨名叫什么、哪根轴是弯�
 `left` 前缀表示该骨有左右同名版本（スフィンクス等无左右差异的除外）。
 
 方向约定（MMD / PMX 通用，VMD 里 rotation 是四元数，拆成 YXZ 欧拉后）：
-    X 轴：+ 前俯（低头 / 前倾），- 后仰
-    Y 轴：+ 左转（角色视角逆时针），- 右转
-    Z 轴：+ 左倾（左肩下沉），- 右倾
+    X 轴：- 前俯（低头 / 前倾），+ 后仰
+    Y 轴：- 左转，+ 右转
+    Z 轴：- 左倾（左肩下沉），+ 右倾
 具体每根骨的解释见 note 字段 —— 这是给 AI 读的，尽量口语化。
 """
 
@@ -45,13 +45,13 @@ BONE_REFERENCE: dict[str, tuple[str, str, str]] = {
     "下半身": ("lower_body", GROUP_LOWER, "骨盆以下躯干，前倾 / 扭转 / 侧摆"),
     "全ての親": ("root", GROUP_CENTER, "最根骨骼，整体移动 / 旋转（含 IK）"),
     # ---------------------------------------------------------------- 手臂（左 / 右）
-    "左肩": ("left_shoulder", GROUP_ARM, "左肩（锁骨），抬肩用；父骨是上半身2"),
+    "左肩": ("left_shoulder", GROUP_ARM, "左肩（锁骨），抬肩用；按实际父链"),
     "右肩": ("right_shoulder", GROUP_ARM, "右肩（锁骨）"),
-    "左腕": ("left_arm", GROUP_ARM, "左上臂，抬臂 / 手臂张开；Y 轴前摆，Z 轴外展"),
+    "左腕": ("left_arm", GROUP_ARM, "左上臂，抬臂 / 手臂张开；arm_forward 前摆，arm_up 抬臂"),
     "右腕": ("right_arm", GROUP_ARM, "右上臂"),
-    "左ひじ": ("left_elbow", GROUP_ARM, "左肘，弯曲前臂（负 Y 或正 Z，看模型约定，通常 Z 轴弯曲）"),
+    "左ひじ": ("left_elbow", GROUP_ARM, "左肘，弯曲前臂（elbow_flex）"),
     "右ひじ": ("right_elbow", GROUP_ARM, "右肘"),
-    "左手首": ("left_wrist", GROUP_ARM, "左腕，手掌朝向 / 手腕翻转"),
+    "左手首": ("left_wrist", GROUP_ARM, "左手腕屈伸或侧偏；翻掌用前臂 pronation/supination"),
     "右手首": ("right_wrist", GROUP_ARM, "右腕"),
     # ---------------------------------------------------------------- 腿（左 / 右）
     "左足": ("left_leg", GROUP_LEG, "左大腿，由左足ＩＫ 求解"),
@@ -114,6 +114,6 @@ def reference_text() -> str:
         lines.append(f"## {group}")
         lines.extend(items)
         lines.append("")
-    lines.append("轴向约定：X+ 前俯、Y+ 左转、Z+ 左倾（欧拉 YXZ）。")
+    lines.append("轴向约定：X- 前俯、Y- 左转、Z- 左倾（欧拉 YXZ）。")
     lines.append("左 / 右同名骨靠前缀区分；未列出的为模型自定义骨。")
     return "\n".join(lines)

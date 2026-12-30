@@ -24,6 +24,10 @@ function stepDescription(edit:Edit) {
       if(edit.preset==='custom') return `${side}自定义手型（${edit.handKeys?.length} 个权重关键帧）`;
       return `${side}${edit.preset==='victory'?'比耶':edit.preset==='fist'?'握拳':edit.preset==='open'?'张开':'点赞手型'}`;
     }
+    case 'set_upper_body_pose': {
+      const ik=edit.bodyKeys?.some(k=>'leftFootIk' in k.weights||'rightFootIk' in k.weights);
+      return `上身${edit.mode==='add'?'增量':'设姿'}（${edit.bodyKeys?.length} 个权重关键帧${ik?' · 含足ＩＫ位移':''}）`;
+    }
     case 'set_toe_pose': return `${edit.side??''}脚尖调整（${edit.toeKeys?.length} 个权重关键帧）`;
     case 'set_initial_pose': return `初始姿势 · ${edit.initialPreset?initialPoses[edit.initialPreset]:''}`;
     case 'adjust_joint_pose': return `关节旋转 · ${(edit.bones??[]).join('、')}`;

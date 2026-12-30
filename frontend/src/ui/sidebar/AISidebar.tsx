@@ -15,7 +15,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { Check, CircleAlert, LoaderCircle } from "lucide-react";
+import { Check, CircleAlert, Clapperboard, History, LoaderCircle, Plus, Send } from "lucide-react";
 import type { AIProgress, ProgressStep } from "../../ai/progress.ts";
 import { useAI } from "../../ai/store.tsx";
 import type { AIMessage as AIMessageType, MentionCandidate } from "../../ai/types.ts";
@@ -26,7 +26,7 @@ import { MentionPopup, type MentionCategory } from "./MentionPopup.tsx";
 import { SessionPanel } from "./SessionPanel.tsx";
 
 import { moveBindings, referenceContext, videoMentions, type Binding } from '../../ai/mentions.ts';
-import { listVideos } from '../../io/media.ts';
+import { listVideos, uploadReferenceVideo } from '../../io/media.ts';
 
 const STORAGE_KEY = "editvmd.ai.sidebar.open";
 
@@ -98,9 +98,11 @@ export interface AISidebarProps {
   onToggle: () => void;
   /** 当前可被 `@` 引用的候选（动作库条目 + 编排块） */
   getMentions?: () => MentionCandidate[];
+  /** 每轮追加进 editor_context 的模型上下文（assetId + 生效映射；无模型为空） */
+  getEditorExtras?: () => Record<string, unknown>[];
 }
 
-export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
+export function AISidebar({ open, onToggle, getMentions, getEditorExtras }: AISidebarProps) {
   const {
     state,
     messages,
@@ -125,6 +127,14 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
   const [videoLoadState, setVideoLoadState] = useState<"idle" | "loading" | "loaded" | "error">("idle");
   const [boundMentions, setBoundMentions] = useState<Binding[]>([]);
   const [mentionError, setMentionError] = useState('');
+  const [uploadingVideo, setUploadingVideo] = useState(false);
+  const [reusedVideo, setReusedVideo] = useState('');
+  useEffect(() => {
+    if (!reusedVideo) return;
+    const timer = window.setTimeout(() => setReusedVideo(''), 3500);
+    return () => window.clearTimeout(timer);
+  }, [reusedVideo]);
+  const videoInputRef = useRef<HTMLInputElement | null>(null);
   /** 键盘当前高亮项（在过滤后的候选数组里的下标） */
   const [activeIndex, setActiveIndex] = useState(0);
 
@@ -234,7 +244,7 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
         node.focus();
         node.setSelectionRange(nextCaret, nextCaret);
         node.style.height = "auto";
-        node.style.height = `${Math.min(node.scrollHeight, 140)}px`;
+        node.style.height = `${Math.min(node.scrollHeight, 95)}px`;
       });
     },
     [text],
@@ -251,7 +261,10 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
       if (taRef.current?.value !== text) return;
       const context = referenceContext(text, boundMentions,
         boundMentions.length ? [...(getMentions?.() ?? []), ...videos] : []);
-      send(value, context);
+      // ★ 模型上下文作为同一 JSON 数组的附加条目（格式兼容；后端只认 kind=model）
+      const extras = getEditorExtras?.() ?? [];
+      const targets: unknown[] = context ? JSON.parse(context) : [];
+      send(value, extras.length ? JSON.stringify([...targets, ...extras]) : context);
       setText("");
       setBoundMentions([]);
       setMention(null);
@@ -262,7 +275,7 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
     } finally {
       checking.current = false;
     }
-  }, [text, executing, available, send, boundMentions, getMentions]);
+  }, [text, executing, available, send, boundMentions, getMentions, getEditorExtras]);
 
   const onKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -315,7 +328,7 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
     }
     const el = e.target;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+    el.style.height = `${Math.min(el.scrollHeight, 95)}px`;
   }, [text]);
 
   /** 点击 / 方向键移动光标后，`@查询词` 的边界可能变了，需重算 */
@@ -336,6 +349,33 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
 
   const onContinue = useCallback((value: string) => send(value, ""), [send]);
 
+  const handleVideoUpload = useCallback(async (file: File) => {
+    if (uploadingVideo) return;
+    setUploadingVideo(true);
+    setReusedVideo('');
+    setMentionError('');
+    try {
+      const asset = await uploadReferenceVideo(file);
+      if (asset.reused) setReusedVideo(asset.name);
+      const candidate = videoMentions([asset])[0];
+      if (candidate) {
+        const token = `@${candidate.label} `;
+        const currentText = taRef.current?.value ?? text;
+        const start = currentText.length;
+        setBoundMentions(previous => [
+          ...moveBindings(previous, currentText, `${currentText}${token}`),
+          { start, token: token.trimEnd(), key: candidate.key, detail: candidate.detail },
+        ]);
+        setText(`${currentText}${token}`);
+      }
+    } catch (error) {
+      setMentionError(error instanceof Error ? error.message : '视频上传失败');
+    } finally {
+      setUploadingVideo(false);
+      if (videoInputRef.current) videoInputRef.current.value = '';
+    }
+  }, [text, uploadingVideo]);
+
   // ---------------------------------------------------------------- 收起态
   if (!open) {
     return (
@@ -346,7 +386,7 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
           title="展开 AI 助手 (⌘J / Ctrl+J)"
           className="flex flex-col items-center gap-1.5 rounded-ctl px-1 py-1.5 text-faint transition-colors hover:bg-white/[0.06] hover:text-fg"
         >
-          <span className="text-[15px] leading-none">✦</span>
+               <Clapperboard aria-hidden="true" className="size-4" />
           <span className={cn("size-1.5 rounded-full", statusDot)} />
           <span className="text-[9px] [writing-mode:vertical-rl]">AI</span>
         </button>
@@ -359,7 +399,10 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
     <Card className="w-[360px] shrink-0">
       {/* 头部 */}
       <div className="flex shrink-0 items-center gap-1.5 border-b border-line px-2 py-1.5">
-        <span className="text-[12px] font-semibold text-fg">✦ AI</span>
+         <span className="flex items-center gap-1 text-[12px] font-semibold text-fg">
+           <Clapperboard aria-hidden="true" className="size-3.5" />
+           AI
+         </span>
         <span className={cn("size-1.5 shrink-0 rounded-full", statusDot)} />
         <span className="truncate text-[10.5px] text-faint">
           {available ? model || "默认模型" : "未配置"}
@@ -372,9 +415,9 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
               refreshSessions();
               setShowHistory((v) => !v);
             }}
-            className="grid size-6 place-items-center rounded-ctl text-[11px] text-dim transition-colors hover:bg-white/[0.06] hover:text-fg"
+            className="grid size-7 place-items-center rounded-md border border-line-strong text-dim transition-colors hover:border-fg/40 hover:bg-white/[0.04] hover:text-fg"
           >
-            🕘
+            <History aria-hidden="true" className="size-3.5" />
           </button>
           <button
             type="button"
@@ -383,25 +426,32 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
               newSession();
               setShowHistory(false);
             }}
-            className="grid size-6 place-items-center rounded-ctl text-[12px] text-dim transition-colors hover:bg-white/[0.06] hover:text-fg"
+            className="grid size-7 place-items-center rounded-md border border-line-strong text-dim transition-colors hover:border-fg/40 hover:bg-white/[0.04] hover:text-fg"
           >
-            ＋
+            <Plus aria-hidden="true" className="size-3.5" />
           </button>
           <button
             type="button"
             title="收起"
             onClick={onToggle}
-            className="grid size-6 place-items-center rounded-ctl text-[11px] text-dim transition-colors hover:bg-white/[0.06] hover:text-fg"
+            className="grid size-7 place-items-center rounded-md border border-line-strong text-dim transition-colors hover:border-fg/40 hover:bg-white/[0.04] hover:text-fg"
           >
             ›
           </button>
         </div>
       </div>
 
-      {/* 不可用提示 */}
+      {/* 不可用提示：优先展示后端给出的安全原因（不含密钥 / 上游原文），并按 alert 播报 */}
       {!available && (
-        <div className="shrink-0 border-b border-warn/30 bg-warn/10 px-2 py-1.5 text-[10.5px] leading-relaxed text-warn">
-          AI 暂不可用，请检查服务配置。
+        <div role="alert" className="shrink-0 border-b border-warn/30 bg-warn/10 px-2 py-1.5 text-[10.5px] leading-relaxed text-warn">
+          {state.status.error?.trim() || "AI 暂不可用，请检查服务配置。"}
+        </div>
+      )}
+
+      {/* 模型视觉自检未通过：复用「未配置」警示样式；仅提示，不拦截对话、不改变可用性 */}
+      {state.status.model_check?.status === "failed" && (
+        <div role="alert" className="shrink-0 border-b border-warn/30 bg-warn/10 px-2 py-1.5 text-[10.5px] leading-relaxed text-warn">
+          视觉自检未通过：{state.status.model_check.error || "模型响应异常"}
         </div>
       )}
 
@@ -429,7 +479,7 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
         <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto p-2">
           {messages.length === 0 && !executing ? (
             <div className="grid place-items-center gap-2 py-10 text-center">
-              <span className="text-[20px] opacity-40">✦</span>
+               <Clapperboard aria-hidden="true" className="size-5 text-faint opacity-40" />
               <div className="text-[11.5px] text-faint">
                 {available ? "有什么可以帮你？" : "AI 尚未配置"}
               </div>
@@ -461,8 +511,15 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
 
       {/* 错误条 */}
       {state.error && (
-        <div className="flex shrink-0 items-start gap-1.5 border-t border-danger/30 bg-danger/10 px-2 py-1 text-[10.5px] leading-snug text-danger">
-          <span className="min-w-0 flex-1">请求未完成，请检查连接后重试。</span>
+        <div role="alert" className="flex shrink-0 items-start gap-1.5 border-t border-danger/30 bg-danger/10 px-2 py-1 text-[10.5px] leading-snug text-danger">
+          <span className="min-w-0 flex-1">
+            {state.error === 'HTTP 409' ? '上一轮 AI 请求尚未结束，请稍后重试。'
+              : state.error === 'HTTP 503' ? 'AI 服务不可用（503），请检查 AI 配置。'
+              : /^HTTP [45]\d\d$/.test(state.error) ? `AI 请求失败（${state.error}）。`
+              : /Failed to fetch|NetworkError/.test(state.error) ? '无法连接应用后端，请检查服务是否运行。'
+              : state.error.startsWith('AI 连接异常') ? 'AI 会话连接异常，请查看后端日志。'
+              : 'AI 请求未完成，请查看后端日志。'}
+          </span>
           <button type="button" onClick={clearError} className="shrink-0 hover:text-fg">
             ✕
           </button>
@@ -475,6 +532,8 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
           打开历史面板时不显示（让位给列表）。 */}
       {!showHistory && (
         <div className="shrink-0 border-t border-line p-2">
+          {uploadingVideo && <div role="status" className="mb-1 text-xs text-dim">正在检查视频，未找到时将自动上传…</div>}
+          {reusedVideo && <div role="status" className="mb-1 truncate text-xs text-accent">已复用「{reusedVideo}」</div>}
           {mentionError && <div role="alert" className="mb-1 text-xs text-warn">{mentionError}</div>}
           {/* ★ 浮层定位在输入框上方：容器 relative，浮层 absolute bottom-full */}
           <div className="relative">
@@ -495,7 +554,18 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
                 />
               </div>
             )}
-          <div className="ai-composer flex items-end gap-1 rounded-card border border-line-strong bg-raised/50 px-2 py-1.5 transition-colors focus-within:border-accent/60">
+          <div className="ai-composer flex flex-col gap-1.5 rounded-card border border-line-strong bg-raised px-2.5 py-2 transition-colors focus-within:border-accent/60 focus-within:shadow-[0_0_0_3px_rgb(37_138_240/0.08)]">
+            <input
+              ref={videoInputRef}
+              type="file"
+              accept="video/*"
+              className="hidden"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                if (file) void handleVideoUpload(file);
+                event.target.value = '';
+              }}
+            />
             <textarea
               ref={taRef}
               rows={1}
@@ -523,28 +593,39 @@ export function AISidebar({ open, onToggle, getMentions }: AISidebarProps) {
                     ? "AI 正在执行…"
                     : "输入消息，@ 引用动作、编排或视频，Enter 发送"
               }
-              className="block max-h-[140px] flex-1 resize-none bg-transparent py-0.5 text-[12px] leading-relaxed text-fg outline-none placeholder:text-faint/70 disabled:opacity-50"
+                className="block max-h-[95px] min-h-[38px] w-full resize-none overflow-y-auto bg-transparent py-0.5 text-[12px] leading-relaxed text-fg outline-none placeholder:text-faint/70 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden disabled:opacity-50"
             />
-            {executing ? (
+             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={cancel}
-                title="停止"
-                className="grid size-7 shrink-0 place-items-center rounded-full border border-danger/60 bg-danger/12 text-[12px] text-danger transition-colors hover:bg-danger/20"
+                title="上传视频"
+                disabled={!available || executing || uploadingVideo}
+                onClick={() => videoInputRef.current?.click()}
+                className="flex h-7 shrink-0 items-center gap-1 rounded-md border border-line-strong px-2 text-[11px] text-dim transition-colors hover:border-fg/40 hover:bg-white/[0.04] hover:text-fg disabled:opacity-40"
               >
-                ⏹
+                  <Clapperboard aria-hidden="true" className={cn("size-3.5", uploadingVideo && "animate-pulse")} />
               </button>
-            ) : (
-              <button
-                type="button"
-                onClick={handleSend}
-                disabled={!available || !text.trim()}
-                title="发送 (Enter)"
-                className="grid size-7 shrink-0 place-items-center rounded-full border border-accent/70 bg-accent text-[13px] text-white shadow-[inset_0_1px_0_rgb(255_255_255/0.18)] transition-colors hover:bg-[#0a7aeb] disabled:opacity-40"
-              >
-                ↑
-              </button>
-            )}
+              {executing ? (
+                <button
+                  type="button"
+                  onClick={cancel}
+                  title="停止"
+                  className="grid size-7 shrink-0 place-items-center rounded-md border border-danger/60 bg-danger/12 text-[12px] text-danger transition-colors hover:bg-danger/20"
+                >
+                  ⏹
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleSend}
+                  disabled={!available || !text.trim()}
+                   title="发送（⌘ Enter）"
+                   className="grid size-7 shrink-0 place-items-center rounded-md border border-accent/70 bg-accent text-white transition-colors hover:bg-[#0a7aeb] disabled:opacity-40"
+                >
+                  <Send aria-hidden="true" className="size-3.5" />
+                </button>
+              )}
+            </div>
           </div>
           </div>
         </div>

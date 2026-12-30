@@ -242,7 +242,7 @@ export function refineHand(clip:Clip,e:Edit,start:number,end:number,rig:RigBone[
   return {...clip,boneTracks:tracks};
 }
 
-export const upperJoint=/^(上半身[23２３]?|首|頭|[左右](肩|腕|ひじ|手首))$/;
+export const upperJoint=/^(上半身[123１２３]?|首|頭|[左右](肩|腕|ひじ|手首))$/;
 
 // 世界空间约束与原有移腕共用同一套父链、旋转和肘部求解约定。
-export { add, sub, scale, length, inv, turn, identity, zero, lift, align, mul };
+export { dot, cross, unit, add, sub, scale, length, inv, turn, identity, zero, lift, align, mul };

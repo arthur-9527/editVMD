@@ -1,8 +1,9 @@
 """一期上肢姿势精修：注册、权限、转发、提示。离线，不请求模型或视频服务。
 
-覆盖 11 个新工具：
-  只读  describe_rig / analyze_pose / find_motion_events / compare_motion
-  候选写 adjust_joint_pose / move_effector / orient_palm / set_hand_shape / retime_body_part / set_toe_pose / set_initial_pose
+覆盖 13 个新工具：
+  只读  describe_rig / analyze_pose / measure_hands / find_motion_events / compare_motion
+  候选写 adjust_joint_pose / move_effector / orient_palm / set_hand_shape / retime_body_part /
+         set_toe_pose / set_upper_body_pose / set_initial_pose
 """
 import json
 import unittest
@@ -15,21 +16,24 @@ from app.ai.tool_progress import TOOL_LABELS, tool_label
 from app.ai.tools import server
 from app.ai.tools.bridge import EDITOR_PREFIX
 
-POSE_READONLY = ('describe_rig', 'analyze_pose', 'find_motion_events', 'compare_motion')
+POSE_READONLY = ('describe_rig', 'analyze_pose', 'measure_hands', 'find_motion_events', 'compare_motion')
 POSE_WRITE = ('adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape',
-              'retime_body_part', 'set_toe_pose', 'set_initial_pose')
+              'retime_body_part', 'set_toe_pose', 'set_upper_body_pose', 'set_initial_pose')
 POSE_ALL = POSE_READONLY + POSE_WRITE
 
 # 每个工具一份能过 schema/转发的最小参数（target 由测试注入）。
 _MIN_ARGS = {
     'describe_rig': {},
     'analyze_pose': {'frames': [1, 5]},
+    'measure_hands': {'frame': 5},
     'find_motion_events': {'from': 0, 'to': 30, 'side': '左'},
     'compare_motion': {'pendingVersion': 'pv0', 'frames': [1, 5]},
     'adjust_joint_pose': {'start': 0, 'end': 12, 'bone': '左肩', 'axis': 'x', 'degrees': 15},
     'move_effector': {'start': 0, 'end': 12, 'side': '左', 'x': 0.05},
     'orient_palm': {'start': 0, 'end': 12, 'side': '右', 'axis': 'y', 'degrees': 20},
     'set_hand_shape': {'start': 0, 'end': 12, 'side': '双', 'preset': 'fist'},
+    'set_upper_body_pose': {'start': 0, 'end': 12, 'mode': 'set',
+                            'bodyKeys': [{'frame': 6, 'weights': {'torso': {'pitch_forward': 0.5}}}]},
     'set_toe_pose': {'start': 0, 'end': 12, 'side': '左',
                      'toeKeys': [{'frame': 0, 'weights': {'up': 1, 'down': 0, 'left': 0, 'right': 0}}]},
     'retime_body_part': {'start': 0, 'end': 12, 'side': '左', 'speed': 1.5, 'anchor': 20},
@@ -43,7 +47,7 @@ def _args(name):
 
 
 class PoseRefinementRegistration(unittest.TestCase):
-    def test_all_eleven_registered_enabled_and_unique(self):
+    def test_all_thirteen_registered_enabled_and_unique(self):
         names = [n for n, _, _ in server.TOOL_SPECS]
         enabled = server.mcp_tool_names()
         for name in POSE_ALL:
@@ -54,7 +58,7 @@ class PoseRefinementRegistration(unittest.TestCase):
                 self.assertIn(f'mcp__editvmd__{name}', enabled)
 
     def test_candidate_tool_sets_are_exact(self):
-        # 候选集合精确断言：一期注册集合 = 4 只读 + 7 候选写（新增 set_toe_pose / set_initial_pose，不删原有）。
+        # 候选集合精确断言：一期注册集合 = 5 只读 + 8 候选写（新增 measure_hands 与 set_toe_pose / set_initial_pose，不删原有）。
         self.assertEqual(server._POSE_REFINE_TOOLS, set(POSE_READONLY) | set(POSE_WRITE))
         self.assertEqual(server._POSE_WRITE_TOOLS, set(POSE_WRITE))
 
@@ -83,6 +87,7 @@ class PoseRefinementRegistration(unittest.TestCase):
         schema = lambda n: server._tool_schema(n, specs[n])  # noqa: E731
         self.assertEqual(schema('describe_rig')['required'], ['target'])
         self.assertEqual(schema('analyze_pose')['required'], ['target', 'frames'])
+        self.assertEqual(schema('measure_hands')['required'], ['target', 'frame'])
         self.assertEqual(schema('find_motion_events')['required'], ['target', 'from', 'to', 'side'])
         self.assertEqual(schema('compare_motion')['required'], ['target', 'pendingVersion', 'frames'])
         self.assertEqual(schema('adjust_joint_pose')['required'],
@@ -97,11 +102,27 @@ class PoseRefinementRegistration(unittest.TestCase):
                          ['target', 'start', 'end', 'side', 'speed', 'anchor'])
         # 可选字段不进 required：pendingVersion（首次不传）、fade（默认自动）、threshold、move 的 x/y/z。
         # compare_motion 的 pendingVersion 是必填，其余工具的 pendingVersion 可选。
-        for name in ('describe_rig', 'analyze_pose', 'find_motion_events', 'adjust_joint_pose',
-                     'move_effector', 'orient_palm', 'set_hand_shape', 'retime_body_part',
-                     'set_toe_pose', 'set_initial_pose'):
+        for name in ('describe_rig', 'analyze_pose', 'measure_hands', 'find_motion_events',
+                     'adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape',
+                     'retime_body_part', 'set_toe_pose', 'set_upper_body_pose', 'set_initial_pose'):
             self.assertNotIn('pendingVersion', schema(name)['required'], name)
         self.assertIn('pendingVersion', schema('compare_motion')['required'])
+        # measure_hands：frame 为非负整数；pairs 可选，1–45 个指对，每对恰为两个指指名（十指枚举）。
+        hands = schema('measure_hands')
+        self.assertEqual(hands['properties']['frame'], {'type': 'integer', 'minimum': 0})
+        self.assertNotIn('pairs', hands['required'])
+        pairs = hands['properties']['pairs']
+        self.assertEqual((pairs['minItems'], pairs['maxItems']), (1, 45))
+        pair = pairs['items']
+        self.assertEqual(pair['type'], 'array')
+        self.assertEqual((pair['minItems'], pair['maxItems']), (2, 2))
+        self.assertEqual(len(pair['items']['enum']), 10)
+        self.assertEqual(set(pair['items']['enum']),
+                         {'左拇指', '左食指', '左中指', '左无名指', '左小指',
+                          '右拇指', '右食指', '右中指', '右无名指', '右小指'})
+        # 指对枚举只属于 measure_hands，不渗入其他只读工具。
+        for name in ('describe_rig', 'analyze_pose', 'find_motion_events', 'compare_motion'):
+            self.assertNotIn('pairs', schema(name)['properties'], name)
         for name in ('adjust_joint_pose', 'move_effector', 'orient_palm',
                      'set_hand_shape', 'set_toe_pose'):
             self.assertNotIn('fade', schema(name)['required'], name)
@@ -157,6 +178,19 @@ class PoseRefinementRegistration(unittest.TestCase):
                      'set_hand_shape', 'set_toe_pose'):
             self.assertIn('fade', schema(name)['properties'], name)
 
+    def test_upper_body_foot_ik_groups_are_translation_only(self):
+        # leftFootIk/rightFootIk 与 pelvis position_* 同型：仅 position_x/y/z，有符号 number，无 0–1 限界。
+        specs = {n: f for n, _, f in server.TOOL_SPECS}
+        schema = server._tool_schema('set_upper_body_pose', specs['set_upper_body_pose'])
+        weights = schema['properties']['bodyKeys']['items']['properties']['weights']
+        for group in ('leftFootIk', 'rightFootIk'):
+            with self.subTest(group=group):
+                self.assertIn(group, weights['properties'])
+                props = weights['properties'][group]['properties']
+                self.assertEqual(set(props), {'position_x', 'position_y', 'position_z'})
+                for value in props.values():
+                    self.assertEqual(value, {'type': 'number'})
+
     def test_progress_labels_cover_new_tools(self):
         registered = {n.removeprefix('mcp__editvmd__') for n in server.mcp_tool_names()}
         self.assertEqual(set(TOOL_LABELS), registered | {'WebSearch'})
@@ -167,7 +201,7 @@ class PoseRefinementRegistration(unittest.TestCase):
 
 
 class PoseRefinementPermissions(unittest.TestCase):
-    def test_all_eleven_in_target_tools_and_none_in_save_tools(self):
+    def test_all_thirteen_in_target_tools_and_none_in_save_tools(self):
         for name in POSE_ALL:
             with self.subTest(tool=name):
                 self.assertIn(name, TARGET_TOOLS)
@@ -181,7 +215,7 @@ class PoseRefinementPermissions(unittest.TestCase):
         for name in POSE_WRITE:
             self.assertNotIn(name, SAVE_TOOLS, name)
 
-    def test_unauthorized_target_rejected_for_all_eleven(self):
+    def test_unauthorized_target_rejected_for_all_thirteen(self):
         for name in POSE_ALL:
             with self.subTest(tool=name):
                 scope = MotionScope()
@@ -317,7 +351,7 @@ class PoseRefinementPermissions(unittest.TestCase):
 
 
 class PoseRefinementForwarding(unittest.IsolatedAsyncioTestCase):
-    async def test_all_eleven_forward_original_names(self):
+    async def test_all_thirteen_forward_original_names(self):
         bridge = AsyncMock()
         bridge.call.return_value = {'ok': True, 'data': {'pendingVersion': 'pv1'}}
         forward = server.make_forward(bridge)
@@ -329,6 +363,19 @@ class PoseRefinementForwarding(unittest.IsolatedAsyncioTestCase):
                 # 薄转发：工具原名原样送到前端（editor_v2/ 前缀）。
                 self.assertEqual(bridge.call.await_args.args[0], name)
                 self.assertEqual(bridge.call.await_args.args[1]['target'], args['target'])
+
+    async def test_measure_hands_forwards_frame_and_pairs_verbatim(self):
+        # 只读双手测量：frame 与 pairs 原样薄转发；未传 pendingVersion 时不携带该键。
+        bridge, captured = await self._bridge_capturing({'frame': 5})
+        bridge.scope.begin(json.dumps([_TARGET]), '精修')
+        forward = server.make_forward(bridge)
+        args = {**_args('measure_hands'), 'pairs': [['左拇指', '右食指'], ['左中指', '右小指']]}
+        result = await forward('measure_hands', args)
+        self.assertFalse(result.get('is_error'))
+        self.assertEqual(captured['tool'], EDITOR_PREFIX + 'measure_hands')
+        self.assertEqual(captured['args']['frame'], 5)
+        self.assertEqual(captured['args']['pairs'], [['左拇指', '右食指'], ['左中指', '右小指']])
+        self.assertNotIn('pendingVersion', captured['args'])
 
     async def _bridge_capturing(self, data):
         captured = {}
@@ -400,6 +447,20 @@ class PoseRefinementForwarding(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(absent, captured['args'], absent)
         self.assertEqual(captured['args']['target']['version'], 'v1')
 
+    async def test_foot_ik_groups_forward_verbatim(self):
+        # 足ＩＫ 位移组经薄转发原样送达前端；schema 不限界 position_* 数值。
+        bridge, captured = await self._bridge_capturing({'pendingVersion': 'pv1', 'target': _TARGET})
+        bridge.scope.begin(json.dumps([_TARGET]), '精修')
+        bridge.scope.record('inspect_motion', {'ok': True, 'data': {'target': _TARGET, 'samples': [1]}})
+        forward = server.make_forward(bridge)
+        args = {**_args('set_upper_body_pose'), 'bodyKeys': [
+            {'frame': 6, 'weights': {'leftFootIk': {'position_x': -1.5}, 'rightFootIk': {'position_z': 2}}}]}
+        result = await forward('set_upper_body_pose', args)
+        self.assertFalse(result.get('is_error'))
+        weights = captured['args']['bodyKeys'][0]['weights']
+        self.assertEqual(weights['leftFootIk']['position_x'], -1.5)
+        self.assertEqual(weights['rightFootIk']['position_z'], 2)
+
     async def test_write_tool_blocked_without_sampling_never_reaches_frontend(self):
         bridge, captured = await self._bridge_capturing({})
         bridge.scope.begin(json.dumps([_TARGET]), '精修')  # 未采样
@@ -421,9 +482,10 @@ class PoseRefinementForwarding(unittest.IsolatedAsyncioTestCase):
 class PoseRefinementPrompts(unittest.TestCase):
     def test_flow_is_stated(self):
         prefix = build_static_prefix()
-        for token in ('inspect_motion', 'describe_rig', 'analyze_pose', 'find_motion_events',
-                      'compare_motion', 'adjust_joint_pose', 'move_effector', 'orient_palm',
-                      'set_hand_shape', 'retime_body_part', 'set_toe_pose', 'pendingVersion',
+        for token in ('inspect_motion', 'describe_rig', 'analyze_pose', 'measure_hands',
+                      'find_motion_events', 'compare_motion', 'adjust_joint_pose', 'move_effector',
+                      'orient_palm', 'set_hand_shape', 'retime_body_part', 'set_toe_pose', 'pendingVersion',
+                      '肩/髋关节宽度', 'pairs 省略即全部45对',
                       '组合试改', '用户确认', '先 inspect_motion 带 frames 非空采样原件',
                       '首次不传 pendingVersion', 'retime_body_part 先调速再调姿态',
                       'pendingVersion 必填，仅与当前同原件候选对比',
@@ -447,6 +509,20 @@ class PoseRefinementPrompts(unittest.TestCase):
                       '确认入库或丢弃只走既有预览确认流程'):
             with self.subTest(token=token):
                 self.assertIn(token, prefix)
+
+    def test_upper_body_weight_routing(self):
+        prompt = build_static_prefix()
+        self.assertIn('必须先用 set_upper_body_pose', prompt)
+        self.assertIn('torsoBone', prompt)
+        self.assertIn('X- 前俯/低头、Y- 左转、Z- 左倾', prompt)
+        self.assertNotIn('X+ 前俯', prompt)
+        self.assertNotIn('才说明具体原因并对可用骨做单骨微调', prompt)
+        self.assertIn('pelvis 旋转和位移均写センター，不写腰', prompt)
+        # 足ＩＫ 位移：leftFootIk/rightFootIk 只写对应骨轨平移，需已有足 IK 控制轨。
+        self.assertIn('leftFootIk/rightFootIk', prompt)
+        self.assertIn('只改位移不改旋转', prompt)
+        self.assertIn('local 骨轨位移（center/足ＩＫ）', prompt)
+        self.assertNotIn('其他改动合并为一次 preview_motion', prompt)
 
     def test_prompt_is_deterministic(self):
         self.assertEqual(build_static_prefix(), build_static_prefix())

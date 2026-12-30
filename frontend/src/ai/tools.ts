@@ -19,6 +19,8 @@
  */
 
 import { createElement, useCallback, useEffect, useRef, useState } from "react";
+import { adaptGenerated, type Adaptation } from '../doc/generated-adaptation.ts';
+import { createExpressionTracks, createGeneratedMotion, describeExpressionReference, describeMotionExample } from './motion-creation.ts';
 import { HandPreview, type PreviewAction } from './HandPreview.tsx';
 import { advancedWrites } from '../doc/pose-tracks.ts';
 import { advancedPose } from './advanced-pose.ts';
@@ -32,6 +34,7 @@ import type { Clip, ControlPoint } from "../doc/types.ts";
 import { emptyClip } from "../doc/types.ts";
 import { analyzePoints, boneStatus, sampleAt, sheetFrames, sourceFrame } from '../doc/motion-checks.ts';
 import { captureColor, encodePreview } from './motion-media.ts';
+import { isCaptureAngle } from './pose-camera.ts';
 import { spatialProposal, type SpatialInput } from '../doc/motion-spatial.ts';
 import { scheduleEvents, wristExcursions, type MotionEvent } from '../doc/motion-events.ts';
 import type { StudioState } from "../state/studio-store.tsx";
@@ -95,7 +98,7 @@ interface ToolCall {
 type ToolResult = { ok: true; data: unknown } | { ok: false; error: string };
 
 export interface ToolBridgeDeps {
-  importCapture: (id:string) => Promise<string>;
+  importCapture: (id:string,validate:(clip:Clip)=>void) => Promise<string>;
   /** 引擎句柄（骨架数据 / 预览） */
   getEngine: () => EngineHostHandle | null;
 }
@@ -195,6 +198,12 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
       const tool = call.tool;
       const a = call.args ?? {};
       const currentFrame = () => Math.round(frameRef.current);
+      const creationRig = () => {
+        const runtime = engine?.getEngine();
+        if (!runtime || !engine?.getModelName()) throw Error('请先加载角色');
+        return {bones:engine.getSkeleton(), ikEnabled:runtime.getIKEnabled(),
+          mapping:engine.getBoneMap()?.mapping, realNames:engine.getRealBoneNames()};
+      };
 
       const saveEntry = async (entry:LibraryClip, label:string) => {
         await syncLibraryEntries([entry]);
@@ -235,18 +244,28 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
 
       try {
         checkMotionTool(tool, a, WRITE_TOOLS.has(tool));
-        if (['export_vmd','save_vmd_to_storage'].includes(tool) && !(a.target as MotionTarget)?.version) {
+        if (tool === 'save_vmd_to_storage' && !(a.target as MotionTarget)?.version) {
           throw Error('请先检查目标，使用 inspect_motion 返回的版本导出');
         }
         // ============================================================ 只读：状态
         switch (tool) {
           case 'import_capture': {
-            const id = await captureImporter.current(String(a.reference));
+            let adaptationReport;
+            const id = await captureImporter.current(String(a.reference),clip=>{
+              try {
+                const result=adaptGenerated(clip,a.adaptation as Adaptation,readStudio().model,engineGetterRef.current()?.getSkeleton()??[]);
+                if(result.issue) throw Error(result.issue);
+                adaptationReport=result.report;
+              } catch(e) {
+                const reason=e instanceof Error?e.message:'模型校验失败';
+                throw Error(`${reason}，未入库`);
+              }
+            });
             const entry = readStudio().project.library.find(c => c.id === id && c.sourceVideoId === a.reference);
             if (!entry) throw Error('视频关联动作已失效');
             await syncLibraryEntries([entry]);
             const {receipt:target} = resolveMotion(readStudio(), {kind:'clip', id, version:versionOf(entry.clip)});
-            return ok({target, name:entry.name, frames:entry.clip.frameCount, saved:true});
+            return ok({target, name:entry.name, frames:entry.clip.frameCount, saved:true,adaptationReport});
           }
           case 'transfer_video_face': {
             const source = resolveMotion(st, a.target as MotionTarget, true);
@@ -291,11 +310,14 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
           case 'orient_palm':
           case 'set_initial_pose':
           case 'set_hand_shape':
+          case 'set_upper_body_pose':
           case 'set_toe_pose':
           case 'retime_body_part':
           case 'refine_hands': {
             if(!engine?.getModelName()) throw Error('请先加载角色');
             if(saving.current||capture.current) throw Error('正在保存或采样，请稍后再试');
+            // full 模式由分发器统一标记，不接受模型传入的值。
+            if(tool==='set_toe_pose') a.toeRange='full';
             const result=previewPose(tool,a,st,drafts.current,engine,call.request_id);
             setPending(drafts.current.pending);
             return ok(result);
@@ -492,6 +514,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
           case 'find_support_intervals':
           case 'describe_rig':
           case 'analyze_pose':
+          case 'measure_hands':
           case 'find_motion_events':
           case 'compare_motion':
           case 'spatial_proposal':
@@ -499,6 +522,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
           case 'motion_report':
           case 'capture_preview':
           case 'capture_pose_image':
+          case 'capture_hand_section':
           case 'capture_motion_sheet': {
             if (!engine) throw Error('模型未加载');
             if (capture.current) throw Error('正在采样，请等待或取消');
@@ -530,7 +554,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
                 setPending(drafts.current.pending);
                 return ok(result);
               }
-              if (poseReads.has(tool)) {
+              if (poseReads.has(tool) || tool==='capture_hand_section') {
                 if(!engine.getModelName()) throw Error('请先加载角色');
                 return ok(await inspectPose(tool,a,st,drafts.current,engine,check));
               }
@@ -593,13 +617,19 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
               if(tool==='capture_pose_image') {
                 const frame=a.frame as number;
                 sourceFrame(r,frame);
+                // angle（新）优先于旧 view：六个角度全部走色彩视口（后端 _POSE_ANGLE_VIEWS
+                // 全映射 color，front/side/top 由 anglePose 实现固定视角）；旧 view=front/side/top
+                // 仍走骨架投影，行为不变。
+                const angle=isCaptureAngle(a.angle)?a.angle:undefined;
                 let canvas, fallback;
                 if(a.view==='color') {
-                  try {canvas=captureColor(engine,r,frame,overlay,str(a.focus,''));}
+                  try {canvas=captureColor(engine,r,frame,overlay,str(a.focus,''),angle);}
                   catch(err) {fallback=String(err);}
                 }
                 canvas??=drawSkeleton(snapshot(frame),view);
-                return ok({image_base64:canvasToBase64(canvas),note:JSON.stringify({target,frame,view:fallback?view:a.view,fallback})});
+                // 回执写明实际视角与降级：色彩视口失败 → 落到骨架投影（view 已被 viewOf 归一）。
+                const viewed=fallback?view:(angle??(a.view==='color'?'current':String(a.view)));
+                return ok({image_base64:canvasToBase64(canvas),note:JSON.stringify({target,frame,viewed,view:fallback?view:a.view,fallback,degraded:fallback?'色彩视口不可用，降级为骨架投影':undefined})});
               }
               const page=sheetFrames(from,to,(a.count ?? 6) as number,a.step===0?undefined:a.step as number);
               sourceFrame(r,to);
@@ -785,10 +815,33 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
 
           // ============================================================ 聚合：生成 → 进库
           case "generate_motion": {
-            const keyposes = arr(a.keyposes) as KeyPose[];
-            if (!keyposes.length) return { ok: false, error: "缺少 keyposes" };
             const opts = obj(a.opts) ?? {};
             const name = str(opts.name, "AI 生成动作");
+            const hasMotion = 'motion' in a;
+            const hasExpression = a.morphTracks != null || a.lastFrame != null;
+            if (hasMotion && 'keyposes' in a) throw Error('motion 和 keyposes 只能选择一种');
+            if (hasExpression && 'keyposes' in a) throw Error('keyposes 与 morphTracks/lastFrame 不能合并');
+            if (hasMotion) {
+              const {clip, diagnostics, slimming} = createGeneratedMotion(a.motion, creationRig());
+              let merged = clip;
+              if (hasExpression) {
+                // 混合：共用时间轴，frameCount 覆盖身体与表情两侧
+                const known = engine?.getModelName() ? engine.getMorphNames() : null;
+                const expression = createExpressionTracks(a.morphTracks, known, a.lastFrame);
+                merged = {...clip, morphTracks: expression.morphTracks, frameCount: Math.max(clip.frameCount, expression.frameCount)};
+              }
+              const result = await addGenerated(name, merged);
+              return result.ok ? ok({...result.data as object, diagnostics, slimming}) : result;
+            }
+            if (hasExpression) {
+              // 纯表情：不依赖身体骨架，不走 creationRig
+              const known = engine?.getModelName() ? engine.getMorphNames() : null;
+              const expression = createExpressionTracks(a.morphTracks, known, a.lastFrame);
+              const clip: Clip = {...emptyClip(), morphTracks: expression.morphTracks, frameCount: expression.frameCount};
+              return await addGenerated(name, clip);
+            }
+            const keyposes = arr(a.keyposes) as KeyPose[];
+            if (!keyposes.length) return { ok: false, error: "缺少 motion 或 keyposes" };
             const clip = generateFromKeyposes(keyposes, {
               name,
               dense: bool(opts.dense, true),
@@ -975,6 +1028,7 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
             });
           }
 
+          case "get_motion_reference":
           case "import_vmd_bytes":
           case "import_emotion_vmd_bytes": {
             const emotionOnly = tool === 'import_emotion_vmd_bytes';
@@ -987,6 +1041,23 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
               bytes.byteOffset + bytes.byteLength,
             ) as ArrayBuffer;
             const parsed = parseVmd(raw);
+            if (tool === 'get_motion_reference') {
+              // 后端内部传入 referenceKind='expression'：只读转换 parseVmd 的表情轨，不入库
+              if (a.referenceKind === 'expression') {
+                return ok(describeExpressionReference(parsed.clip));
+              }
+              if (!engine || capture.current) throw Error('引擎不可用或正在采样');
+              const rig = creationRig();
+              const adapted = adaptGenerated(parsed.clip, a.adaptation as Adaptation, st.model, rig.bones);
+              // 先保守精简适配后的骨轨再描述参考；时间长度与 IK 检查不变，不改原件
+              const slimmed = simplifyClipAdvanced(adapted.clip, {
+                rotationDeg: 0.5, translation: 0.02, maxRotationDeg: 1.5, maxTranslation: 0.05, smoothSigma: 0,
+              });
+              slimmed.clip.frameCount = adapted.clip.frameCount;
+              const reference = describeMotionExample(slimmed.clip, rig, engine.sampleFrame);
+              if (adapted.issue) reference.warnings.push(adapted.issue);
+              return ok(reference);
+            }
             const {clip, kept, dropped, morphCheck} = checkMorphs(parsed.clip,
               engine?.getModelName() ? engine.getMorphNames() : null);
             const morphCount = kept.length;
@@ -1003,19 +1074,25 @@ export function useToolExecutor(deps: ToolBridgeDeps) {
             const videoId = str(a.video_asset_id, '').trim();
             const parentId = str(a.parent_video_id, '').trim();
             const imported: Clip = videoId ? {...clip,videoSource:{kind:'generated',id:videoId,...(parentId ? {parentId} : {})}} : clip;
-            const saved=await addGenerated(name,imported,str(a.requestId,call.request_id));
-            return saved.ok ? ok({...saved.data as object,bone_tracks:Object.keys(clip.boneTracks).length,morph_tracks:morphCount,kept,dropped,morphCheck}) : saved;
+            let candidate=imported;
+            let adaptationReport;
+            if(!emotionOnly) {
+              try {
+                const result=adaptGenerated(imported,a.adaptation as Adaptation,st.model,engine?.getSkeleton()??[]);
+                candidate=result.clip;
+                adaptationReport=result.report;
+                if(result.issue) throw Error(result.issue);
+              } catch(e) {
+                const reason=e instanceof Error?e.message:'模型适配失败';
+                return {ok:false,error:`${reason}，未入库`};
+              }
+            }
+            const saved=await addGenerated(name,candidate,str(a.requestId,call.request_id));
+            return saved.ok ? ok({...saved.data as object,...(adaptationReport?{adaptationReport}:{}),bone_tracks:Object.keys(clip.boneTracks).length,morph_tracks:morphCount,kept,dropped,morphCheck}) : saved;
           }
 
-          case "export_vmd": {
-            const mode = modeOf(a.mode);
-            const { buffer, target, name } = exportMotion(st, a.target as MotionTarget, mode, a.aliases as Record<string,string>,st.model?.name);
-            const link = document.createElement("a");
-            link.href = URL.createObjectURL(new Blob([buffer], {type:"application/octet-stream"}));
-            link.download = name.replace(/\.vmd$/i, "") + ".vmd";
-            try { link.click(); } finally { setTimeout(()=>URL.revokeObjectURL(link.href),30000); }
-            return ok({ mode, target, file:link.download, delivery:"download_requested", bytes: buffer.byteLength });
-          }
+          case "export_vmd":
+            return { ok: false, error: "不支持直接导出。请在动作库中存盘，再到「资源管理 → VMD」下载。" };
         }
 
         return { ok: false, error: `未实现的工具：${tool}` };
@@ -1288,7 +1365,7 @@ const EDITOR_TOOLS = new Set([
   ...poseReads, ...poseWrites,
   'refine_hands', 'import_capture', 'transfer_video_face',
   'get_model_info','list_bones','list_morphs','get_pose_at_frame','schedule_motion',
-  'wrist_events','spatial_proposal','motion_report','inspect_motion','preview_motion',
-  'capture_pose_image','capture_motion_sheet','import_vmd_bytes','import_emotion_vmd_bytes',
+  'wrist_events','spatial_proposal','motion_report','inspect_motion','preview_motion','get_motion_reference',
+  'capture_pose_image','capture_hand_section','capture_motion_sheet','import_vmd_bytes','import_emotion_vmd_bytes',
   'generate_walk_cycle','generate_idle_breath','generate_motion','export_vmd',
 ]);

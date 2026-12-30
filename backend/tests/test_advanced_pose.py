@@ -24,10 +24,11 @@ ADV_WRITE = ('follow_body_point', 'repair_motion_artifacts', 'transfer_body_part
              'contact_hands', 'stabilize_contact')
 ADV_ALL = ADV_READONLY + ADV_WRITE
 
-# 一期工具：本次改动必须原样保留（set_toe_pose / set_initial_pose 为新增候选写，同样只试改不入库）。
-PHASE1_TOOLS = ('describe_rig', 'analyze_pose', 'find_motion_events', 'compare_motion',
+# 一期工具：本次改动必须原样保留（measure_hands 为新增只读双手测量；
+# set_toe_pose / set_initial_pose 为新增候选写，同样只试改不入库）。
+PHASE1_TOOLS = ('describe_rig', 'analyze_pose', 'measure_hands', 'find_motion_events', 'compare_motion',
                 'adjust_joint_pose', 'move_effector', 'orient_palm', 'set_hand_shape',
-                'retime_body_part', 'set_toe_pose', 'set_initial_pose')
+                'retime_body_part', 'set_toe_pose', 'set_upper_body_pose', 'set_initial_pose')
 
 # 每个工具一份能过 schema/转发的最小参数（target / source 由测试注入）。
 _MIN_ARGS = {
@@ -475,7 +476,7 @@ class PhaseOnePreserved(unittest.TestCase):
         self.assertEqual(
             motion_scope._CANDIDATE_TOOLS - set(ADV_WRITE),
             {'refine_hands', 'adjust_joint_pose', 'move_effector', 'orient_palm',
-             'set_hand_shape', 'retime_body_part', 'set_toe_pose', 'set_initial_pose'},
+             'set_hand_shape', 'retime_body_part', 'set_toe_pose', 'set_upper_body_pose', 'set_initial_pose'},
         )
 
     def test_save_tools_unchanged(self):

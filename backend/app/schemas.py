@@ -86,6 +86,23 @@ class ModelFilesOut(BaseModel):
 # ---------------------------------------------------------------- VMD
 
 
+class VmdAnalysisOut(BaseModel):
+    """资源库列表附带的 L1 分析摘要（`asset_summaries` 的子集）。
+
+    ★ 只有存在索引行时才有值；无索引行的资源为 `None`，前端须兼容缺失。
+    """
+
+    status: str
+    revision: int
+    segment_count: int
+    error: str | None = None
+    tags: list[str] | None = None
+    category: str | None = None
+    quality: int | None = None
+    source: str | None = None
+    reference_enabled: bool | None = None
+
+
 class VmdAssetOut(BaseModel):
     id: str
     name: str
@@ -103,6 +120,8 @@ class VmdAssetOut(BaseModel):
     sha256: str | None = None
     # ★ True 表示命中了已有的同 sha256 记录，服务端没有重复写盘
     reused: bool = False
+    # ★ L1 分析摘要（列表接口批量附带）；无索引行时为 None
+    analysis: VmdAnalysisOut | None = None
 
     model_config = {"from_attributes": True}
 
@@ -257,6 +276,7 @@ class VideoUploadIn(BaseModel):
 
 
 class VideoAssetOut(BaseModel):
+    reused: bool = False
     id: str
     name: str
     origin: Literal["uploaded", "generated"]
@@ -265,6 +285,8 @@ class VideoAssetOut(BaseModel):
     frame_count: int | None = None
     status: VideoStatus
     error: str | None = None
+    # ★ 转换成功的非致命提示（如表情合并降级原因）；无则 None
+    warning: str | None = None
     source_text: str | None = None
     # ★ AI 会话归属：AI 生成的视频记它；参考视频窗口上传的为空。
     session_id: str | None = None

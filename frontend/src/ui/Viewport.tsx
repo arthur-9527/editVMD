@@ -94,7 +94,13 @@ export default function Viewport({
         </button>
       )}
 
-      <StatusHUD kind={statusKind} message={statusMessage} engineReady={engineReady} busy={busy} />
+      <StatusHUD
+        kind={statusKind}
+        message={statusMessage}
+        engineReady={engineReady}
+        busy={busy}
+        onRefocus={() => engineRef.current?.refocusCamera()}
+      />
     </Card>
   );
 }

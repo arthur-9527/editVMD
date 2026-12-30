@@ -115,18 +115,32 @@ def append_expressions(data: bytes, supported: set[str], samples: dict[int, Weig
     total = count + len(extra) // MORPH_FRAME_SIZE
     return data[:pos] + struct.pack('<I', total) + data[pos+4:end] + extra + data[end:]
 
+def add_video_expressions(data: bytes, video: Path, pmx: Path, *, warnings: list[str] | None = None) -> bytes:
+    """尽力追加视频表情；骨骼动捕始终优先，降级原因可由调用方收集。"""
+    def warn(reason: str) -> None:
+        if warnings is not None:
+            warnings.append(reason)
 
-def add_video_expressions(data: bytes, video: Path, pmx: Path) -> bytes:
     try:
         from pymeshio.pmx import reader
         last = parse_vmd_meta(data)['frame_count']
         if not last:
+            warn('动捕结果没有有效帧，未添加视频表情')
             return data
         model = reader.read_from_file(str(pmx))
         supported = {m.name for m in model.morphs}
         if not any(supported.intersection(group) for group in CHANNELS):
+            warn('当前模型没有受支持的眨眼、口型或微笑表情')
             return data
-        return append_expressions(data, supported, sample_video(video, last))
+        samples = sample_video(video, last)
+        if not samples:
+            warn('面部采样不足或无法可靠对应人物，未添加视频表情')
+            return data
+        result = append_expressions(data, supported, samples)
+        if result == data:
+            warn('未检测到可追加的表情变化，已保留原动捕结果')
+        return result
     except Exception:
         log.warning('视频表情分析不可用，保留原动捕结果', exc_info=True)
+        warn('视频表情分析失败，已保留骨骼动捕结果')
         return data

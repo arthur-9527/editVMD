@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { emptyClip } from '../src/doc/types.ts';
+import { emptyClip, type Clip } from '../src/doc/types.ts';
 import { makeBoneKeyframe } from '../src/doc/clip-ops.ts';
 import { newProjectWith } from '../src/doc/project.ts';
 import { resolveMotion } from '../src/doc/motion-target.ts';
@@ -77,6 +77,51 @@ test('poseRig exposes valid standard controls and blocks duplicate, unmapped and
   const shared=poseRig(rig,[...names,'mapped-arm'],{左腕:'mapped-arm',右腕:'mapped-arm'});
   assert.equal(shared.index('左腕'),-1);
   assert.equal(shared.index('右腕'),-1);
+});
+
+test('describe_rig 沿绑定父链量体；analyze_pose 的腰高、髋高随动作变化，不用中心骨或足首替代',async()=>{
+  const {rig,names,clip,state,engine}=fixture(),session=new DraftSession();
+  const add=(name:string,parentIndex:number,bindTranslation:[number,number,number])=>{
+    names.push(name);
+    return rig.push({name,parentIndex,bindTranslation})-1;
+  };
+  add('センター',-1,[0,12,0]);
+  const waist=add('腰',-1,[0,10,0]);
+  rig[0].parentIndex=waist;
+  rig[0].bindTranslation=[0,3,0];
+  for(const side of ['左','右']) {
+    const h=side==='左'?1:-1;
+    const hip=add(side+'足',waist,[h,-1+h*.5,h*.5]);
+    const knee=add(side+'ひざ',hip,[0,-4,0]);
+    const ankle=rig[names.indexOf(side+'足首')];
+    ankle.parentIndex=knee;
+    ankle.bindTranslation=[0,side==='左'?-3:-4,0];
+  }
+  clip.boneTracks['腰']=[0,20].map(frame=>makeBoneKeyframe('腰',frame,{translation:{x:0,y:-frame/10,z:0}}));
+  const target=resolveMotion(state).receipt;
+  const inspect=(tool:string,driver=engine)=>inspectPose(tool,{target,frames:[0,20]},state,session,driver,()=>{});
+  const {dimensions:d}=await inspect('describe_rig');
+  assert.equal(d.shoulderWidth,4);
+  assert.equal(d.hipWidth,2);
+  assert.equal(d.waistHeight,10);
+  assert.equal(d.hipHeight,9);
+  assert.equal(d.torsoLength,5);
+  assert.deepEqual(d.左,{upperArmLength:1,forearmLength:1,armLength:2,thighLength:4,shinLength:3,legLength:7});
+  assert.equal(d.右.legLength,8);
+  assert.equal(d.armLength,2);
+  assert.equal(d.legLength,7.5);
+  const {samples}=await inspect('analyze_pose');
+  assert.deepEqual(samples.map(s=>[s.waistHeight,s.hipHeight]),[[10,9],[8,7]]);
+  assert.deepEqual((await inspect('describe_rig')).dimensions,d);
+  const incomplete={...engine,getRealBoneNames:()=>names.filter(n=>n!=='腰'&&n!=='右足')};
+  const {dimensions:partial}=await inspect('describe_rig',incomplete);
+  assert.equal(partial.waistHeight,null);
+  assert.equal(partial.hipWidth,null);
+  assert.equal(partial.左.legLength,7);
+  const {samples:missing}=await inspect('analyze_pose',incomplete);
+  assert.equal(missing[0].waistHeight,null);
+  assert.equal(missing[0].hipHeight,null);
+  assert.equal(session.pending,undefined);
 });
 
 test('poseEdit validates joint, wrist, hand-shape and local-retime requests',()=>{
@@ -223,10 +268,138 @@ test('事件工具支持取消；禁止越界、错误版本、换模型和不�
   const args={target,from:10,to:30,side:'左'};
   await assert.rejects(inspectPose('find_motion_events',args,state,session,engine,()=>{throw Error('取消');}),/取消/);
   await assert.rejects(inspectPose('analyze_pose',{target,frames:[31]},state,session,engine,()=>{}),/越界/);
+  for(const frame of [9,31]) await assert.rejects(inspectPose('measure_hands',{target,frame},state,session,engine,()=>{}),/越界/);
   const move={target,side:'左',x:.05,start:10,end:30};
   assert.throws(()=>previewPose('move_effector',{...move,start:9},state,session,engine,'bad'),/越界/);
   assert.throws(()=>previewPose('move_effector',move,{...state,model:{}},session,engine,'bad'),/模型已变更/);
   rig.find(b=>b.name==='左手首')!.bindTranslation=[1,0,0];
   assert.throws(()=>previewPose('move_effector',move,state,session,engine,'bad'),/超出臂长/);
   assert.equal(session.pending,undefined);
+});
+
+test('足ＩＫ 位移组要求映射骨和已有足 IK 控制轨',()=>{
+  const {rig,names,clip}=fixture(),model=poseRig(rig,names);
+  const args={start:0,end:20,fade:2,mode:'set',bodyKeys:[{frame:10,weights:{leftFootIk:{position_x:-1}}}]};
+  assert.throws(()=>poseEdit('set_upper_body_pose',args,model,clip),/映射/);
+  const bones=[...rig,{name:'左足ＩＫ',parentIndex:-1,bindTranslation:[0,0,0] as [number,number,number]}];
+  const model2=poseRig(bones,bones.map(b=>b.name));
+  assert.throws(()=>poseEdit('set_upper_body_pose',args,model2,clip),/足 IK 控制轨/);
+  clip.boneTracks['左足ＩＫ']=[makeBoneKeyframe('左足ＩＫ',0)];
+  assert.equal(poseEdit('set_upper_body_pose',args,model2,clip).op,'set_upper_body_pose');
+});
+
+test('analyze_pose 附 local 骨轨位移，缺轨为 null，0 为原位移',async()=>{
+  const {clip,state,engine}=fixture(),session=new DraftSession();
+  clip.boneTracks['左足ＩＫ']=[0,30,60].map(f=>makeBoneKeyframe('左足ＩＫ',f,{translation:{x:f/30,y:0,z:0}}));
+  const {samples}=await inspectPose('analyze_pose',{target:resolveMotion(state).receipt,frames:[30]},state,session,engine,()=>{});
+  assert.deepEqual(samples[0].local.leftFootIk,{x:1,y:0,z:0});
+  assert.equal(samples[0].local.center,null);
+  assert.equal(samples[0].local.rightFootIk,null);
+});
+
+test('measure_hands 默认返回 45 对唯一配对，骨点、掌宽、掌向与指节长度符合绑定骨点',async()=>{
+  const {state,engine}=fixture(),session=new DraftSession();
+  const target=resolveMotion(state).receipt;
+  const inspect=(extra:Record<string,unknown>={})=>inspectPose('measure_hands',{target,...extra},state,session,engine,()=>{});
+  const near=(p:{x:number;y:number;z:number},x:number,y:number,z:number)=>{
+    assert.ok(Math.abs(p.x-x)<1e-5&&Math.abs(p.y-y)<1e-5&&Math.abs(p.z-z)<1e-5);
+  };
+  const all=await inspect({frame:0});
+  assert.equal(all.frame,0);
+  assert.equal(all.evaluatedFrame,0);
+  assert.equal(all.space,'world');
+  assert.equal(all.distances.length,45);
+  assert.equal(new Set(all.distances.map(d=>`${d.a}|${d.b}`)).size,45);
+  assert.ok(all.distances.every(d=>typeof d.distance==='number'));
+  assert.deepEqual(all.missingBones,[]);
+  const labels=['拇指','食指','中指','无名指','小指'];
+  for(const [side,h] of [['左',1],['右',-1]] as const) {
+    const hand=all[side];
+    near(hand.wrist!,h*3,2,0);
+    near(hand.palmCenter!,h*3.1,2,0);
+    assert.equal(hand.palmWidth,0.3);
+    assert.ok(hand.palmNormalEstimate);
+    assert.ok(Math.abs(hand.palmNormalEstimate.x)<1e-5&&Math.abs(hand.palmNormalEstimate.y+1)<1e-5&&Math.abs(hand.palmNormalEstimate.z)<1e-5);
+    assert.deepEqual(Object.keys(hand.fingers),labels);
+    for(const [i,finger] of [...'親人中薬小'].entries()) {
+      const f=hand.fingers[labels[i]];
+      const z=(i-2)*.1;
+      assert.deepEqual(f.bones,[...(finger==='親'?'０１２':'１２３')].map(k=>side+finger+'指'+k));
+      assert.deepEqual(f.segmentLengths,[0.1,0.1]);
+      near(f.joints[0]!,h*3.2,2,z);
+      near(f.joints[1]!,h*3.3,2,z);
+      near(f.tip!,h*3.4,2,z);
+    }
+  }
+  const pairs=await inspect({frame:0,pairs:[['左拇指','左小指'],['左拇指','右拇指'],['左食指','左中指'],['左食指','右中指']]});
+  assert.deepEqual(pairs.distances.map(d=>`${d.a}→${d.b}`),['左拇指→左小指','左拇指→右拇指','左食指→左中指','左食指→右中指']);
+  assert.deepEqual(pairs.distances.map(d=>d.distance),[0.4,6.8,0.1,Math.round(Math.hypot(6.8,0.1)*1e5)/1e5]);
+});
+
+test('measure_hands 分离原件与试改候选，缺骨返回 null，错误版本与非法 frame、pairs 被拒绝',async()=>{
+  const {clip,state,engine,names}=fixture(),session=new DraftSession();
+  const target=resolveMotion(state).receipt;
+  const original=structuredClone(clip);
+  const inspect=(extra:Record<string,unknown>={})=>inspectPose('measure_hands',{target,frame:20,...extra},state,session,engine,()=>{});
+  const before=await inspect();
+  await assert.rejects(inspect({pendingVersion:'stale'}),/失效/);
+  const move=previewPose('move_effector',{target,start:10,end:30,side:'左',x:.05},state,session,engine,'mh');
+  const after=await inspect();
+  assert.deepEqual(after.左.wrist,before.左.wrist);
+  assert.deepEqual(after.右,before.右);
+  const draft=await inspect({pendingVersion:move.pendingVersion});
+  assert.notDeepEqual(draft.左.wrist,before.左.wrist);
+  assert.ok(Math.abs(draft.左.wrist!.x-3.1)<1e-5&&Math.abs(draft.左.wrist!.y-2)<1e-5&&Math.abs(draft.左.wrist!.z)<1e-5);
+  assert.deepEqual(draft.右,before.右);
+  assert.notEqual(draft.左.palmCenter!.x,before.左.palmCenter!.x);
+  await assert.rejects(inspect({pendingVersion:'wrong'}),/候选版本/);
+  assert.deepEqual(clip,original);
+  assert.equal(state.project.library.length,1);
+  const noLittle={...engine,getRealBoneNames:()=>names.filter(n=>n!=='左小指１')};
+  const missing=await inspectPose('measure_hands',{target,frame:20},state,session,noLittle,()=>{});
+  assert.deepEqual(missing.missingBones,['左小指１']);
+  assert.equal(missing.左.palmWidth,null);
+  assert.equal(missing.左.palmNormalEstimate,null);
+  assert.equal(missing.左.fingers.小指.joints[0],null);
+  assert.ok(missing.左.fingers.小指.joints[1]&&missing.左.fingers.小指.joints[2]);
+  assert.equal(missing.左.fingers.小指.segmentLengths[0],null);
+  assert.equal(missing.左.fingers.小指.segmentLengths[1],0.1);
+  assert.ok(missing.左.fingers.小指.tip);
+  assert.equal(missing.右.palmWidth,0.3);
+  assert.equal(typeof missing.distances.find(d=>d.a==='左小指')?.distance,'number');
+  const noTip={...engine,getRealBoneNames:()=>names.filter(n=>n!=='左人指３')};
+  const pairs=[['左食指','右食指'],['左拇指','右拇指']];
+  const partial=await inspectPose('measure_hands',{target,frame:20,pairs},state,session,noTip,()=>{});
+  assert.deepEqual(partial.missingBones,['左人指３']);
+  assert.equal(partial.左.fingers.食指.tip,null);
+  assert.deepEqual(partial.左.fingers.食指.segmentLengths,[0.1,null]);
+  assert.deepEqual(partial.distances.map(d=>d.distance),[null,6.8]);
+  for(const frame of [-1,1.5,'20']) await assert.rejects(inspect({frame}),/非负整数帧/);
+  for(const pairs of [[],[['左食指','左食指']],[['左拇指','左手']],[['左食指']],[['左食指','右食指','左中指']]])
+    await assert.rejects(inspect({frame:20,pairs}),/pairs 需为 1–45 对/);
+});
+
+test('capture_hand_section 原件与候选各采样对应 clip，缺网格拒绝不降级，失效版本与越界帧不采样',async()=>{
+  const {clip,state,engine}=fixture(),session=new DraftSession();
+  const target=resolveMotion(state).receipt;
+  const calls:{clip:Clip;frame:number}[]=[];
+  const record={...engine,sampleFrame:(c:Clip,f:number)=>{
+    calls.push({clip:c,frame:f});
+    return {positions:new Float32Array(0),evaluatedFrame:f};
+  }};
+  const inspect=(extra:Record<string,unknown>={})=>inspectPose('capture_hand_section',{target,frame:20,side:'左',...extra},state,session,record,()=>{});
+  await assert.rejects(inspect({pendingVersion:'stale'}),/失效/);
+  assert.equal(calls.length,0);
+  const move=previewPose('move_effector',{target,start:10,end:30,side:'左',x:.05},state,session,engine,'hs');
+  await assert.rejects(inspect(),/不能生成掌心剖面/);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].clip,clip);
+  assert.equal(calls[0].frame,20);
+  await assert.rejects(inspect({pendingVersion:move.pendingVersion}),/不能生成掌心剖面/);
+  assert.equal(calls.length,2);
+  assert.equal(calls[1].clip,session.pending!.edited);
+  assert.notEqual(calls[1].clip,clip);
+  assert.equal(calls[1].frame,20);
+  await assert.rejects(inspect({frame:61}),/越界/);
+  assert.equal(calls.length,2);
 });

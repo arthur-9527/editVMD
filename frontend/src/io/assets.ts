@@ -17,10 +17,34 @@
  */
 
 import { blobToBase64, bytesToBase64, del, getBytes, getJson, patchJson, postJson, putJson } from "./api.ts";
+import { contentDigest, modelFingerprint } from "./fingerprints.ts";
 
 // ---------------------------------------------------------------- 类型
 
 export type Origin = "uploaded" | "generated";
+
+/**
+ * 列表接口附带的 L1 分析摘要（后端 `asset_summaries` 的子集）。
+ *
+ * ★ 无索引行的资源没有这个对象（`analysis` 为 undefined/null）——
+ *   展示时必须按「待分析」兼容缺失，不能假设它一定存在。
+ */
+export interface VmdAnalysisSummary {
+  /** MOTION_INDEX_STATES 之一：pending/queued/extracting/analyzing/indexing/ready/partial/failed/unsupported/stale */
+  status: string;
+  revision: number;
+  segment_count: number;
+  /** 失败 / 部分完成的原因；悬停展示 */
+  error: string | null;
+  tags: string[] | null;
+  category: string | null;
+  /** 参考质量 0–100；`source === "program"` 时是程序估算值 */
+  quality: number | null;
+  /** text / vision / program；program = AI 不可用时的程序降级 */
+  source: string | null;
+  /** false = 用户已禁用该资源作为参考 */
+  reference_enabled: boolean | null;
+}
 
 export interface ModelAsset {
   id: string;
@@ -62,6 +86,8 @@ export interface VmdAsset {
   sha256: string | null;
   /** 服务端命中同 sha256 记录时为 true（没有重复写盘） */
   reused?: boolean;
+  /** L1 分析摘要；无索引行时缺失（展示为「待分析」） */
+  analysis?: VmdAnalysisSummary | null;
 }
 
 // ---------------------------------------------------------------- 模型
@@ -98,17 +124,14 @@ export async function uploadModelFolder(
   const pmx = files.find((f) => f.name.toLowerCase().endsWith(".pmx"));
   if (!pmx) throw new Error("所选文件夹里没有 .pmx 文件");
 
-  const payloadFiles = await Promise.all(
-    files.map(async (f) => ({
-      rel_path: relativePathOf(f),
-      data_base64: await blobToBase64(f),
-    })),
-  );
-
-  // ★ 查重指纹：只对主 PMX 算 SHA-256（几十 MB 的模型也算得动），
-  //   再配合总体积与文件数，避免「同 PMX 换贴图」被误判成同一份。
-  const pmx_sha256 = await sha256Hex(await pmx.arrayBuffer());
-  const size_bytes = files.reduce((n, f) => n + f.size, 0);
+  const entries = files.map(file => ({ file, path: relativePathOf(file) }));
+  const query = new URLSearchParams(await modelFingerprint(relativePathOf(pmx), entries));
+  const existing = await getJson<ModelAsset | null>(`/models/lookup?${query}`);
+  if (existing) return existing;
+  const payloadFiles = [];
+  for (const { file, path } of entries) {
+    payloadFiles.push({ rel_path: path, data_base64: await blobToBase64(file) });
+  }
 
   return postJson<ModelAsset>("/models/upload", {
     name: meta?.name,
@@ -116,9 +139,6 @@ export async function uploadModelFolder(
     bone_count: meta?.boneCount,
     morph_count: meta?.morphCount,
     files: payloadFiles,
-    pmx_sha256,
-    size_bytes,
-    file_count: files.length,
   });
 }
 
@@ -179,9 +199,10 @@ export async function uploadVmd(
   bytes: Uint8Array | ArrayBuffer,
   opts?: { modelId?: string; dataBase64?: string },
 ): Promise<VmdAsset> {
+  const sha256 = contentDigest(bytes);
+  const existing = await getJson<VmdAsset | null>(`/vmd/lookup?sha256=${sha256}`);
+  if (existing) return existing;
   const data_base64 = opts?.dataBase64 ?? bytesToBase64(bytes);
-  // ★ 先在本地算内容哈希，服务端据此查重（相同就不必再存一份）
-  const sha256 = await sha256Hex(toArrayBuffer(bytes));
   return postJson<VmdAsset>("/vmd/upload", { name, data_base64, model_id: opts?.modelId, sha256 });
 }
 

@@ -187,8 +187,9 @@ Docker 部署使用仓库根目录的 `.env`，本地开发使用 `backend/.env`
 | `EDITVMD_AI_ALLOWED_TOOLS` | 否 | 开放给 AI 的工具（逗号分隔） |
 | `EDITVMD_AI_MAX_SESSIONS` | 否 | 同时存活会话上限，默认 `10` |
 | `EDITVMD_MEDIA_ENABLED` | 否 | 是否启用媒体能力，默认 `true` |
-| `EDITVMD_VIDEO_MAX_SECONDS` | 否 | 参考视频时长上限（秒），默认 `30` |
-| `EDITVMD_VIDEO_MAX_MB` | 否 | 参考视频体积上限（MB），默认 `200` |
+| `EDITVMD_VIDEO_MAX_SECONDS` | 否 | 参考视频时长上限（秒），默认 `300` |
+| `EDITVMD_VIDEO_MAX_MB` | 否 | 参考视频体积上限（MiB），默认 `800` |
+| `EDITVMD_PERSON_SEG_MODEL` | 否 | 人物分割模型路径，默认仓库内 `backend/models/yolov8n-seg.onnx`（缺失时降级为 OpenCV HOG 框） |
 | `MOTIONCAP_VRAM_GB` | 否 | 动捕显存档位，默认 `8`，可按显卡调整 |
 
 > 修改 `.env` 后需重建应用容器才生效：

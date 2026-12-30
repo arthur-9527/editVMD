@@ -24,8 +24,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import delete, select, tuple_
+from sqlalchemy import delete, select, tuple_, insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+from ..db import engine
 from sqlalchemy.orm import Session
 
 from ..config import settings
@@ -284,7 +287,8 @@ def _upsert_history(
             {"kind": s.kind, "seq": s.seq, "label": s.label, "snapshot": s.snapshot}
             for s in steps
         ]
-        stmt = pg_insert(HistoryStep).values(rows)
+        insert_fn = sqlite_insert if engine.dialect.name == "sqlite" else pg_insert
+        stmt = insert_fn(HistoryStep).values(rows)
         stmt = stmt.on_conflict_do_update(
             index_elements=["kind", "seq"],
             set_={"label": stmt.excluded.label, "snapshot": stmt.excluded.snapshot},

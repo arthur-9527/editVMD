@@ -20,6 +20,7 @@
     "test:ai": "node --experimental-strip-types --test tests/ai-*.test.mts tests/motion-*.test.mts"
   },
   "dependencies": {
+    "@noble/hashes": "1.8.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "lucide-react": "^1.77.0",

@@ -20,10 +20,11 @@ RUN pnpm build
 # ---------------------------------------------------------------- 后端运行
 FROM python:3.12-slim
 
-# ★ 已去内嵌化：本镜像不再加载 onnxruntime / tokenizers，无需 libgomp1。
-#   仅保留 ca-certificates 供 HTTPS 客户端（调用远端推理服务）使用。
+# ★ onnxruntime（人物分割 backend/models/yolov8n-seg.onnx）需要 libgomp1；
+#   ffmpeg 供视频分段编码（media/video_capture.py，缺失时退回 OpenCV 恒帧率采样）。
+#   ca-certificates 供 HTTPS 客户端（调用远端推理服务）使用。
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates libgl1 libegl1 libglib2.0-0 libportaudio2 \
+ && apt-get install -y --no-install-recommends ca-certificates ffmpeg libgomp1 libgl1 libegl1 libglib2.0-0 libportaudio2 \
  && rm -rf /var/lib/apt/lists/*
 
 ENV PYTHONUNBUFFERED=1 \
@@ -53,7 +54,7 @@ RUN pip install --no-cache-dir --no-deps \
       "pyjwt[crypto]>=2.10.1" "python-multipart>=0.0.9" \
       "sse-starlette==3.0.3" "typing-inspection>=0.4.1" "sniffio>=1.0.0"
 
-# 代码层（已去内嵌化：不再含 motiongen/ expressiongen/ 模型目录）
+# 代码层（含 backend/models/yolov8n-seg.onnx 人物分割模型，见 models/README.md）
 COPY backend /app/backend
 
 # 前端产物（与后端同源托管）

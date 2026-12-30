@@ -62,8 +62,11 @@ class ToolBridge:
         self._broadcast = broadcast
         self._timeout = timeout
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        self.scope = MotionScope()
+        self.scope = MotionScope(session_id_provider=session_id_provider)
         self.client_id = ''
+        # ★ 每轮模型上下文（session.send 按 editor_context 写入）：
+        #   {assetId, boneMap, target}。工具在本轮内读取，避免跨轮混用。
+        self.round_context: dict[str, Any] = {'assetId': None, 'boneMap': {}, 'target': None}
 
     @property
     def session_id(self) -> str | None:

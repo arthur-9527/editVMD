@@ -100,8 +100,11 @@ class AISession:
 
         # ★ 编辑器工具桥（MCP 工具 → 浏览器）。在 start() 里随 SDK 会话一起构造。
         self._bridge: Any = None
+        self._video_relay = None
         # MCP server 配置（构造后缓存，避免重复 build）
         self._mcp_servers: dict[str, Any] | None = None
+        # ★ 看图工具是否已注册（视觉自检失败时 start() 会隐藏；send() 据此决定是否按轮补提示）。
+        self._image_tools_active = True
 
         # 当前消息的聚合缓冲
         self._current_message_id: str | None = None
@@ -175,14 +178,24 @@ class AISession:
         except Exception as exc:  # noqa: BLE001 - 目录建不出也不阻断连接
             log.warning("[ai] 创建会话目录失败 %s: %s", self.session_id, exc)
 
+        exclude = self._excluded_tools()
+        self._image_tools_active = not exclude
         opts = opt.build_options(
             resume=self._resume,
-            mcp_servers=self._build_mcp_servers(),
-            extra_allowed_tools=self._mcp_allowed_tools(),
+            mcp_servers=self._build_mcp_servers(exclude),
+            extra_allowed_tools=self._mcp_allowed_tools(exclude),
             cwd=self.cwd,
+            with_image_tools=not exclude,
         )
-        self._client = ClaudeSDKClient(opts)
-        await self._client.connect()
+        from .video_input import VideoRelay
+        if self._bridge is not None:
+            self._video_relay = VideoRelay(opts.env, self._bridge.scope)
+        try:
+            self._client = ClaudeSDKClient(opts)
+            await self._client.connect()
+        except BaseException:
+            await self._close_relay()
+            raise
         self._connected = True
         self._last_used = time.time()
         self._pump_task = asyncio.create_task(self._pump())
@@ -190,11 +203,45 @@ class AISession:
 
     # ------------------------------------------------ 编辑器工具（MCP）
 
-    def _build_mcp_servers(self) -> dict[str, Any] | None:
+    async def _close_relay(self):
+        relay, self._video_relay = self._video_relay, None
+        if relay:
+            await asyncio.to_thread(relay.close)
+
+    def _vision_check_failed(self) -> bool:
+        """模型视觉自检是否失败。只读已保存状态，不重新发起探测。"""
+        try:
+            from . import model_check
+
+            return model_check.state(opt.settings).get('status') == 'failed'
+        except Exception:  # noqa: BLE001 - 状态读不出按未失败处理
+            return False
+
+    def _excluded_tools(self) -> frozenset[str]:
+        """在构造 MCP、授权白名单和提示词之前，统一处理编辑器和存盘视觉能力。"""
+        hidden = self._hidden_image_tools()
+        if not hidden:
+            return frozenset()
+        from .tools.server import STORAGE_IMAGE_TOOLS
+        return hidden | STORAGE_IMAGE_TOOLS
+
+    def _hidden_image_tools(self) -> frozenset[str]:
+        """视觉自检失败时不注册的看图工具名；否则为空。"""
+        if not self._vision_check_failed():
+            return frozenset()
+        try:
+            from .tools.server import image_tool_names
+
+            return image_tool_names()
+        except Exception:  # noqa: BLE001
+            return frozenset()
+
+    def _build_mcp_servers(self, exclude: frozenset[str] = frozenset()) -> dict[str, Any] | None:
         """构造「本会话专属」的编辑器工具 server。
 
         ★ 每会话一个实例：它的 bridge 捕获本会话的 session_id，
           因此工具请求只会发给本会话所属的浏览器标签。
+        ★ exclude（视觉自检失败时的看图工具）不注册。
         ★ 构造失败（如 SDK 无 create_sdk_mcp_server）时返回 None，
           会话照常可用，只是没有编辑器工具 —— 不能因为工具挂不上就断开对话。
         """
@@ -205,19 +252,25 @@ class AISession:
             from .tools.server import build_server
 
             self._bridge = ToolBridge(lambda: self.session_id, broadcast=self._broadcast)
-            server = build_server(self._bridge)
+            async def capture_progress(label):
+                if self.is_streaming and not self._interrupted:
+                    self._progress.capture_label = label
+                    await self._notify_status()
+
+            self._bridge.capture_progress = capture_progress
+            server = build_server(self._bridge, exclude)
             self._mcp_servers = {"editvmd": server}
         except Exception as exc:  # noqa: BLE001
             log.exception("[ai] 编辑器工具初始化失败（对话继续，但无编辑能力）: %s", exc)
             self._mcp_servers = {}
         return self._mcp_servers or None
 
-    def _mcp_allowed_tools(self) -> list[str]:
-        """编辑器工具在 allowed_tools 里的全名。"""
+    def _mcp_allowed_tools(self, exclude: frozenset[str] = frozenset()) -> list[str]:
+        """编辑器工具在 allowed_tools 里的全名；exclude 中的不给。"""
         try:
             from .tools.server import mcp_tool_names
 
-            return mcp_tool_names()
+            return mcp_tool_names(exclude)
         except Exception:  # noqa: BLE001
             return []
 
@@ -234,6 +287,7 @@ class AISession:
         # ★ 先把等待中的编辑器工具请求全部失败掉 —— 否则它们会一直等到超时
         if self._bridge is not None:
             try:
+                self._bridge.capture_paused = True
                 self._bridge.fail_all("会话已停止")
             except Exception:  # noqa: BLE001
                 pass
@@ -250,6 +304,7 @@ class AISession:
                 await self._client.disconnect()
             except Exception as exc:  # noqa: BLE001
                 log.warning("[ai] disconnect 异常 session=%s: %s", self.session_id, exc)
+        await self._close_relay()
         self._client = None
         self._connected = False
         self._state = SessionState.IDLE
@@ -259,6 +314,8 @@ class AISession:
     async def interrupt(self) -> None:
         """中断当前 turn（会话保持）。"""
         self._interrupted = True
+        if self._bridge:
+            self._bridge.capture_paused = True
         self._progress = ToolProgress()
         if self._client is not None and self._connected:
             try:
@@ -275,6 +332,19 @@ class AISession:
         存库分两份：content 是用户原文，raw 里另存 editor_context，
         这样历史回放时不会把上下文标记当成用户说过的话。
         """
+        # ★ 视觉自检状态相对连接时发生变化：用既有 resume 逻辑在空闲窗口刷新
+        #   （stop+start，带 sdk_session_id 保留历史，工具按新 exclude 重建）。
+        #   不打断在途请求：streaming 时跳过，留到下一次空闲 send 再刷新。
+        if self.is_connected and self.is_idle and self._vision_check_failed() != (not self._image_tools_active):
+            try:
+                if self.sdk_session_id:
+                    self._resume = self.sdk_session_id
+                self._mcp_servers = None  # 置空缓存，让工具按新 exclude 重建
+                await self.stop()
+                await self.start()
+            except Exception as exc:  # noqa: BLE001 - 刷新失败不阻断本轮，按轮提示兜底
+                log.warning("[ai] 视觉状态刷新重连失败 session=%s: %s", self.session_id, exc)
+
         if not self.is_connected:
             raise RuntimeError("会话未连接")
 
@@ -309,12 +379,37 @@ class AISession:
         )
 
         # ③ 仅附加输入框明确绑定的 @ 引用。工作目录和当前编辑器状态均为内部信息。
+        # ★ editor_context 里的 {kind:"model"} 条目只给 dimensions 用；
+        #   motion_scope 只认 clip/placement/video，先剥离避免它清空 refs/videos。
+        from . import dimensions
+
         if self._bridge:
             self._bridge.client_id = client_id
-            scope = self._bridge.scope.begin(editor_context, prompt)
+            scope = self._bridge.scope.begin(dimensions.scope_context(editor_context), prompt)
+            # ★ 每轮锁定模型上下文（assetId/boneMap/尺寸），供入库 adaptation 使用，
+            #   避免跨轮混用；老客户端回落工作区，显式空模型不回退。
+            self._bridge.round_context = await dimensions.round_context(editor_context)
+            self._bridge.round_context["userText"] = prompt
         else:
             scope = '编辑器未连接'
-        full_prompt = f"[动作和视频引用] {scope}\n[用户消息] {prompt}"
+        video_context = self._bridge.scope.video_prompt() if self._bridge else (
+            '[视频上下文] 当前会话未绑定视频；若用户要处理视频，请提示其使用 @ 选择视频。'
+        )
+        # 当前模型的角色尺寸（服务端从存储 PMX 计算的可信数值；无模型/无尺寸时为空）。
+        # ★ 模型信息（assetId + 映射）由 editor_context 每轮显式携带；老客户端回落工作区。
+        dim_block = await dimensions.prompt_block(editor_context)
+        full_prompt = (
+            f"[动作和视频引用] {scope}\n{video_context}\n"
+            + (dim_block + "\n" if dim_block else "")
+            + f"[用户消息] {prompt}"
+        )
+        # ★ 每轮只读视觉自检状态（不重新探测）；自检失败且看图工具仍注册时
+        #   （空闲刷新被在途请求挡住或刷新失败），按轮补一句提示兜底。
+        #   系统提示保持连接时定型的稳定变体，前缀缓存不受影响。
+        if self._image_tools_active and self._vision_check_failed():
+            from . import prompts
+
+            full_prompt = prompts.VISION_UNAVAILABLE_NOTE + "\n" + full_prompt
 
         # 消息泵可能在 query 返回前就收到首个工具调用。
         self._state = SessionState.STREAMING
@@ -347,6 +442,7 @@ class AISession:
                     await self._client.disconnect()
             except Exception:  # noqa: BLE001
                 pass
+            await self._close_relay()
             self._client = None
             self._connected = False
             await self._broadcast("system:error", {"session_id": self.session_id, "error": f"AI 连接异常：{exc}"})
@@ -524,6 +620,8 @@ class AISession:
         max_turns = opt.settings.ai_max_turns
         max_turns_reached = stop_reason == "max_turns" or (is_error and num_turns >= max_turns)
         content = public_reply(full_text or "", allow_options=not (self._interrupted or is_error or max_turns_reached))
+        if self._bridge and '## options\n' in content:
+            self._bridge.scope.bind_video_choices(content)
 
         # 中断分支
         if self._interrupted:
@@ -573,6 +671,7 @@ class AISession:
         )
 
         success = (not is_error) or max_turns_reached
+        log.info('ai_result_ok' if success else 'ai_result_error')
         await self._broadcast(
             "message:complete",
             {

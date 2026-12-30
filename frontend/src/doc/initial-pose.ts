@@ -23,7 +23,7 @@ export function initialPoseEdit(args:Record<string,unknown>,index:(name:string)=
 
 // 上臂、前臂相对水平向外的仰角，以及向前的分量。按静止骨架求局部旋转，
 // 不能把同一组欧拉角同时用于 A 字和 T 字绑定的模型。
-function restPose(rig:RigBone[],preset:InitialPreset,bones:string[]) {
+export function restPose(rig:RigBone[],preset:InitialPreset,bones:string[]) {
   const rest=rigPose(rig);
   const joints:Record<string,Quat4>=Object.fromEntries(bones.map(n=>[n,identity]));
   for(const side of ['左','右']) {

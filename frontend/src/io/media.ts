@@ -1,13 +1,13 @@
 /**
  * 视频捕捉（参考视频 → 动作）接口封装。
  *
- * 与 assets.ts 同一套约定：走相对路径 /api，JSON + base64（本机无 multipart）。
+ * 视频直接发送 File，避免大文件的 Base64 字符串超出浏览器上限。
  *
  * ★ 视频捕捉有**独立目录与独立接口**（`/api/media/capture/videos/*`）：
  *   AI 生成的视频与动作在会话目录里，不会进入这里的列表。
  *
  * 能力2（参考视频 → 动作）的全部数据来源：
- *   - 上传 mp4（base64）
+ *   - 上传 mp4（二进制）
  *   - 列出视频（含 status：queued/converting/ready/failed）
  *   - 预览某个视频（<video src>，后端支持 Range）
  *   - 触发「生成动作」（后台跑，立即 202；之后轮询列表看 status）
@@ -15,14 +15,16 @@
  *   - 丢弃生成动作（用户在动作库删除条目后调用，视频退回待生成）
  */
 
-import { blobToBase64, del, getJson, postJson } from "./api.ts";
+import { apiUrl, del, getJson, postBinary, postJson } from "./api.ts";
 
-const PREFIX = "/api";
+import { fileDigest } from "./fingerprints.ts";
+
 const CAPTURE = "/media/capture/videos";
 
 export type VideoStatus = "queued" | "converting" | "ready" | "failed";
 
 export interface VideoAsset {
+  reused?: boolean;
   id: string;
   name: string;
   origin: "uploaded" | "generated";
@@ -46,20 +48,15 @@ export interface VideoAsset {
 
 /** 上传参考视频（外部文件 → 系统存储）。 */
 export async function uploadReferenceVideo(file: File): Promise<VideoAsset> {
-  const data_base64 = await blobToBase64(file);
-  const name = file.name.replace(/\.mp4$/i, "");
-  // 尽量读一下时长（给后端做上限校验；读不到就不传）
-  let durationMs: number | undefined;
-  try {
-    durationMs = await probeDurationMs(file);
-  } catch {
-    durationMs = undefined;
-  }
-  return postJson<VideoAsset>(`${CAPTURE}/upload`, {
-    name,
-    data_base64,
-    duration_ms: durationMs,
-  });
+  if (file.size > 800 * 1024 * 1024) throw new Error("视频大小不能超过 800 MiB");
+  const digest = await fileDigest(file);
+  const existing = await getJson<VideoAsset | null>(`${CAPTURE}/lookup?sha256=${digest}`);
+  if (existing) return existing;
+  const query = new URLSearchParams({ name: file.name.replace(/\.mp4$/i, "") });
+  const durationMs = await probeDurationMs(file).catch(() => 0);
+  if (durationMs > 300_000) throw new Error("视频时长不能超过 5 分钟");
+  if (durationMs > 0) query.set("duration_ms", String(durationMs));
+  return postBinary<VideoAsset>(`${CAPTURE}/upload-binary?${query}`, file);
 }
 
 export function listVideos(): Promise<VideoAsset[]> {
@@ -92,7 +89,7 @@ export function discardVideoAction(videoId: string): Promise<{
 
 /** 视频预览地址（给 <video src>；后端支持 HTTP Range）。 */
 export function videoRawUrl(videoId: string): string {
-  return `${PREFIX}${CAPTURE}/${videoId}/raw`;
+  return apiUrl(`${CAPTURE}/${videoId}/raw`);
 }
 
 /**
@@ -102,12 +99,12 @@ export function videoRawUrl(videoId: string): string {
  *   不写 storage/vmd、不出现在「导入 VMD」列表里。
  */
 export function videoVmdUrl(videoId: string): string {
-  return `${PREFIX}${CAPTURE}/${videoId}/vmd`;
+  return apiUrl(`${CAPTURE}/${videoId}/vmd`);
 }
 
 /** 固定首帧 pose.png 的地址。 */
 export function poseImageUrl(): string {
-  return `${PREFIX}/media/pose`;
+  return apiUrl("/media/pose");
 }
 
 /** 用隐藏的 <video> 读一段 mp4 的时长（毫秒）。 */

@@ -28,7 +28,9 @@ import {
   type OverlayPrimitive,
 } from "reze-engine";
 import type { CameraKeyframe, Clip, ModelRef, Quat4, Vec3Like } from "../doc/types.ts";
+import { withCameraPose, type CameraPoseLike } from "../ai/pose-camera.ts";
 import { EngineClipStore } from "./clip-store.ts";
+import { sectionMesh } from "./section-mesh.ts";
 import { getPreset, type LiveSettings } from "./render-presets.ts";
 import { applyLiveSettings, loadSettings } from "./render-settings.ts";
 import { hitTestBoneMarkers, type BoneMarkerPoint } from "../lib/bone-overlay.ts";
@@ -67,6 +69,8 @@ export interface EngineHostHandle {
   ) => Promise<ModelRef>;
   getEngine: () => Engine | null;
   getModelName: () => string | null;
+  /** 重新计算模型取景目标；头骨不可用时按全骨架包围盒兜底 */
+  refocusCamera: () => void;
   /** 实时应用画面设置（滑块调用）；不触发重建 */
   applyLive: (live: LiveSettings) => void;
 
@@ -102,9 +106,17 @@ export interface EngineHostHandle {
   /** 引擎侧骨骼名（PMX 骨架顺序） */
   getBoneNames: () => string[];
   getRealBoneNames: () => string[];
-  sampleFrame: (clip: Clip, frame: number, color?: boolean) => {
+  /** 当前相机姿态（target/欧拉/距离/fov），多角度截图的基准。 */
+  getCameraPose: () => CameraPoseLike;
+  /**
+   * 采样一帧。pose 给了就临时覆盖相机（仅色彩分支生效），finally 保证还原：
+   * 截图失败也不留残相机。骨架坐标与视角无关，color 分支才需要相机正确。
+   */
+  sampleFrame: (clip: Clip, frame: number, color?: boolean, pose?: CameraPoseLike | null, handBones?: Int8Array) => {
     positions: Float32Array;
     evaluatedFrame: number;
+    /** 仅手掌剖面请求在同一次求值中读取蒙皮，普通采样不复制网格。 */
+    mesh?: ReturnType<typeof sectionMesh>;
     image?: HTMLCanvasElement;
     points?: ({x:number; y:number} | null)[];
   };
@@ -224,6 +236,8 @@ export type BoneOverlayMode = "none" | "all" | "main";
 
 /** 一根骨骼的层级信息（供左栏建树） */
 export interface SkeletonBoneInfo {
+  ikTargetIndex?: number;
+  ikLinks?: {boneIndex:number}[];
   bindTranslation: [number,number,number];
   tail?: [number,number,number];
   name: string;
@@ -480,6 +494,53 @@ export default function EngineHost({ onReady, onStatus, onRaycast, onGizmoDrag }
 
         // 骨名翻译（唯一收口）：文档/UI 用标准名，引擎用模型真实名
         const toModelBone = (name: string): string => boneResolverRef.current(name);
+
+        /**
+         * 把相机目标放到头部附近；映射失败或头骨命名异常时，改用全骨架
+         * 包围盒中心，避免引擎保留默认目标而只拍到人物下半身。
+         */
+        const focusCameraOnModel = (model: Model): boolean => {
+          try {
+            const skel = model.getSkeleton().bones;
+            const mappedHead = toModelBone("頭");
+            const head =
+              skel.find((b) => b.name === mappedHead) ??
+              skel.find((b) => b.name.includes("頭") || b.name.includes("头")) ??
+              skel.find((b) => /head/i.test(b.name));
+            const headPos = head ? model.getBoneWorldPosition(head.name) : null;
+            if (headPos) {
+              engine.setCameraTarget(new Vec3(headPos.x, headPos.y - 3, headPos.z));
+              return true;
+            }
+
+            let minX = Infinity;
+            let minY = Infinity;
+            let minZ = Infinity;
+            let maxX = -Infinity;
+            let maxY = -Infinity;
+            let maxZ = -Infinity;
+            for (const bone of skel) {
+              const pos = model.getBoneWorldPosition(bone.name);
+              if (!pos) continue;
+              minX = Math.min(minX, pos.x);
+              minY = Math.min(minY, pos.y);
+              minZ = Math.min(minZ, pos.z);
+              maxX = Math.max(maxX, pos.x);
+              maxY = Math.max(maxY, pos.y);
+              maxZ = Math.max(maxZ, pos.z);
+            }
+            if (![minX, minY, minZ, maxX, maxY, maxZ].every(Number.isFinite)) {
+              console.warn("[editVMD] 无法计算模型骨架范围，保留当前相机目标");
+              return false;
+            }
+            engine.setCameraTarget(new Vec3((minX + maxX) / 2, minY + (maxY - minY) * 0.55, (minZ + maxZ) / 2));
+            return true;
+          } catch (err) {
+            console.warn("[editVMD] 相机对焦失败：", err);
+            return false;
+          }
+        };
+
         const samples = new WeakMap<Clip, {resolver: BoneResolver; store: EngineClipStore}>();
         const toStdBone = (name: string): string => boneReverseRef.current(name);
 
@@ -596,6 +657,14 @@ export default function EngineHost({ onReady, onStatus, onRaycast, onGizmoDrag }
         const handle: EngineHostHandle = {
           getEngine: () => engineRef.current,
           getModelName: () => modelNameRef.current,
+          refocusCamera: () => {
+            const model = getModel();
+            if (!model) {
+              console.warn("[editVMD] 没有可供对焦的模型");
+              return;
+            }
+            focusCameraOnModel(model);
+          },
 
           applyLive: (live: LiveSettings) => {
             const eng = engineRef.current;
@@ -663,8 +732,9 @@ export default function EngineHost({ onReady, onStatus, onRaycast, onGizmoDrag }
           },
 
           getRealBoneNames: () => getModel()?.getSkeleton().bones.map(b => b.name) ?? [],
+          getCameraPose: () => engine.getCameraPose(),
           // 独立注册名，单帧同步借用模型，绝不跨 await 持有视口。
-          sampleFrame: (clip, frame, color) => {
+          sampleFrame: (clip, frame, color, pose, handBones) => {
             const model = getModel();
             if (!model || !Number.isSafeInteger(frame) || frame < 0 || frame > clip.frameCount) {
               throw Error("没有模型或采样帧越界");
@@ -679,7 +749,7 @@ export default function EngineHost({ onReady, onStatus, onRaycast, onGizmoDrag }
               cached = {resolver, store: new EngineClipStore(clip, resolver)};
               samples.set(clip, cached);
             }
-            try {
+            const capture = () => {
               model.loadClip(key, cached.store.getMap());
               model.show(key);
               model.seek(frame / 30);
@@ -690,6 +760,7 @@ export default function EngineHost({ onReady, onStatus, onRaycast, onGizmoDrag }
               if (clock.animationName !== key || evaluatedFrame !== frame) throw Error("引擎未到达请求帧");
               const positions = Float32Array.from(boneMarkerPositions(model));
               if (!positions.length || !positions.every(Number.isFinite)) throw Error("骨架坐标无效");
+              if (handBones) return {positions, evaluatedFrame, mesh: sectionMesh(model, handBones)};
               if (!color) return {positions, evaluatedFrame};
               const image = document.createElement("canvas");
               const scale = Math.min(1, 960 / Math.max(canvas.width, canvas.height));
@@ -704,6 +775,11 @@ export default function EngineHost({ onReady, onStatus, onRaycast, onGizmoDrag }
                 return p ? {x:p.x*image.width/rect.width,y:p.y*image.height/rect.height} : null;
               });
               return {positions,evaluatedFrame,image,points};
+            };
+            try {
+              // ★ 多角度：pose 临时覆盖相机，withCameraPose 的 finally 还原为覆盖前
+              //   的值（null = 释放，orbit / 相机 VMD 接管）。抛错也不留残相机。
+              return color && pose ? withCameraPose(engine, pose, capture) : capture();
             } finally {
               if (before.animationName) {
                 model.show(before.animationName);
@@ -733,6 +809,8 @@ export default function EngineHost({ onReady, onStatus, onRaycast, onGizmoDrag }
               name: toStdBone(b.name),
               parentIndex: b.parentIndex,
               bindTranslation: b.bindTranslation, tail: b.tail,
+              ikTargetIndex: b.ikTargetIndex,
+              ikLinks: b.ikLinks?.map(({boneIndex}) => ({boneIndex})),
               children: [...(b.children ?? [])],
             }));
           },
@@ -1109,25 +1187,8 @@ export default function EngineHost({ onReady, onStatus, onRaycast, onGizmoDrag }
               console.warn("[editVMD] autoStyleGroups 失败：", styleErr);
             }
 
-            // 相机对准角色头部。
-            // ★ 注意：Bone 接口没有 position 字段（只有 name / parentIndex /
-            //   bindTranslation / tail），所以必须走 model.getBoneWorldPosition()。
-            //   早期版本读 bones[].position 恒为 undefined，这段是死代码，
-            //   相机一直停在默认的 (0, 12.5, 0)，模型可能整只在取景框外。
-            try {
-              const skel = model.getSkeleton().bones;
-              const mappedHead = toModelBone("頭");
-              const head =
-                skel.find((b) => b.name === mappedHead) ??
-                skel.find((b) => b.name.includes("頭") || b.name.includes("头")) ??
-                skel.find((b) => /head/i.test(b.name));
-              const headPos = head ? model.getBoneWorldPosition(head.name) : null;
-              if (headPos) {
-                engine.setCameraTarget(new Vec3(headPos.x, headPos.y - 3, headPos.z));
-              }
-            } catch {
-              /* 相机微调失败不影响加载 */
-            }
+            // 相机优先对准头部；骨骼映射中断或命名异常时使用全骨架范围兜底。
+            focusCameraOnModel(model);
 
             modelNameRef.current = MODEL_KEY;
 

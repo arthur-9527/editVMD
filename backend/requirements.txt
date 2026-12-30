@@ -34,12 +34,18 @@ Pillow==12.0.0
 python-dotenv>=1.0.0
 
 # ---------------------------------------------------------------- 远端推理服务
-# ★ 动作 / 表情生成已**去内嵌化**：本进程不再加载 onnxruntime / tokenizers，
+# ★ 动作 / 表情生成已**去内嵌化**：本进程不加载动作模型 / tokenizers，
 #   改为通过 HTTP 调用独立的 text2motion 服务（见 backend/app/gen_client.py）。
-#   上传视频的面部关键点使用下方独立的本地 CPU 推理依赖。
 #   视频动捕同理：offline 模式走 motioncap 服务（backend/app/media/flowhmr_client.py）。
 
+# ---------------------------------------------------------------- 人物分割（本地 CPU）
+# 多人扫描 / 遮罩管线（backend/app/media/person_mask.py）用仓库内
+# backend/models/yolov8n-seg.onnx 做实例分割；模型缺失或本依赖不可用时
+# 自动降级为 OpenCV HOG（只有框、无像素 mask），不阻断其它功能。
+onnxruntime>=1.18.0
+
 # ---------------------------------------------------------------- 媒体（视频 → 动作）
+# 上传视频的面部关键点使用下方独立的本地 CPU 推理依赖。
 # 参考视频 / 文本生成动作的动捕客户端（backend/app/media/animchar.py）。
 # MiniMax i2v 用标准库 urllib；glb2vmd 已内嵌（backend/app/media/glb2vmd_core/）。
 requests>=2.31.0

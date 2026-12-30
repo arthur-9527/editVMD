@@ -9,6 +9,8 @@ venv/
 # Node
 node_modules/
 frontend/dist/
+frontend/dist-electron/
+frontend/release/
 .vite/
 *.tsbuildinfo
 
@@ -69,3 +71,6 @@ docs/
 
 # 本地测试/推理环境（脚本、compose、模型权重、mocap 产物，不入库）
 /test/
+
+# 本地 text2motion 运行集（模型权重体积大，单独下载/拷贝，不入库）
+backend/app/text2motion_runtime/

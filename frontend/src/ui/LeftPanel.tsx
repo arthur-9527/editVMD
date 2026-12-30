@@ -11,14 +11,11 @@ import {
   Box,
   ChevronRight,
   FolderUp,
-  HardDriveDownload,
   HelpCircle,
   Image,
   Redo2,
-  Save,
   Undo2,
   Upload,
-  Video,
 } from "lucide-react";
 import { Card } from "./primitives/Card.tsx";
 import { Field } from "./primitives/Field.tsx";
@@ -53,18 +50,10 @@ export interface LeftPanelProps {
   // ---- 上传：外部文件 → 系统存储 ----
   onPickPmx: () => void;
   onPickVmd: () => void;
-  // ---- 导入 / 保存（系统存储）----
-  /** 打开系统资源弹窗并停在「模型」页（导入模型） */
-  onOpenAssetsModels?: () => void;
-  /** 打开系统资源弹窗并停在「VMD」页（导入 VMD） */
-  onOpenAssetsVmd?: () => void;
-  /** 把动作库里所有动作保存进系统存储（origin=generated） */
-  onSaveActions?: () => void;
+  // ---- 资源管理（系统存储）----
+  onOpenAssets: () => void;
   /** 后端是否可用（不可用时系统相关菜单置灰） */
   systemAvailable?: boolean;
-  onExportVmd: (tracks: "all" | "motion" | "morphs") => void;
-  /** 导出相机 VMD（独立文件） */
-  onExportCamera?: () => void;
   onReset: () => void;
   busy: boolean;
   hasModel: boolean;
@@ -87,11 +76,15 @@ export interface LeftPanelProps {
   /** 相机轨是否驱动视口 */
   cameraVmdEnabled?: boolean;
   onToggleCameraVmd?: () => void;
+  /** 画布悬浮卡片显隐 */
+  panelVisibility?: {
+    props: boolean;
+    camera: boolean;
+    render: boolean;
+    info: boolean;
+  };
+  onTogglePanel?: (panel: "props" | "camera" | "render" | "info") => void;
 
-  // ---- 参考视频窗口 ----
-  /** 参考视频悬浮窗是否打开 */
-  videoWindowOpen?: boolean;
-  onToggleVideoWindow?: () => void;
 }
 
 export default function LeftPanel({
@@ -106,12 +99,8 @@ export default function LeftPanel({
   onSelect,
   onPickPmx,
   onPickVmd,
-  onOpenAssetsModels,
-  onOpenAssetsVmd,
-  onSaveActions,
+  onOpenAssets,
   systemAvailable = true,
-  onExportVmd,
-  onExportCamera,
   onReset,
   busy,
   hasModel,
@@ -125,9 +114,9 @@ export default function LeftPanel({
   onSelectCamera,
   cameraVmdEnabled = true,
   onToggleCameraVmd,
-  videoWindowOpen = false,
-  onToggleVideoWindow,
-}: LeftPanelProps) {
+   panelVisibility = { props: true, camera: true, render: false, info: false },
+   onTogglePanel,
+ }: LeftPanelProps) {
   const [query, setQuery] = useState("");
 
   const sections: PanelStackSection[] = [
@@ -247,47 +236,12 @@ export default function LeftPanel({
             <div className="my-1 h-px bg-line" />
             <MenuItem
               icon={<Box size={12} />}
-              onClick={onOpenAssetsModels}
+              onClick={onOpenAssets}
               disabled={busy || !systemAvailable}
             >
-              载入模型
-            </MenuItem>
-            <MenuItem
-              icon={<Box size={12} />}
-              onClick={onOpenAssetsVmd}
-              disabled={busy || !systemAvailable}
-            >
-              导入 VMD
+              资源管理
             </MenuItem>
 
-            {/* ---- 保存动作：编排块 → 动作库（不落盘，落盘用动作库每行的存盘）---- */}
-            <MenuItem
-              icon={<HardDriveDownload size={12} />}
-              onClick={onSaveActions}
-              disabled={busy}
-            >
-              保存动作
-            </MenuItem>
-
-            {/* ---- 导出到本地磁盘 ---- */}
-            <div className="my-1 h-px bg-line" />
-            <MenuItem
-              icon={<Save size={12} />}
-              onClick={() => onExportVmd("all")}
-              disabled={!hasClip}
-              shortcut={fmtShortcut("mod+s")}
-            >
-              下载 VMD 到本地
-            </MenuItem>
-            <MenuItem onClick={() => onExportVmd("motion")} disabled={!hasClip}>
-              导出动作
-            </MenuItem>
-            <MenuItem onClick={() => onExportVmd("morphs")} disabled={!hasClip}>
-              导出表情
-            </MenuItem>
-            <MenuItem onClick={onExportCamera} disabled={cameraCount === 0}>
-              导出相机 VMD{cameraCount > 0 ? `（${cameraCount} 帧）` : ""}
-            </MenuItem>
             <div className="my-1 h-px bg-line" />
             <MenuItem danger onClick={onReset} disabled={busy}>
               清空编排
@@ -305,21 +259,27 @@ export default function LeftPanel({
             </button>
           </MenuTrigger>
           <MenuContent align="start">
-            <MenuItem
-              icon={<Image size={12} />}
-              onClick={onToggleCameraVmd}
-              checked={cameraVmdEnabled}
-              disabled={cameraCount === 0}
-            >
-              相机轨驱动视口
-            </MenuItem>
-            <MenuItem
-              icon={<Video size={12} />}
-              onClick={onToggleVideoWindow}
-              checked={videoWindowOpen}
-            >
-              打开视频捕捉窗口
-            </MenuItem>
+             <MenuItem
+               icon={<Image size={12} />}
+               onClick={onToggleCameraVmd}
+               checked={cameraVmdEnabled}
+               disabled={cameraCount === 0}
+             >
+               相机轨驱动视口
+             </MenuItem>
+             <div className="my-1 h-px bg-line" />
+             <MenuItem checked={panelVisibility.props} onClick={() => onTogglePanel?.("props")}>
+               显示属性卡片
+             </MenuItem>
+             <MenuItem checked={panelVisibility.camera} onClick={() => onTogglePanel?.("camera")}>
+               显示相机卡片
+             </MenuItem>
+             <MenuItem checked={panelVisibility.render} onClick={() => onTogglePanel?.("render")}>
+               显示画面卡片
+             </MenuItem>
+             <MenuItem checked={panelVisibility.info} onClick={() => onTogglePanel?.("info")}>
+               显示信息卡片
+             </MenuItem>
           </MenuContent>
         </Menu>
 

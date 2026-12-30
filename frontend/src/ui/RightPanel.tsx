@@ -1,15 +1,11 @@
 /**
- * 右栏：属性 / 相机 / 画面 / 信息 四个 Tab。
- *
- * 「相机」是独立 Tab 而不是属性页里的一段：
- *   相机轨与当前选中的骨骼 / 表情互斥（选中相机时 selection 被清空），
- *   放在同一个滚动面板里会让人以为它们在编辑同一个对象。
- *
- * 「信息」也是独立 Tab：工程 / 内容 / GPU 只读统计，与可编辑的「属性」分离
- * （照 reze-studio 的 properties-inspector 把特性与信息拆开）。
+ * 右侧属性 / 相机悬浮卡片，以及保持停靠在右侧的画面 / 信息面板。
+ * 属性和相机可悬浮拖动；画面和信息沿用原来的 Tab 面板，仅缩窄为 80%。
  */
 
-import { useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import { ChevronDown, ChevronUp, Pin, X } from "lucide-react";
+import { FloatingPanel, type Rect } from "./primitives/FloatingPanel.tsx";
 import { Card } from "./primitives/Card.tsx";
 import { Segmented } from "./primitives/Segmented.tsx";
 import { PropsTab, type PropsTabProps } from "./right/PropsTab.tsx";
@@ -18,56 +14,153 @@ import { CameraSection, type CameraSectionProps } from "./right/CameraSection.ts
 import { RenderTab } from "./right/RenderTab.tsx";
 import type { LiveSettings } from "../engine/render-presets.ts";
 
-type RightTab = "props" | "camera" | "render" | "info";
+type FloatingTab = "props" | "camera";
+type DockedTab = "render" | "info";
+
+type RightTab = FloatingTab | DockedTab;
+
+const labels: Record<RightTab, string> = {
+  props: "属性",
+  camera: "相机",
+  render: "画面",
+  info: "信息",
+};
 
 export interface RightPanelProps extends PropsTabProps {
   onApplyLive: (live: LiveSettings) => void;
-  /** 相机页数据与回调（P3） */
   camera: CameraSectionProps;
-  /** 是否处于相机编辑态（切过去时自动落到相机 Tab） */
-  cameraSelected?: boolean;
-  /** 时间轴视图：切换时重挂属性面板，丢弃未落盘的预览草稿 */
   timelineMode: "keys" | "arrange";
-  /** 「信息」页数据 */
   info: InfoTabProps;
+  visible: Record<RightTab, boolean>;
+  rects: Record<RightTab, Rect>;
+  /** 画布在窗口中的边界，悬浮卡片只能在此范围内移动/缩放。 */
+  bounds?: Rect;
+  onVisibilityChange: (tab: RightTab, visible: boolean) => void;
+  onRectChange: (tab: RightTab, rect: Rect) => void;
+}
+
+interface FloatingCardProps {
+  tab: FloatingTab;
+  rect: Rect;
+  bounds?: Rect;
+  zIndex: number;
+  onRectChange: (rect: Rect) => void;
+  onClose: () => void;
+  onFocus: () => void;
+  children: ReactNode;
+}
+
+function FloatingCard({ tab, rect, bounds, zIndex, onRectChange, onClose, onFocus, children }: FloatingCardProps) {
+  const [collapsed, setCollapsed] = useState(false);
+  const minH = collapsed ? 42 : 160;
+
+  return (
+    <FloatingPanel
+      rect={{ ...rect, h: collapsed ? 42 : rect.h }}
+      bounds={bounds}
+      onRectChange={onRectChange}
+      minW={300}
+      minH={minH}
+      zIndex={zIndex}
+      className="overflow-hidden rounded-lg border border-line bg-[#1a1f26] shadow-2xl"
+    >
+      <div className="flex min-h-0 flex-1 flex-col" onPointerDown={onFocus}>
+        <div
+          data-drag-handle
+           className="flex h-10 shrink-0 cursor-move items-center justify-between border-b border-line bg-[#1a1f26] px-3"
+        >
+          <span className="text-xs font-medium text-fg">{labels[tab]}</span>
+          <div className="flex items-center gap-0.5" data-no-drag>
+            <button type="button" className="rounded p-1 text-dim hover:bg-white/[0.07] hover:text-fg" title="置顶" onClick={onFocus}>
+              <Pin size={13} />
+            </button>
+            <button
+              type="button"
+              className="rounded p-1 text-dim hover:bg-white/[0.07] hover:text-fg"
+              title={collapsed ? "展开" : "折叠"}
+              onClick={() => setCollapsed((value) => !value)}
+            >
+              {collapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
+            </button>
+            <button type="button" className="rounded p-1 text-dim hover:bg-white/[0.07] hover:text-fg" title="关闭" onClick={onClose}>
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+        {!collapsed && <div className="min-h-0 flex-1 overflow-y-auto">{children}</div>}
+      </div>
+    </FloatingPanel>
+  );
 }
 
 export default function RightPanel({
   onApplyLive,
   camera,
-  cameraSelected = false,
   timelineMode,
   info,
+  visible,
+  rects,
+  bounds,
+  onVisibilityChange,
+  onRectChange,
   ...propsProps
 }: RightPanelProps) {
-  const [tab, setTab] = useState<RightTab>("props");
+  const [zOrder, setZOrder] = useState<FloatingTab[]>(["props", "camera"]);
+  const [dockedTab, setDockedTab] = useState<DockedTab>("render");
 
-  // 相机被选中时自动切到相机页；取消时回到属性页
-  const [lastCameraSelected, setLastCameraSelected] = useState(cameraSelected);
-  if (cameraSelected !== lastCameraSelected) {
-    setLastCameraSelected(cameraSelected);
-    setTab(cameraSelected ? "camera" : "props");
-  }
+  useEffect(() => {
+    if (!visible[dockedTab]) setDockedTab(visible.render ? "render" : "info");
+  }, [dockedTab, visible.info, visible.render]);
 
-  const tabs = [
-    { value: "props" as const, label: "属性" },
-    { value: "camera" as const, label: "相机" },
-    { value: "render" as const, label: "画面" },
-    { value: "info" as const, label: "信息" },
-  ];
+  const focus = (tab: FloatingTab) => {
+    setZOrder((order) => [...order.filter((item) => item !== tab), tab]);
+  };
+
+  const dockedTabs = (["render", "info"] as const).filter((tab) => visible[tab]);
 
   return (
-    <Card className="w-[340px] shrink-0">
-      <div className="shrink-0 border-b border-line px-2 py-1.5">
-        <Segmented options={tabs} value={tab} onChange={setTab} />
-      </div>
-
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-        {tab === "props" && <PropsTab key={timelineMode} {...propsProps} />}
-        {tab === "camera" && <CameraSection {...camera} />}
-        {tab === "render" && <RenderTab onApplyLive={onApplyLive} />}
-        {tab === "info" && <InfoTab {...info} />}
-      </div>
-    </Card>
+    <>
+      {visible.props && (
+        <FloatingCard
+          tab="props"
+          rect={rects.props}
+          bounds={bounds}
+          zIndex={45 + zOrder.indexOf("props")}
+          onRectChange={(rect) => onRectChange("props", rect)}
+          onClose={() => onVisibilityChange("props", false)}
+          onFocus={() => focus("props")}
+        >
+          <PropsTab key={timelineMode} {...propsProps} />
+        </FloatingCard>
+      )}
+      {visible.camera && (
+        <FloatingCard
+          tab="camera"
+          rect={rects.camera}
+          bounds={bounds}
+          zIndex={45 + zOrder.indexOf("camera")}
+          onRectChange={(rect) => onRectChange("camera", rect)}
+          onClose={() => onVisibilityChange("camera", false)}
+          onFocus={() => focus("camera")}
+        >
+          <CameraSection {...camera} />
+        </FloatingCard>
+      )}
+      {dockedTabs.length > 0 && (
+        <Card className="w-[272px] shrink-0">
+          <div className="shrink-0 border-b border-line px-2 py-1.5">
+            <Segmented
+              options={dockedTabs.map((tab) => ({ value: tab, label: labels[tab] }))}
+              value={dockedTab}
+              onChange={setDockedTab}
+            />
+          </div>
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+            {dockedTab === "render" && visible.render && <RenderTab onApplyLive={onApplyLive} />}
+            {dockedTab === "info" && visible.info && <InfoTab {...info} />}
+          </div>
+        </Card>
+      )}
+    </>
   );
 }

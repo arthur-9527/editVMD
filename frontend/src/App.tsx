@@ -23,7 +23,7 @@
  *   所有引擎耦合副作用都在 `EngineBridge` 里。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import {
   CLIP_KEY,
@@ -31,7 +31,7 @@ import {
 } from "./engine/EngineHost.tsx";
 import type { WebGpuCheck } from "./engine/webgpu-check.ts";
 import type { LiveSettings } from "./engine/render-presets.ts";
-import { parseVmd, writeVmd, type VmdTrackSelection } from "./io/vmd.ts";
+import { parseVmd } from "./io/vmd.ts";
 import {
   type BoneKeyframe,
   type CameraKeyframe,
@@ -79,9 +79,7 @@ import {
   uploadVmd,
 } from "./io/assets.ts";
 import { clipFingerprint } from "./lib/clip-hash.ts";
-import { legacyCapture } from './doc/motion-source.ts';
-import { oneShotEndFrame } from "./lib/video-playback.ts";
-import { bytesToBase64 } from "./io/api.ts";
+import { legacyCapture } from "./doc/motion-source.ts";
 import { loadWorkspace, saveWorkspace, seedRevision, WorkspaceBodyError, type LoadedWorkspace } from "./io/workspace.ts";
 import {
   removeLibraryFromBackend,
@@ -91,7 +89,8 @@ import {
 } from "./io/library-sync.ts";
 
 import { exportVmd, VmdNameError, withConfirmedAliases } from "./io/export-vmd.ts";
-import { bakeComposition, compositionEnd, exportMotion, type MotionTarget } from "./doc/motion-target.ts";
+import { postJson } from "./io/api.ts";
+import { bakeComposition, compositionEnd } from "./doc/motion-target.ts";
 
 
 import { AssetPicker } from "./ui/left/AssetPicker.tsx";
@@ -111,23 +110,14 @@ import type { MentionCandidate } from "./ai/types.ts";
 import { ToolBridge } from "./ai/tools.ts";
 
 import { AISidebar } from "./ui/sidebar/AISidebar.tsx";
-import { VideoWindow } from "./ui/VideoWindow.tsx";
-import {
-  convertVideo,
-  deleteVideo,
-  discardVideoAction,
-  listVideos,
-  uploadReferenceVideo,
-  videoVmdUrl,
-  type VideoAsset,
-} from "./io/media.ts";
+import { discardVideoAction, listVideos, videoVmdUrl, type VideoAsset } from "./io/media.ts";
 
 import { WindowChrome } from "./ui/chrome/WindowChrome.tsx";
 import { TooltipProvider } from "./ui/primitives/Tooltip.tsx";
 import { Card } from "./ui/primitives/Card.tsx";
-import { Button } from "./ui/primitives/Button.tsx";
 import LeftPanel from "./ui/LeftPanel.tsx";
 import RightPanel from "./ui/RightPanel.tsx";
+import { type Rect } from "./ui/primitives/FloatingPanel.tsx";
 import Viewport from "./ui/Viewport.tsx";
 import Timeline, { type TimelineZoomControls } from "./ui/timeline/Timeline.tsx";
 import type { DopeRow } from "./ui/timeline/dope-draw.ts";
@@ -147,15 +137,12 @@ import {
   normalizeLanes,
   offsetOf,
   outOf,
-  placementEnd,
-  placementsUsing,
   removePlacements,
   removeTrack,
   setTrackLocked,
   setTrackMute,
   setTrackSolo,
   trimPlacement,
-  type Placement,
   type PlacementId,
   type Project,
   normalizeLibraryNames,
@@ -176,6 +163,19 @@ import { mergePlacementsAnyTrack, splitPlacementToClips } from "./doc/split.ts";
 import { cn } from "./ui/cn.ts";
 
 const FPS = 30;
+
+/** 参与尺寸计算的 9 个标准骨名（与后端 dimensions._DIM_KEYS 对齐）。 */
+const DIM_BONE_KEYS = [
+  "センター",
+  "左足ＩＫ",
+  "右足ＩＫ",
+  "左足",
+  "右足",
+  "左ひざ",
+  "右ひざ",
+  "左足首",
+  "右足首",
+] as const;
 
 export default function App() {
   return (
@@ -256,7 +256,6 @@ function StudioShell() {
     setPlaying,
     setFrameCount,
     toggle: togglePlay,
-    playOnce,
     clearRange,
   } = usePlaybackActions();
   const currentFrameRef = usePlaybackFrameRef();
@@ -356,6 +355,48 @@ function StudioShell() {
     return out;
   };
 
+  /**
+   * 每轮追加进 editor_context 的模型上下文（assetId + 生效映射）。
+   *
+   * ★ `state.model` 是唯一真值：EngineHost 载入成功时 commitModel 写入，
+   *   换模型时被替换、无模型时为空 —— 后端据此查存储 PMX 现算模型尺寸。
+   *   标准模型没有映射（boneMap 为空），后端按标准骨名恒等映射兜底。
+   * ★ 只取参与尺寸计算的 9 个骨名映射 + assetId（与后端 dimensions._DIM_KEYS 对齐）：
+   *   无 asset 时显式发送 `assetId:null` —— 后端见到 model 条目便不再回退工作区。
+   */
+  const modelDimContext = useMemo(() => {
+    const boneMap: Record<string, string> = {};
+    const src = model?.boneMap;
+    if (src) {
+      for (const key of DIM_BONE_KEYS) {
+        const value = src[key];
+        if (typeof value === "string" && value) boneMap[key] = value;
+      }
+    }
+    return { assetId: model?.assetId ?? null, boneMap };
+  }, [model]);
+
+  const getEditorExtras = useCallback((): Record<string, unknown>[] => {
+    const entry: Record<string, unknown> = { kind: "model", assetId: modelDimContext.assetId };
+    if (Object.keys(modelDimContext.boneMap).length > 0) entry.boneMap = modelDimContext.boneMap;
+    return [entry];
+  }, [modelDimContext]);
+
+  /**
+   * 模型变更后非阻塞预热后端 values_for_model 缓存（与每轮注入同键）。
+   *
+   * ★ fire-and-forget：预热失败不挡模型载入 / 本轮注入（注入本就现算）。
+   *   无 asset 时显式发送 assetId:null，后端不回退工作区（仅返回）。
+   */
+  useEffect(() => {
+    void postJson("/ai/model-dimensions", {
+      assetId: modelDimContext.assetId,
+      boneMap: modelDimContext.boneMap,
+    }).catch(() => {
+      /* 预热失败不影响本轮：注入现算兜底 */
+    });
+  }, [modelDimContext]);
+
   // ---------------------------------------------------------------- 系统存储（后端）
 
   /** 资源弹窗（上传 / 导入 的系统资源面板） */
@@ -371,19 +412,45 @@ function StudioShell() {
   /** 后端是否可用：启动时探一次；不可用则系统相关菜单置灰，但本地功能照常 */
   const [systemAvailable, setSystemAvailable] = useState(true);
 
-  // ---- 参考视频窗口（能力2）----
-  /** 悬浮窗开关（记忆到 localStorage） */
-  const [videoWindowOpen, setVideoWindowOpen] = useState(() => {
-    try {
-      return window.localStorage.getItem("editvmd.videoWindow.open") === "1";
-    } catch {
-      return false;
-    }
+  type FloatingPanelKey = "props" | "camera" | "render" | "info";
+  const [panelVisibility, setPanelVisibility] = useState<Record<FloatingPanelKey, boolean>>({
+    props: false,
+    camera: false,
+    render: false,
+    info: false,
   });
-  /** 参考视频列表（含状态：queued / converting / ready / failed） */
-  const [videos, setVideos] = useState<VideoAsset[]>([]);
-  /** 悬浮窗里当前预览的视频（一次只开一个） */
-  const [selectedVideoId, setSelectedVideoId] = useState<string | null>(null);
+  const [panelRects, setPanelRects] = useState<Record<FloatingPanelKey, Rect>>({
+    props: { x: 244, y: 72, w: 340, h: 520 },
+    camera: { x: 600, y: 72, w: 340, h: 420 },
+    render: { x: 956, y: 72, w: 340, h: 420 },
+    info: { x: 600, y: 510, w: 340, h: 300 },
+  });
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const [viewportBounds, setViewportBounds] = useState<Rect>();
+
+  useLayoutEffect(() => {
+    const element = viewportRef.current;
+    if (!element) return;
+    const measure = () => {
+      const box = element.getBoundingClientRect();
+      setViewportBounds({ x: box.left, y: box.top, w: box.width, h: box.height });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!cameraSelected) return;
+    setPanelVisibility((current) => (current.camera ? current : { ...current, camera: true }));
+  }, [cameraSelected]);
+
+  // ---- 参考视频窗口（能力2）----
   /**
    * 正在拉取 / 已尝试拉取视频动作的 video id（防止轮询重复请求）。
    *
@@ -392,8 +459,8 @@ function StudioShell() {
    *   刷新页面后会把同一视频的动作重复导入一遍。
    */
   const importedVideoRef = useRef<Set<string>>(new Set());
-  const captureState = useRef({library: project.library, videos});
-  captureState.current = {library: project.library, videos};
+  const captureState = useRef({library: project.library});
+  captureState.current = {library: project.library};
   /** 视频 id → 动作库条目 id（当前会话的快速索引；可从 library.sourceVideoId 重建） */
   const videoLibraryRef = useRef<Map<string, string>>(new Map());
 
@@ -881,7 +948,7 @@ function StudioShell() {
       // 上传成功后拿到资源 id：一起交给动作库，记下「这份来自硬盘哪个文件」
       let diskRef: { assetId: string; savedName: string } | undefined;
       try {
-        const asset = await uploadVmd(name, buffer, { dataBase64: bytesToBase64(buffer) });
+        const asset = await uploadVmd(name, buffer);
         setSystemAvailable(true);
         diskRef = { assetId: asset.id, savedName: asset.name };
       } catch (err) {
@@ -1048,65 +1115,13 @@ function StudioShell() {
     [handleUploadVmd],
   );
 
-  const [selectedPlacements, setSelectedPlacements] = useState<PlacementId[]>([]);
-  // ---------------------------------------------------------------- 导出 VMD
-  const handleExport = useCallback(
-    (tracks: VmdTrackSelection) => {
-      try {
-        let target: MotionTarget | undefined;
-        if (timelineMode === "arrange" || !arrangementEmpty || project.library.length > 1) {
-          const options: {label:string;target:MotionTarget}[] = [];
-          if (!arrangementEmpty) options.push({label:"完整编排",target:{kind:"composition"}});
-          for (const track of project.tracks) for (const p of track.placements) {
-            if (selectedPlacements.includes(p.id)) options.push({label:`选中块 ${track.name} @${p.start}`,target:{kind:"placement",id:p.id}});
-          }
-          for (const c of project.library) options.push({label:`源片段 ${c.name}${c.id===activeClipId?"（当前）":""}`,target:{kind:"clip",id:c.id}});
-          const preferred = timelineMode === "arrange" ? 0 : options.findIndex(o=>o.target.id===activeClipId);
-          const input = window.prompt("选择导出目标编号\n"+options.map((o,i)=>`${i+1}  ${o.label}`).join("\n"),String(Math.max(0,preferred)+1));
-          if (input===null) return;
-          target = options[Number(input)-1]?.target;
-          if (!target) throw Error("无效的导出编号");
-        }
-        let title = clipName;
-        const buffer = withConfirmedAliases(aliases => {
-          const result = exportMotion({ project, activeClipId, clip }, target, tracks, aliases, model?.name);
-          title = result.name;
-          return result.buffer;
-        }, askVmdAlias);
-        if (!buffer) return;
-        const suffix = tracks === "all" ? "" : tracks === "motion" ? "-motion" : "-morph";
-        const base = (title || "motion").replace(/\.vmd$/i, "");
-        downloadBlob(new Blob([buffer], { type: "application/octet-stream" }), `${base}${suffix}.vmd`);
-        setStatus("ready", `已导出 ${base}${suffix}.vmd`);
-      } catch (err) {
-        setStatus("error", err instanceof Error ? err.message : String(err));
-      }
-    },
-    [project, activeClipId, clip, clipName, model, setStatus, selectedPlacements, timelineMode, arrangementEmpty],
-  );
-
-  const handleExportCamera = useCallback(() => {
-    const handle = engineHandleRef.current;
-    if (!handle) return;
-    if (clip.camera.length === 0) {
-      setStatus("error", "当前动作没有相机轨道，无法导出相机 VMD");
-      return;
-    }
-    let buffer = handle.exportCameraVmd();
-    if (!buffer) {
-      buffer = writeVmd({ ...clip, boneTracks: {}, morphTracks: {} }, { tracks: "motion" });
-    }
-    const base = (clipName || "camera").replace(/\.vmd$/i, "");
-    downloadBlob(new Blob([buffer], { type: "application/octet-stream" }), `${base}-camera.vmd`);
-    setStatus("ready", `已导出 ${base}-camera.vmd（${clip.camera.length} 帧）`);
-  }, [clip, clipName, setStatus]);
-
   // ---------------------------------------------------------------- 编排选择（声明提前）
   /**
    * ★ 为什么放在「重置」之前：`enterRestPose`（重置收尾）要清这两个选择，
    *   而它被三处 handler 共用。React 的 useState 不能提升，只能把声明提前 ——
    *   否则 `setSelectedPlacements` 会在声明前被引用（TDZ 报错）。
    */
+  const [selectedPlacements, setSelectedPlacements] = useState<PlacementId[]>([]);
   /** 选中的轨道（与块选择互斥）—— 供「删除」在无选中块时删轨 */
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
 
@@ -1380,10 +1395,10 @@ function StudioShell() {
       }
       if (mod && !e.shiftKey && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        if (hasClip || project.library.length) handleExport("all");
+        if (!busy) setStatus("ready", "请在动作库中存盘，再到「资源管理 → VMD」下载。");
         return;
       }
-      // ⌘⇧S：把编排区的块提进动作库（与「下载到本地」区分开）
+      // ⌘⇧S：把编排区的块提进动作库
       if (mod && e.shiftKey && e.key.toLowerCase() === "s") {
         e.preventDefault();
         saveActionsRef.current?.();
@@ -1462,8 +1477,8 @@ function StudioShell() {
     handleDeleteKeys,
     handleInsertKey,
     handleMoveKeys,
-    handleExport,
-    hasClip,
+    busy,
+    setStatus,
     setSelectedFrames,
     setGizmoVisible,
     currentFrameRef,
@@ -2006,47 +2021,7 @@ function StudioShell() {
     [importLibraryClip, setStatus],
   );
 
-  // ---------------------------------------------------------------- 参考视频（能力2）
-  /** 拉取视频列表（打开窗口 / 轮询时调用） */
-  const refreshVideos = useCallback(async () => {
-    try {
-      const list = await listVideos();
-      setVideos(list);
-      setSystemAvailable(true);
-    } catch {
-      setSystemAvailable(false);
-    }
-  }, []);
-
-  /** 打开窗口时记一下开关状态，并首次拉取列表 */
-  useEffect(() => {
-    try {
-      window.localStorage.setItem("editvmd.videoWindow.open", videoWindowOpen ? "1" : "0");
-    } catch {
-      /* 隐私模式：忽略 */
-    }
-    if (videoWindowOpen) void refreshVideos();
-  }, [videoWindowOpen, refreshVideos]);
-
-  /**
-   * 切换视频时停止一次性的同步播放：
-   * 旧视频的动作块起点（syncOffset）对新视频没有意义，继续播只会错位。
-   */
-  useEffect(() => {
-    setPlaying(false);
-    clearRange();
-  }, [selectedVideoId, setPlaying, clearRange]);
-
-  /** 有「待生成 / 生成中」的视频时，每 3s 轮询一次 */
-  useEffect(() => {
-    if (!videoWindowOpen) return;
-    const pending = videos.some((v) => v.status === "queued" || v.status === "converting");
-    if (!pending) return;
-    const id = window.setInterval(() => void refreshVideos(), 3000);
-    return () => window.clearInterval(id);
-  }, [videoWindowOpen, videos, refreshVideos]);
-
-
+  // ---------------------------------------------------------------- AI 视频捕捉结果导入
   /**
    * 某个视频转换完成（ready）→ 拉取它生成的 VMD **字节**加入动作库。
    *
@@ -2057,7 +2032,7 @@ function StudioShell() {
    *   `importedVideoRef` 只用于防止同一轮轮询并发请求。
    */
   const captureJobs = useRef(new Map<string, Promise<string>>());
-  const ensureCapture = useCallback((v: VideoAsset) => {
+  const ensureCapture = useCallback((v: VideoAsset, validate: (clip: ReturnType<typeof parseVmd>["clip"]) => void) => {
     const existing = captureState.current.library.find(c => c.sourceVideoId === v.id);
     if (existing) {
       videoLibraryRef.current.set(v.id, existing.id);
@@ -2071,15 +2046,15 @@ function StudioShell() {
       const res = await fetch(videoVmdUrl(v.id));
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const buffer = await res.arrayBuffer();
-      const {library, videos: latest} = captureState.current;
-      if (!importedVideoRef.current.has(v.id) || !latest.some(item => item.id === v.id && item.status === 'ready') ||
-          library.some(entry => entry.sourceVideoId === v.id)) {
+      const {library} = captureState.current;
+      if (!importedVideoRef.current.has(v.id) || library.some(entry => entry.sourceVideoId === v.id)) {
         importedVideoRef.current.delete(v.id);
         throw Error("视频或动作已变化");
       }
       const parsed = parseVmd(buffer);
       const name = v.name?.trim() || "视频动作";
-      const legacy = latest.filter(item => item.name === v.name).length === 1 && v.name
+      validate(parsed.clip);
+      const legacy = library.filter(item => item.name === v.name).length === 1 && v.name
         ? legacyCapture(library, name, parsed.clip) : undefined;
       if (legacy) {
         setLibraryClipSource(legacy.id, v.id);
@@ -2098,60 +2073,12 @@ function StudioShell() {
     return job;
   }, [importLibraryClip, setLibraryClipSource, setStatus]);
 
-  useEffect(() => {
-    for (const v of videos) {
-      if (v.status === 'ready') void ensureCapture(v).catch(err => console.warn('拉取视频动作失败', err));
-    }
-  }, [videos, project.library, ensureCapture]);
-
-  const importCapture = useCallback(async (id: string) => {
+  const importCapture = useCallback(async (id: string, validate: Parameters<typeof ensureCapture>[1]) => {
     const list = await listVideos();
     const video = list.find(v => v.id === id && v.status === 'ready' && v.origin === 'uploaded');
     if (!video) throw Error('视频动捕结果已失效');
-    captureState.current.videos = list;
-    setVideos(list);
-    return ensureCapture(video);
+    return ensureCapture(video, validate);
   }, [ensureCapture]);
-
-  /** 导入视频（外部文件 → 系统存储） */
-  const handleUploadVideo = useCallback(
-    async (file: File) => {
-      setBusy(true);
-      setStatus("loading", "上传参考视频…");
-      try {
-        const asset = await uploadReferenceVideo(file);
-        setVideos((prev) => [asset, ...prev]);
-        setSelectedVideoId(asset.id);
-        setSystemAvailable(true);
-        setStatus("ready", `已导入视频：${asset.name}（点「生成动作」开始动捕）`);
-      } catch (err) {
-        setStatus("error", err instanceof Error ? err.message : String(err));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [setStatus],
-  );
-
-  /** 生成动作（触发后台转换；即便 409 也如实提示） */
-  const handleConvertVideo = useCallback(
-    async (id: string) => {
-      try {
-        await convertVideo(id);
-        setVideos((prev) => prev.map((v) => (v.id === id ? { ...v, status: "converting" } : v)));
-        setStatus("loading", "正在把视频转成动作（动捕 + 转换，可能需要几分钟）…");
-      } catch (err) {
-        setStatus("error", err instanceof Error ? err.message : String(err));
-      }
-    },
-    [setStatus],
-  );
-
-  /** 视频 id → 动作库条目（来源字段持久化在 library 里，刷新后仍找得到） */
-  const findVideoClipEntry = useCallback(
-    (videoId: string) => project.library.find((c) => c.sourceVideoId === videoId) ?? null,
-    [project.library],
-  );
 
   /**
    * 从动作库删除条目（ClipLibrary 的删按钮 / Delete）。
@@ -2168,11 +2095,6 @@ function StudioShell() {
         setPlaying(false);
         clearRange();
         // 乐观 UI：先把视频置回「待生成」，失败也不阻塞库条目的删除
-        setVideos((prev) =>
-          prev.map((v) =>
-            v.id === videoId ? { ...v, status: "queued", frame_count: null, error: null } : v,
-          ),
-        );
         videoLibraryRef.current.delete(videoId);
         importedVideoRef.current.delete(videoId);
         try {
@@ -2194,106 +2116,7 @@ function StudioShell() {
     [project.library, removeLibraryClip, setPlaying, clearRange, setStatus],
   );
 
-  /**
-   * 删除视频：后端连带删除生成的动作文件，前端同步把该视频生成的动作**移出动作库**。
-   *
-   * ★ 直接从 library 按 `sourceVideoId` 找条目（不依赖只活在内存的 ref，
-   *   刷新后依然正确）。
-   */
-  const handleDeleteVideo = useCallback(
-    async (id: string) => {
-      try {
-        const r = await deleteVideo(id);
-        const entry = project.library.find((c) => c.sourceVideoId === id);
-        if (entry) {
-          setPlaying(false);
-          clearRange();
-          removeLibraryClip(entry.id);
-          void removeLibraryFromBackend(entry.id).catch(() => {
-            /* 后端不可用：本地已删 */
-          });
-        }
-        videoLibraryRef.current.delete(id);
-        importedVideoRef.current.delete(id);
-        setVideos((prev) => prev.filter((v) => v.id !== id));
-        if (selectedVideoId === id) setSelectedVideoId(null);
-        setStatus("ready", r.removed_vmd ? "已删除视频及其生成的动作" : "已删除视频");
-      } catch (err) {
-        setStatus("error", err instanceof Error ? err.message : String(err));
-      }
-    },
-    [project.library, removeLibraryClip, selectedVideoId, setPlaying, clearRange, setStatus],
-  );
-
-  /**
-   * 视频窗口「播放」（该视频已有动作）：
-   *
-   *   ① 动作未在编排里 → 追加到最下方轨道末尾；
-   *   ② 切到编排视图，播放头跳到该块起点；
-   *   ③ 一次性播到「块末帧」与「视频末帧」的较小者，播完自动停。
-   *
-   * 返回 true 表示已接管播放；false 表示没有可用动作（调用方应改为只播视频）。
-   */
-  const handleVideoActionPlay = useCallback(
-    (clipId: string, videoFrames: number | null): boolean => {
-      const entry = clipById(project, clipId);
-      if (!entry) return false;
-
-      let nextProject = project;
-      let placement: Placement | null = placementsUsing(project, clipId)[0] ?? null;
-      if (!placement) {
-        const trackId = project.tracks[project.tracks.length - 1]?.id;
-        if (!trackId) {
-          setStatus("error", "没有可用轨道，无法插入视频动作");
-          return false;
-        }
-        const r = appendPlacement(project, trackId, clipId);
-        if (!r.placementId) {
-          setStatus("error", "这条轨上没有能放下的空隙");
-          return false;
-        }
-        nextProject = r.project;
-        placement = placementsUsing(nextProject, clipId).find((p) => p.id === r.placementId) ?? null;
-      }
-      if (!placement) return false;
-
-      const start = placement.start;
-      // 块可能被裁过头（in > 0）：视频从 in 对应的时间开始，剩余长度也要扣掉 in
-      const videoRemaining =
-        videoFrames != null ? Math.max(1, videoFrames - placement.in) : null;
-      const end = oneShotEndFrame(
-        start,
-        placementEnd(placement, entry.clip),
-        videoRemaining,
-      );
-
-      applyProject(nextProject, "载入视频动作到编排");
-      setTimelineMode("arrange");
-      setSelectedPlacements([placement.id]);
-      seekTo(start);
-      playOnce(start, Math.max(start + 1, end));
-      setStatus("ready", `已插入编排，从第 ${start} 帧同步播放（播完自动停）`);
-      return true;
-    },
-    [project, applyProject, seekTo, playOnce, setStatus],
-  );
-
-  /**
-   * 当前选中视频对应动作 / 它在编排里的时间原点。
-   *
-   * ★ syncOffset 取 placement 的 `offsetOf`（= start - in），不是 start：
-   *   块被裁过头时，编排帧 start 对应的是 clip 的第 in 帧，
-   *   视频时间 =（编排帧 - offset）/ 30。拿 start 当原点会错位 in 帧。
-   */
-  const selectedVideoClipId = selectedVideoId
-    ? (findVideoClipEntry(selectedVideoId)?.id ?? null)
-    : null;
-  const videoSyncOffset = selectedVideoClipId
-    ? (() => {
-        const p = placementsUsing(project, selectedVideoClipId)[0];
-        return p ? offsetOf(p) : 0;
-      })()
-    : 0;
+  /** 视频捕捉动作由 AI 工具完成，结果直接导入动作库。 */
 
   duplicatePlacementRef.current = handlePlacementDuplicate;
 
@@ -2870,18 +2693,6 @@ function StudioShell() {
       <WindowChrome
         title="editVMD"
         subtitle={clipName ? `${clipName}${model ? ` — ${model.name}` : ""}` : "未命名.vmd"}
-        actions={
-          <div className="flex items-center gap-2">
-          <Button
-            size="xs"
-            variant={aiOpen ? "primary" : "secondary"}
-            onClick={() => setAiOpen((v) => !v)}
-            title="AI 助手（⌘J / Ctrl+J）"
-          >
-            ✦ AI
-          </Button>
-          </div>
-        }
       />
 
       {/*
@@ -2941,19 +2752,12 @@ function StudioShell() {
           onSelect={handleSelect}
           onPickPmx={() => pmxInputRef.current?.click()}
           onPickVmd={() => vmdInputRef.current?.click()}
-          onOpenAssetsModels={() => {
+          onOpenAssets={() => {
+            setVmdPickMode("open");
             setAssetsTab("models");
             setAssetsOpen(true);
           }}
-          onOpenAssetsVmd={() => {
-            setVmdPickMode("open");
-            setAssetsTab("vmd");
-            setAssetsOpen(true);
-          }}
-          onSaveActions={handleSaveActions}
           systemAvailable={systemAvailable}
-          onExportVmd={handleExport}
-          onExportCamera={handleExportCamera}
           onReset={handleReset}
           busy={busy}
           hasModel={!!model}
@@ -2971,11 +2775,14 @@ function StudioShell() {
             setCameraVmdEnabled(next);
             engineHandleRef.current?.setCameraVmdEnabled(next);
           }}
-          videoWindowOpen={videoWindowOpen}
-          onToggleVideoWindow={() => setVideoWindowOpen((v) => !v)}
-        />
+           panelVisibility={panelVisibility}
+           onTogglePanel={(panel) =>
+             setPanelVisibility((current) => ({ ...current, [panel]: !current[panel] }))
+           }
+         />
 
         <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2">
+          <div ref={viewportRef} className="flex min-h-0 flex-1 flex-col">
           <Viewport
             onReady={onEngineReady}
             onStatus={(s) => {
@@ -3002,6 +2809,7 @@ function StudioShell() {
               engineHandleRef.current?.setCameraVmdEnabled(next);
             }}
           />
+          </div>
           <Card className="h-[260px] shrink-0">
             {timelineMode === "arrange" ? (
               <ArrangeView
@@ -3070,8 +2878,8 @@ function StudioShell() {
           </Card>
         </div>
 
-        <RightPanel
-          selection={selection}
+         <RightPanel
+           selection={selection}
           frameCount={clip.frameCount}
           onApplyLive={handleApplyLive}
           info={{
@@ -3100,8 +2908,16 @@ function StudioShell() {
           activeInterpolation={activeInterpolation}
           onChangeInterpolation={handleChangeInterpolation}
           onChangeInterpolationAll={handleChangeInterpolationAll}
-          cameraSelected={cameraSelected}
-          camera={{
+           visible={panelVisibility}
+            rects={panelRects}
+            bounds={viewportBounds}
+            onVisibilityChange={(panel, visible) =>
+             setPanelVisibility((current) => ({ ...current, [panel]: visible }))
+           }
+           onRectChange={(panel, rect) =>
+             setPanelRects((current) => ({ ...current, [panel]: rect }))
+           }
+           camera={{
             cameraTrack: clip.camera,
             currentFrame: Math.round(currentFrame),
             hasKeyAtPlayhead: hasCameraKeyAtPlayhead,
@@ -3118,11 +2934,19 @@ function StudioShell() {
           open={aiOpen}
           onToggle={() => setAiOpen((v) => !v)}
           getMentions={() => mentionsRef.current()}
+          getEditorExtras={getEditorExtras}
         />
 
       </div>
 
-      <StatusBar statusKind={statusKind} statusMessage={statusMessage} engineReady={engineReady} busy={busy} frame={currentFrame} lastLabel={lastLabel} />
+      <StatusBar
+        statusKind={statusKind}
+        statusMessage={statusMessage}
+        engineReady={engineReady}
+        busy={busy}
+        frame={currentFrame}
+        lastLabel={lastLabel}
+      />
 
       <input
         ref={pmxInputRef}
@@ -3155,14 +2979,6 @@ function StudioShell() {
         open={assetsOpen}
         initialTab={assetsTab}
         onClose={() => setAssetsOpen(false)}
-        onUploadModel={() => {
-          setAssetsOpen(false);
-          pmxInputRef.current?.click();
-        }}
-        onUploadVmd={() => {
-          setAssetsOpen(false);
-          vmdInputRef.current?.click();
-        }}
         onImportModel={(id) => {
           setAssetsOpen(false);
           void handleImportModel(id);
@@ -3184,22 +3000,6 @@ function StudioShell() {
         busy={busy}
       />
 
-      {/* 参考视频悬浮窗（能力2）：设置菜单里开关；一次只显示一个视频 */}
-      {videoWindowOpen && (
-        <VideoWindow
-          videos={videos}
-          selectedId={selectedVideoId}
-          onSelect={setSelectedVideoId}
-          onClose={() => setVideoWindowOpen(false)}
-          onUpload={handleUploadVideo}
-          onConvert={handleConvertVideo}
-          onDelete={handleDeleteVideo}
-          actionClipId={selectedVideoClipId}
-          onPlayWithAction={(clipId, videoFrames) => handleVideoActionPlay(clipId, videoFrames)}
-          syncOffset={videoSyncOffset}
-          busy={busy}
-        />
-      )}
 
       {/*
         ★ 启动动画覆盖层（不是提前 return —— EngineHost 挂在上面这棵树里，
@@ -3393,15 +3193,6 @@ function emptyClipRef(): Clip {
 
 function askVmdAlias(reason: string, name: string): string | null {
   return window.prompt(`${reason}\n\n请为「${name}」输入目标模型使用的名称。仅用于本次 VMD，工程保留原名。取消将停止写入。`);
-}
-
-function downloadBlob(blob: Blob, fileName: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = fileName;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 void FPS;

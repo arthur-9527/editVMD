@@ -44,7 +44,7 @@ def _api_key() -> str:
     key = (settings.animchar_api_key or "").strip()
     if not key:
         raise MediaError(
-            "未配置 AnimChar API Key（EDITVMD_ANIMCHAR_API_KEY），无法进行动作捕捉",
+            "无法进行动作捕捉，请在 .env 配置 EDITVMD_ANIMCHAR_API_KEY（AnimChar API Key）",
             code="missing_key",
         )
     return key

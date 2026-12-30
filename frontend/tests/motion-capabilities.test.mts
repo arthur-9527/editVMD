@@ -31,4 +31,5 @@ test('capture flags distinguish image and video capture', () => {
   const flags = motionCapabilities('visual_capture,video_capture');
   assert.throws(() => checkMotionTool('compare_motion', {}, false, flags), /停用/);
   assert.throws(() => checkMotionTool('capture_preview', {}, false, flags), /停用/);
+  assert.throws(() => checkMotionTool('capture_hand_section', {}, false, flags), /停用/);
 });

@@ -15,6 +15,7 @@ export interface StatusHUDProps {
   message?: string;
   engineReady: boolean;
   busy?: boolean;
+  onRefocus?: () => void;
 }
 
 const DOT: Record<StatusKind, string> = {
@@ -24,7 +25,7 @@ const DOT: Record<StatusKind, string> = {
   error: "bg-danger",
 };
 
-export function StatusHUD({ kind, message, engineReady, busy }: StatusHUDProps) {
+export function StatusHUD({ kind, message, engineReady, busy, onRefocus }: StatusHUDProps) {
   const [toast, setToast] = useState<string | null>(null);
 
   // 状态文案变化时弹一次 toast，2.4s 后自动消失
@@ -50,10 +51,23 @@ export function StatusHUD({ kind, message, engineReady, busy }: StatusHUDProps) 
         </div>
       )}
 
-      <div className="pointer-events-none absolute bottom-2.5 right-3 z-20 flex items-center gap-2 rounded-full border border-line bg-[#141417]/80 px-2.5 py-1 font-mono text-[10.5px] tabular-nums text-faint backdrop-blur">
-        <span className={cn("size-1.5 rounded-full", DOT[kind])} />
-        <span>{engineReady ? "WebGPU" : "引擎未就绪"}</span>
-        {busy && <span className="text-warn">· 处理中</span>}
+      <div className="absolute bottom-2.5 right-3 z-20 flex items-center gap-1.5">
+        <div className="pointer-events-none flex items-center gap-2 rounded-full border border-line bg-[#141417]/80 px-2.5 py-1 font-mono text-[10.5px] tabular-nums text-faint backdrop-blur">
+          <span className={cn("size-1.5 rounded-full", DOT[kind])} />
+          <span>{engineReady ? "WebGPU" : "引擎未就绪"}</span>
+          {busy && <span className="text-warn">· 处理中</span>}
+        </div>
+        {onRefocus && (
+          <button
+            type="button"
+            onClick={onRefocus}
+            disabled={!engineReady || busy}
+            title="重新对焦相机"
+            className="rounded-full border border-line bg-[#141417]/80 px-2.5 py-1 font-mono text-[10.5px] text-faint backdrop-blur transition-colors hover:border-line-strong hover:bg-raised hover:text-fg disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            ⌖ 对焦
+          </button>
+        )}
       </div>
     </>
   );

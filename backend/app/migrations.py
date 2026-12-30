@@ -34,7 +34,7 @@ from .db import engine
 log = logging.getLogger("editvmd.db.migrations")
 
 # 目标版本：改迁移时同步 +1
-CURRENT_SCHEMA_VERSION = 5
+CURRENT_SCHEMA_VERSION = 6
 
 # (版本号, 说明, SQL 列表)
 #   * 同一版本的 SQL 在一个事务里执行，失败整版回滚，不留半成品
@@ -80,6 +80,13 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             "WHERE a.id > b.id AND a.kind = b.kind AND a.seq = b.seq",
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_history_kind_seq "
             "ON history_steps (kind, seq)",
+        ],
+    ),
+    (
+        6,
+        "video_assets 补 warning：转换成功时记录非致命提示（如表情合并降级）",
+        [
+            "ALTER TABLE video_assets ADD COLUMN IF NOT EXISTS warning TEXT",
         ],
     ),
 ]

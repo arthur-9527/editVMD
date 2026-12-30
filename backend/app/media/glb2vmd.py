@@ -26,6 +26,26 @@ from .errors import MediaError
 log = logging.getLogger("editvmd.media.glb2vmd")
 
 
+def require_converter() -> None:
+    """动捕依赖预检：真实导入转换器入口（glb2vmd_core.run）。
+
+    转换器依赖 pygltflib / pymeshio / numpy 等第三方库。运行环境缺依赖
+    （ImportError）或底层库初始化失败（OSError）时，统一转成可读的
+    MediaError：调用方（pipeline / desktop 自检）得以在**上传动捕之前**
+    停下并如实回传，不把内部堆栈 / 路径泄给上层。
+    """
+    try:
+        # 真实导入：触发依赖加载（与 convert() 使用同一入口）。
+        from .glb2vmd_core.run import convert  # noqa: F401
+    except (ImportError, OSError) as exc:
+        log.warning("[glb2vmd] 转换器依赖不可用：%s", exc)
+        raise MediaError(
+            "动捕转换依赖缺失（pygltflib / pymeshio 等未安装或加载失败），"
+            "请检查后端依赖安装后重试",
+            code="missing_dependency",
+        ) from None
+
+
 def current_model_pmx(session: Session) -> Path:
     """解析当前系统正在用的 PMX 路径。
 
@@ -58,6 +78,9 @@ def convert(glb: Path, vmd_out: Path, pmx: Path, *, scale: str = "auto") -> Path
     if not pmx.is_file():
         raise MediaError(f"目标 PMX 模型不存在：{pmx}")
 
+    # ★ 依赖预检：缺依赖时抛可读 MediaError，而不是让下面的延迟 import 裸抛
+    require_converter()
+
     # 延迟 import：转换器会拉起 pygltflib/pymeshio，避免应用启动即加载
     from .glb2vmd_core.run import convert as _convert
 
@@ -76,4 +99,4 @@ def convert(glb: Path, vmd_out: Path, pmx: Path, *, scale: str = "auto") -> Path
     return vmd_out
 
 
-__all__ = ["convert", "current_model_pmx"]
+__all__ = ["convert", "current_model_pmx", "require_converter"]

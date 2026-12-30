@@ -23,12 +23,14 @@ import {
   type ReactNode,
 } from "react";
 
+import { getJson } from "../io/api.ts";
 import { aiChannel } from "./channel.ts";
 import { stripEditorPrefix } from "./markdown.ts";
 import { readProgress, type AIProgress } from "./progress.ts";
 import type {
   AIBlock,
   AIMessage,
+  AIModelCheck,
   AISessionMeta,
   AIStatus,
   AITask,
@@ -53,6 +55,9 @@ interface State {
 
 type Action =
   | { type: "channel"; status: ChannelStatus }
+  | { type: "availability"; status: AIStatus }
+  /** 模型视觉自检状态变化（SSE `system:model_check` 推送） */
+  | { type: "modelCheck"; modelCheck: AIModelCheck | null }
   | { type: "status"; status: AIStatus; sessions: AISessionMeta[] }
   | { type: "sessions"; sessions: AISessionMeta[] }
   | { type: "switch"; sessionId: string | null; messages?: AIMessage[] }
@@ -186,6 +191,12 @@ function reducer(state: State, action: Action): State {
   switch (action.type) {
     case "channel":
       return { ...state, channelStatus: action.status };
+
+    case "availability":
+      return { ...state, status: action.status };
+
+    case "modelCheck":
+      return { ...state, status: { ...state.status, model_check: action.modelCheck } };
 
     case "status":
       return {
@@ -447,6 +458,7 @@ interface AIContextValue {
   renameSession: (sessionId: string, title: string) => void;
   deleteSession: (sessionId: string) => void;
   refreshSessions: () => void;
+  refreshStatus: () => Promise<void>;
   clearError: () => void;
 }
 
@@ -546,6 +558,7 @@ export function AIProvider({ children }: { children: ReactNode }) {
               max_turns: data.max_turns as number | undefined,
               schema_version: (data.schema_version as number | null) ?? null,
               db_error: (data.db_error as string | null) ?? null,
+              model_check: (data.model_check as AIModelCheck | null) ?? null,
             },
             sessions,
           });
@@ -704,6 +717,10 @@ export function AIProvider({ children }: { children: ReactNode }) {
         });
         aiChannel.send("session:list", { limit: 50 });
       }],
+      ["system:model_check", (data) => {
+        // 模型视觉自检状态变化（后端配置保存 / 手动重测后推送）
+        dispatch({ type: "modelCheck", modelCheck: (data.model_check as AIModelCheck | null) ?? null });
+      }],
       ["system:error", (data) => {
         dispatch({ type: "error", sessionId: data.session_id as string | undefined, error: String(data.error ?? "未知错误") });
       }],
@@ -768,6 +785,11 @@ export function AIProvider({ children }: { children: ReactNode }) {
     aiChannel.send("session:list", { limit: 50 });
   }, []);
 
+  const refreshStatus = useCallback(async () => {
+    const status = await getJson<AIStatus>("/ai/status");
+    dispatch({ type: "availability", status });
+  }, []);
+
   const clearError = useCallback(() => {
     dispatch({ type: "error", error: null });
   }, []);
@@ -791,6 +813,7 @@ export function AIProvider({ children }: { children: ReactNode }) {
       renameSession,
       deleteSession,
       refreshSessions,
+      refreshStatus,
       clearError,
     }),
     [
@@ -805,6 +828,7 @@ export function AIProvider({ children }: { children: ReactNode }) {
       renameSession,
       deleteSession,
       refreshSessions,
+      refreshStatus,
       clearError,
     ],
   );

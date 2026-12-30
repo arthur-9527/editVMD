@@ -1,7 +1,7 @@
 # editVMD Docker 构建上下文
 #
-# ★ 模型数据（backend/app/motiongen/data、expressiongen/data）**不要排除**：
-#   本地部署镜像需要把它们内置进去，才能开箱即用。
+# ★ backend/models/yolov8n-seg.onnx（人物分割模型）**不要排除**：
+#   本地部署镜像需要把它内置进去（COPY backend 一并带入），才能开箱即用。
 #   只有下面这些「源码/运行期产物」才排除。
 
 .git
@@ -21,11 +21,16 @@ backend/*.log
 # Node
 frontend/node_modules
 frontend/dist
+frontend/dist-electron
+frontend/release
 
 # 运行期数据
 storage
 pgdata
 .run
+
+# 本地 text2motion 运行集（模型权重体积大，Web 镜像不需要）
+backend/app/text2motion_runtime
 
 # 第三方参考源码副本（reze-studio GPL-3.0 等，禁止进入镜像）
 temp
