@@ -3,7 +3,7 @@
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/desktop-env.sh"
 desktop_env
-dir_only=0
+dir_only=''
 for arg in "$@"; do
   case $arg in
     --dir-only) dir_only=1 ;;
