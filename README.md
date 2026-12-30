@@ -1,6 +1,19 @@
 # editVMD
 
-在线 VMD（MMD 动作）编辑器：在浏览器里导入 PMX 模型、编辑动作关键帧、生成并导出 VMD。
+editVMD 是一款 MMD 动作编辑器，可在 Windows 桌面或浏览器中导入 PMX 模型、编辑动作关键帧并导出 VMD。默认分支为 `desktop`。
+
+## Windows 桌面版下载（x64 · v0.0.2）
+
+| 下载 | 使用方法 |
+|---|---|
+| [安装版 EXE](https://github.com/arthur-9527/editVMD/releases/download/v0.0.2/editVMD_Setup_0.0.2.exe) | 运行安装向导，选择安装位置，完成后从开始菜单启动。 |
+| [免安装版 ZIP](https://github.com/arthur-9527/editVMD/releases/download/v0.0.2/editVMD_Portable_0.0.2_x64.zip) | 完整解压后运行 `win-unpacked\editVMD.exe`。保留整个目录，不能只复制 EXE。 |
+
+两个版本都内置本地后端，无需另装 Docker、Python 或 Node.js。导入模型、编辑和导出 VMD 可在本地完成；默认的文字生成动作、视频动捕和云端 AI 助手需要联网。使用云端动捕时，视频会发送给第三方服务。
+
+[查看全部版本和更新说明](https://github.com/arthur-9527/editVMD/releases)
+
+## 主要功能
 
 - 导入 PMX 渲染、导入 VMD 回放、导出 VMD
 - 多行 dope sheet 时间轴 + 逐通道 Bézier 曲线编辑
@@ -32,10 +45,11 @@
 
 | 方式 | 适用情况 | 视频动捕 | 显卡 |
 |---|---|---|---|
-| **离线版**（推荐） | 本机有 NVIDIA 显卡，全程不联网 | 本地 `motioncap` 容器（CUDA） | **显存 ≥ 8GB**（推荐 12GB+） |
-| **在线版** | 任意机器、无显卡 | 云端 AnimChar | 不需要 |
+| **Desktop 桌面版** | Windows x64，直接运行 | 云端 AnimChar | 动捕无需本地 CUDA |
+| **Web 离线版** | Docker 部署，本地动捕 | 本地 `motioncap` 容器（CUDA） | NVIDIA **显存 ≥ 8GB**（推荐 12GB+） |
+| **Web 在线版** | Docker 部署，使用云端动捕 | 云端 AnimChar | 动捕无需本地 CUDA |
 
-> 两种方式都只对外暴露 `8200` 端口，浏览器打开 **http://localhost:8200** 即可使用。
+> 两种 Web 版都通过 **http://localhost:8200** 访问。桌面版会自动打开应用窗口，默认也使用 `8200` 端口；同时运行时，请通过 `EDITVMD_DESKTOP_PORT` 为桌面版指定其他端口。
 >
 > 另有一个 `docker-compose.yml`（从源码构建，开发 / 自定义用），普通用户无需关心。
 
@@ -72,15 +86,21 @@ pnpm dev:desktop
 
 `dev:desktop` 会启动 Vite 和 Electron；Electron 再启动 `backend`。开发时优先使用 `backend/.venv/bin/python`（Windows 使用 `.venv\\Scripts\\python.exe`），也可以显式设置 `EDITVMD_PYTHON`。
 
-### 打包
+### Windows x64 打包（WSL）
+
+按 [脚本说明](scripts/README.md) 准备构建环境，保存工作并退出旧版后，从仓库根目录运行：
 
 ```bash
-cd frontend
-pnpm build:desktop
-pnpm package:desktop
+bash scripts/build-win.sh
 ```
 
-目前 electron-builder 已配置 Linux `AppImage/deb`、Windows `nsis` 和 macOS `dmg`。打包配置会复制后端源码，但**不会自动把 Python 解释器和 Python 依赖变成跨平台 runtime**；正式发布前需要为目标平台准备 `resources/python`（或设置 `EDITVMD_PYTHON`），并安装 `backend/requirements.txt`。主进程会按以下顺序查找 Python：`EDITVMD_PYTHON` → `resources/python` → 开发环境 `backend/.venv` → 系统 `python3/python.exe`。
+脚本构建并自检独立后端，将 NSIS 安装包写入 `frontend/release/`，并更新 `D:\editvmd\win-unpacked`。制作免安装 ZIP 时，压缩整个 `win-unpacked` 目录。仅更新本机免安装版可加 `--dir-only`。
+
+Linux（AppImage/deb）和 macOS（dmg）打包配置复制后端源码，需要另行准备 Python 环境及 `backend/requirements.txt` 中的依赖。
+
+### 本地数据与服务配置
+
+免安装指无需安装程序，数据并不随 EXE 移动。Windows 下 `<userData>` 通常为 `%APPDATA%\editVMD`。迁移前请退出应用，备份数据库和素材目录。
 
 Desktop 环境变量示例见 `frontend/.env.desktop.example`。本地数据目录由 Electron 管理，通常位于：
 

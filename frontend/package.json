@@ -1,7 +1,7 @@
 {
   "name": "editvmd-frontend",
   "private": true,
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "editVMD desktop motion editor",
   "homepage": "https://github.com/arthur-9527/editVMD",
   "author": {
